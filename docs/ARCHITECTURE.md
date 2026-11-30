@@ -1,0 +1,224 @@
+# Architecture
+
+`mykeepass` is a cross-platform desktop KeePassXC alternative written in pure
+Rust (`edition = "2024"`, `#![forbid(unsafe_code)]`) for Linux, macOS, and
+Windows, designed with a **portable headless core** so native iOS (SwiftUI) and
+Android (Jetpack Compose) apps can share the core later via `UniFFI`.
+
+---
+
+## 1. Confirmed Product & Platform Decisions
+
+| Area | Decision |
+| --- | --- |
+| **GitHub Repo & IDs** | `cloudwalkerlabs/mykeepass`, App ID `dev.fanchao.MyKeePass`, Homebrew `cloudwalkerlabs/tap/mykeepass`, AUR `mykeepass-bin`, APT `mykeepass` |
+| **Desktop GUI** | `iced` 0.14 with **`tiny-skia` CPU renderer** (no `wgpu`), `iced_fonts` (`lucide`), `ksni`+`zbus` tray on Linux, `tray-icon`+`mundy` on macOS/Windows |
+| **Shipped Binaries (v0.1)** | Desktop GUI (`mykeepass`) + Native Messaging proxy (`mykeepass-proxy`). Core remains modular so `mykeepass-cli` can be added anytime. |
+| **KDBX Engine** | Lossless pure-Rust KDBX 4.0/4.1 read/write (+ KDBX 3.1 read) built on RustCrypto + `quick-xml` |
+| **Browser Integration** | Direct hook into `keepassxc-browser` via `mykeepass-proxy` + `interprocess` IPC + pure-Rust NaCl `crypto_box`, including **Passkeys/WebAuthn** (`KPEX_PASSKEY_*`) |
+| **Remote Sync** | Modular `RemoteStorage` async trait + day-one WebDAV (`reqwest` + `rustls`), automatic entry-level background merge **while unlocked**, sync credentials in **OS Keychain** |
+| **v0.1 Feature Set** | Core CRUD & search, password/passphrase generator, Keyfiles, File attachments (`<Binaries>`), Browser login autofill + Passkeys/WebAuthn, System tray + auto-lock + timed clipboard auto-clear, OS Biometric quick-unlock, YubiKey HMAC-SHA1 challenge-response |
+| **Localization & Signing** | English-only for v0.1 (Fluent `i18n-embed` post-v0.1); macOS signed with org `MACOS_CERT_P12` + `LAContext` Touch ID quick-unlock |
+| **Deferred (Post-v0.1)** | TOTP 2FA, additional `RemoteStorage` providers (S3/SFTP/OpenDAL), native iOS & Android apps (`mykeepass-ffi` via `UniFFI`) |
+| **Distribution Channels** | Full `cloudwalkerlabs/ferryapp` parity: GitHub Releases (GPG-signed `SHA256SUMS.asc`), GitHub Pages + signed APT repo (`debian:12`/`13`), Homebrew tap, Arch AUR (`mykeepass-bin`), Windows NSIS installer |
+
+---
+
+## 2. Two-Tier Mobile-Ready System Architecture
+
+To allow future native iOS (SwiftUI + AutoFill/Passkey Credential Provider) and
+Android (Jetpack Compose + AutofillService + Credential Manager) apps to reuse
+nearly all Rust business logic without refactoring, the workspace enforces a
+strict two-tier boundary:
+
+1. **Portable Headless Core Tier (Zero desktop deps, Zero C FFI):**
+   - Compiles cleanly for Linux, macOS, Windows, `aarch64-apple-ios`, and
+     `aarch64-linux-android`.
+   - Pure-Rust cryptography (`RustCrypto`) and pure-Rust TLS (`rustls`) remove
+     OpenSSL/libsodium/libusb cross-compilation dependencies.
+   - All OS capabilities are injected via small, UniFFI-friendly traits in
+     `mykeepass-core`.
+2. **Platform Shell Tier (Desktop today, Native Mobile later):**
+   - **Desktop (`mykeepass-app`, `mykeepass-platform-desktop`,
+     `mykeepass-browser`, `mykeepass-proxy`):** Implements core traits using
+     desktop crates and renders the UI with `iced` (`tiny-skia`).
+   - **Future Mobile (`mykeepass-ffi` via `UniFFI`):** Thin facade exposing
+     `VaultController`, `SyncController`, and `PasskeyController` to Swift and
+     Kotlin, with native platform callbacks for Keychain/Keystore, biometrics,
+     and NFC YubiKey challenge-response.
+
+```mermaid
+flowchart TB
+    subgraph Desktop["Desktop Shell Tier (Linux / macOS / Windows)"]
+        UI["mykeepass-app (Iced tiny-skia GUI + Tray + Clipboard)"]
+        DesktopOS["mykeepass-platform-desktop (Keychain / Biometrics / YubiKey USB)"]
+        BrowserSrv["mykeepass-browser (keepassxc-browser NaCl Server)"]
+        Proxy["mykeepass-proxy (Browser Native Messaging Binary)"]
+        Ext["keepassxc-browser Extension"]
+    end
+
+    subgraph Mobile["Future Native Mobile Tier (iOS / Android)"]
+        FFI["mykeepass-ffi (UniFFI Swift / Kotlin Bridge)"]
+        iOS["SwiftUI App + iOS AutoFill & Passkey Extension"]
+        Android["Jetpack Compose App + Android Credential Manager"]
+    end
+
+    subgraph PortableCore["Portable Headless Core Tier (100% Pure Rust, Zero C FFI, Mobile-Ready)"]
+        Core["mykeepass-core (Vault Service, Traits, Search, Generator, Auto-Lock)"]
+        Passkey["mykeepass-passkey (WebAuthn / FIDO2 + KPEX_PASSKEY_* Codec)"]
+        Merge["mykeepass-merge (Deterministic Entry-Level Merger)"]
+        Sync["mykeepass-sync (RemoteStorage Trait + Background Sync Orchestrator)"]
+        WebDAV["mykeepass-sync-webdav (reqwest + rustls + ETag If-Match)"]
+        KDBX["mykeepass-kdbx (Lossless KDBX 4.0/4.1 + Attachments + Keyfiles)"]
+    end
+
+    Ext <-->|"stdin/stdout JSON"| Proxy
+    Proxy <-->|"Unix Socket / Named Pipe"| BrowserSrv
+    BrowserSrv <--> Core
+    BrowserSrv <--> Passkey
+    UI <--> Core
+    UI <--> Sync
+    DesktopOS -.->|"implements core traits"| Core
+
+    iOS -.-> FFI
+    Android -.-> FFI
+    FFI -.-> Core
+    FFI -.-> Passkey
+    FFI -.-> Sync
+
+    Core --> KDBX
+    Core --> Passkey
+    Sync --> Merge
+    Sync --> WebDAV
+    Merge --> KDBX
+```
+
+---
+
+## 3. Cargo Workspace Layout
+
+```text
+mykeepass/
+├── Cargo.toml                           # Workspace root + [workspace.lints]
+├── about.toml                           # cargo-about accepted licenses & targets
+├── about.hbs                            # THIRD_PARTY_LICENSES.html template
+├── .github/
+│   ├── dependabot.yml                   # Weekly cargo (iced grouped) + actions
+│   └── workflows/
+│       ├── ci.yml                       # PR & main checks
+│       └── build.yml                    # Release & OS packaging pipeline
+├── packaging/
+│   ├── release-key.asc                  # Cloudwalker Labs GPG release public key
+│   ├── release_key.sh                   # Ephemeral GNUPGHOME helper
+│   ├── linux/                           # .deb, check_deb, apt_repo, check_apt_repo, PKGBUILD, .desktop
+│   ├── macos/                           # build_app.sh, Info.plist.in, cask.sh, mykeepass.rb.in
+│   └── windows/                         # installer.nsi
+├── site/                                # GitHub Pages landing page + apt repo host
+├── crates/
+│   ├── mykeepass-kdbx/                  # [Core] Lossless KDBX 3.1/4.0/4.1, keyfiles, attachments
+│   ├── mykeepass-passkey/               # [Core] Pure-Rust WebAuthn (ES256/EdDSA, CBOR/COSE, KPEX_PASSKEY_*)
+│   ├── mykeepass-merge/                 # [Core] Deterministic entry/group/binary/metadata merger
+│   ├── mykeepass-sync/                  # [Core] RemoteStorage trait, background sync orchestrator
+│   ├── mykeepass-sync-webdav/           # [Core] WebDAV provider (PROPFIND, ETag If-Match, Basic/Digest/Bearer)
+│   ├── mykeepass-core/                  # [Core] Vault service, platform traits, search, password generator
+│   ├── mykeepass-platform-desktop/      # [Desktop] OS Keychain, Biometrics, YubiKey HMAC-SHA1
+│   ├── mykeepass-browser/               # [Desktop] keepassxc-browser NaCl server + interprocess IPC
+│   ├── mykeepass-proxy/                 # [Desktop] Minimal standalone Native Messaging proxy binary
+│   └── mykeepass-app/                   # [Desktop] Iced tiny-skia GUI, tray, clipboard, manifest installer
+└── tests/
+    └── fixtures/                        # Real KeePassXC-generated .kdbx test vectors
+```
+
+### Platform Injection Traits (`mykeepass-core`)
+
+- `SecretStore`: Read/write/delete named secrets (WebDAV credentials, sealed quick-unlock keys) in the platform keychain.
+- `BiometricGate`: Prompt native OS biometrics (macOS Touch ID via `LAContext`, Windows Hello, Linux polkit/Secret Service; future iOS Face ID / Android BiometricPrompt) to unseal a session quick-unlock key.
+- `ChallengeResponseProvider`: Execute HMAC-SHA1 challenge-response (desktop USB via `challenge_response` crate; future mobile NFC/USB-C via Swift/Kotlin callback).
+- `BackupStore`: Atomic local file write + rolling pre-merge backup snapshots (desktop directory vs future iOS App Groups container / Android app-private storage).
+
+---
+
+## 4. Core Subsystem Designs
+
+### 4.1 Lossless KDBX 4.0/4.1 Codec (`mykeepass-kdbx`)
+
+- **Formats:** Full KDBX 4.0/4.1 read/write (Argon2d, Argon2id, AES-256-CBC, ChaCha20, Twofish; inner stream ChaCha20 & Salsa20; GZip compression); KDBX 3.1 read and safe upgrade to 4.1.
+- **Composite keys:** Master Password + Keyfiles (v1/v2 XML with SHA-256 verification, 32-byte raw, 64-byte hex, arbitrary file hash) + Hardware HMAC-SHA1 Challenge-Response.
+- **Lossless round-tripping:** Preserves unrecognized XML elements/attributes, `CustomData` (`KeePassXC-Browser Settings`), `KPEX_PASSKEY_*`, custom icons, `History`, and `DeletedObjects`.
+- **File attachments (`<Binaries>`):** Inner header binary pool with SHA-256 deduplication and unreferenced-blob GC on save.
+- **Atomic disk writes:** Write to sibling temp file + `sync_all` + atomic rename.
+
+### 4.2 Browser Integration & Passkeys (`mykeepass-browser`, `mykeepass-proxy`, `mykeepass-passkey`)
+
+- **Native Messaging proxy (`mykeepass-proxy`):** Minimal binary reading/writing 4-byte native-endian length-prefixed JSON on `stdin`/`stdout` and relaying over local IPC (`interprocess`: user-private `0600` Unix domain socket on Linux/macOS; user-scoped Named Pipe on Windows).
+- **Manifest installer:** Built into Settings to register `org.keepassxc.keepassxc_browser.json` for Firefox, Chrome, Chromium, Brave, Edge, and Vivaldi across Linux/macOS/Windows, with **KeePassXC coexistence detection and backup/restore**.
+- **NaCl `crypto_box` protocol:** Pure-Rust Curve25519 + XSalsa20 + Poly1305 (`crypto_box`), wire-compatible with `tweetnacl-js` in `keepassxc-browser`:
+  - Pairing & session: `change-public-keys`, `get-databasehash`, `associate`, `test-associate` (associations stored in root group `CustomData` under `KeePassXC-Browser Settings`).
+  - Credentials: `get-logins`, `set-login`, `generate-password`, `lock-database`, `database-locked`/`database-unlocked`, `get-database-groups`, `create-new-group`.
+  - Passkeys: `passkeys-register`, `passkeys-get` with mandatory explicit Iced consent modals.
+- **Portable Passkey Engine (`mykeepass-passkey`):**
+  - Implements the portable `KPEX_PASSKEY_*` schema (`KPEX_PASSKEY_CREDENTIAL_ID`, `KPEX_PASSKEY_PRIVATE_KEY_PEM`, `KPEX_PASSKEY_RELYING_PARTY`, `KPEX_PASSKEY_USERNAME`, `KPEX_PASSKEY_USER_HANDLE`, `KPEX_PASSKEY_FLAG_BE`), compatible with KeePassXC, KeePassDX, Strongbox, and KeePassium.
+  - Pure-Rust WebAuthn cryptography: ES256 (`p256`), EdDSA (`ed25519-dalek`), CBOR/COSE (`ciborium`).
+
+### 4.3 WebDAV & Entry-Level Background Sync (`mykeepass-sync`, `mykeepass-sync-webdav`, `mykeepass-merge`)
+
+- **Modular `RemoteStorage` trait:**
+  - `test_connection() -> Result<ServerCapabilities, SyncError>`
+  - `stat(path) -> Result<Option<RemoteMetadata>, SyncError>` (ETag, Last-Modified, length)
+  - `download(path) -> Result<RemoteBlob, SyncError>`
+  - `upload_atomic(path, bytes, expected_etag) -> Result<RemoteMetadata, SyncError>`
+- **WebDAV provider (`mykeepass-sync-webdav`):**
+  - Built on `reqwest` (`rustls-tls`) + `quick-xml` (`PROPFIND`).
+  - HTTP Basic, Digest, and Bearer/App-Password auth; optional custom root CA pinning for self-hosted servers (Nextcloud, OwnCloud, Synology, Caddy, rclone).
+  - Credentials persisted in OS Keychain via `SecretStore`.
+  - Optimistic concurrency with `If-Match: <etag>` (or `If-None-Match: *` on first upload) and optional temp-`PUT` + `MOVE`; HTTP `412 Precondition Failed` triggers bounded re-fetch + re-merge retry.
+- **Entry-level deterministic merge (`mykeepass-merge`):**
+  - UUID-anchored merging of Entries, Groups, Metadata, CustomIcons, CustomData, and Binary Attachments.
+  - Conflicting edits: newer `LastModificationTime` becomes active; older snapshot is **preserved in `Entry.History`** (deduplicated and trimmed to DB history limits — zero data loss).
+  - Moves: latest `LocationChanged` wins.
+  - Deletions: `DeletedObjects` tombstones compared against `LastModificationTime` (`DeletionTime > LastModificationTime` keeps deleted; newer edit resurrects and clears stale tombstone).
+  - Attachments: binary pools merged by SHA-256 content hash with collision-free `Ref` ID remapping.
+  - Master key mismatch: abort merge safely, preserve local vault intact, notify user in UI.
+  - Verified with a `proptest` property-based test suite (idempotency, no-loss history, tombstone dominance, attachment ref integrity).
+- **Unlocked-only background sync state machine:**
+  - Runs on background `tokio` tasks while the vault is unlocked (unlock check, debounced local save ~3s, periodic poll default 5m, manual "Sync Now", exponential backoff on offline/5xx).
+  - Saves rolling local pre-merge backups (last 5 snapshots) before atomic local commit.
+
+### 4.4 Desktop Platform & Iced GUI (`mykeepass-platform-desktop`, `mykeepass-app`)
+
+- **Iced (`tiny-skia`) UI:** Unlock/Create view, 3-pane workspace (Group Tree | Searchable Entry List | Entry Inspector with attachments, passkey indicator, and history diff/restore), Password Generator modal, WebDAV Sync status pill & settings, Browser Integration settings & approval modals.
+- **OS Biometric Quick-Unlock:**
+  - macOS: `LAContext` (`evaluatePolicy`) gating a sealed quick-unlock key (works cleanly with the org's self-signed `MACOS_CERT_P12` without Apple Developer ID Data Protection Keychain entitlements).
+  - Windows: Windows Hello (`UserConsentVerifier`) + DPAPI / Credential Manager.
+  - Linux: Secret Service (`zbus`) / polkit session gate with graceful master-password fallback.
+- **YubiKey Challenge-Response:** `challenge_response` crate (pure-Rust `nusb` on Linux/macOS, `rusb` fallback on Windows) behind `ChallengeResponseProvider`.
+- **Tray, Auto-Lock & Clipboard:** `ksni`+`zbus` (Linux), `tray-icon`+`mundy` (macOS/Windows), idle/sleep auto-lock, timed clipboard auto-clear (`arboard` with `wayland-data-control`) verifying clipboard content before clearing.
+
+---
+
+## 5. CI, Security Gates & OS Packaging (`cloudwalkerlabs` Standard)
+
+Modeled directly on `cloudwalkerlabs/ferryapp`:
+
+### 5.1 PR & `main` CI (`.github/workflows/ci.yml`)
+- `cargo fmt --all --check`
+- `cargo audit --deny unsound`
+- `cargo tree` boundary checks (no `lru`/`wgpu`, no `iced`/desktop crates in Portable Core or `mykeepass-proxy`)
+- `cargo clippy --workspace --all-targets --locked -- -D warnings`
+- `cargo test --workspace --all-targets --locked` (including `iced_test` headless UI tests)
+- `licenses` job: `cargo about generate --locked --fail about.hbs -o THIRD_PARTY_LICENSES.html`
+- `.github/dependabot.yml`: weekly `cargo` (with `iced*` grouped separately) and `github-actions` updates.
+
+### 5.2 Release & OS Packaging (`.github/workflows/build.yml`)
+Triggered on `release: [published]` (`vMAJOR.MINOR.PATCH`) and `workflow_dispatch` (dry-run dev artifacts):
+
+- **macOS Universal (`macos-15`, `MACOSX_DEPLOYMENT_TARGET=12.0`):** `aarch64` + `x86_64` `lipo` universal `MyKeePass.app` (bundling GUI + `mykeepass-proxy` + `THIRD_PARTY_LICENSES.html` + `LICENSE`), signed with `MACOS_CERT_P12` (SHA-256 fingerprint pinned), packaged as `.dmg`, verified via `lipo`, `codesign --verify --deep --strict`, `plutil`, and local Homebrew Cask install/quarantine/uninstall check.
+- **Windows x64 (`windows-2025` + NSIS):** Per-user NSIS installer (`%LOCALAPPDATA%\Programs\MyKeePass`, GUI + `mykeepass-proxy.exe` + `THIRD_PARTY_LICENSES.html` + `AppUserModelId` `dev.fanchao.MyKeePass`), verified via silent install (`//S`), smoke tests, and silent uninstall check.
+- **Linux `.deb` (`amd64` & `arm64` inside `debian:12` container):** Packages GUI + `mykeepass-proxy` + `.desktop` + icons + licenses; verified in `linux-check` on clean `debian:12` under `Xvfb`.
+- **Arch Linux (`archlinux:base-devel`):** Generates `PKGBUILD` repackaging the release `.deb`s, builds as non-root `builder` with `makepkg`, verifies `pacman -U` install + binary smoke tests.
+- **Signing & Publishing:**
+  - `SHA256SUMS` + GPG-signed `SHA256SUMS.asc` (`RELEASE_GPG_KEY`), attached to GitHub Release.
+  - Full releases (non-prerelease) publish:
+    1. **GitHub Pages + GPG-signed APT repo** (`_site/apt`, verified in Docker on both `debian:12` `gpgv` and `debian:13` `sqv`),
+    2. **Homebrew Cask** to `cloudwalkerlabs/homebrew-tap` (`TAP_DEPLOY_KEY`),
+    3. **Arch AUR** `mykeepass-bin` (`AUR_SSH_KEY`).

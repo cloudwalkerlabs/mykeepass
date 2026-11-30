@@ -1,0 +1,69 @@
+# Dependency & Security Policy
+
+This document records the security, zero-`unsafe`, license, and dependency
+audit rules enforced by CI for `cloudwalkerlabs/mykeepass`.
+
+## 1. Zero `unsafe` in Workspace Crates
+
+Root `Cargo.toml` enforces:
+
+```toml
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+dbg_macro = "deny"
+```
+
+Every crate authored in this workspace contains **zero `unsafe` code**.
+
+### Dependency transparency
+Lower-level desktop/OS dependencies (`tokio`, `interprocess`, `arboard`,
+`keyring`, `ksni`/`tray-icon`, `rfd`) internally invoke OS APIs via `unsafe`,
+which is unavoidable on desktop platforms. To minimize native/FFI risk:
+
+- **All cryptography is pure Rust** (RustCrypto: `argon2`, `aes`, `chacha20`,
+  `twofish`, `salsa20`, `sha2`, `hmac`, `crypto_box`, `p256`, `ed25519-dalek`).
+  No OpenSSL or libsodium C FFI.
+- **All TLS is pure Rust** (`rustls`, with pure-Rust / ring crypto backend;
+  avoid `aws-lc-rs` CMake/NASM build requirements on Windows).
+- **Portable Core crates have zero C FFI** so mobile cross-compilation and
+  auditing stay clean.
+
+## 2. Renderer Guardrail (`tiny-skia`, no `wgpu` / `lru`)
+
+`mykeepass-app` builds `iced` with `default-features = false` and `tiny-skia`
+enabled (matching `cloudwalkerlabs/ferryapp`):
+
+1. Keeps tray-resident memory around ~35 MB instead of ~270 MB (Vulkan/Mesa/LLVM
+   stay resident after closing a `wgpu` window).
+2. Prevents pulling in `lru` (`RUSTSEC-2026-0253`), which CI explicitly blocks
+   via `cargo tree --workspace --target all --locked`.
+
+## 3. Secret Memory Hygiene
+
+- Wrap master keys, passwords, protected KDBX XML values, passkey private key
+  PEMs, WebDAV passwords, and NaCl private keys in `secrecy::SecretBox` /
+  `SecretString` (`ZeroizeOnDrop`).
+- Never log secret values via `tracing`; `Secret*` types format as `[REDACTED]`.
+- Drop and zeroize the decrypted vault immediately upon lock.
+- Clipboard auto-clear must verify that the clipboard still holds our copied
+  secret before clearing it, and set OS concealed/transient hints where
+  supported.
+
+## 4. Automated Audit & License Gates
+
+- **`cargo-audit --deny unsound`** runs on every PR in `.github/workflows/ci.yml`.
+  Any narrowly scoped temporary ignore **must** be documented in the table
+  below with its rationale, mitigation, and removal criteria.
+- **`cargo-about`** (`about.toml` + `about.hbs`) runs on every PR and generates
+  `THIRD_PARTY_LICENSES.html`, which is bundled into every OS package. Accepted
+  licenses match `cloudwalkerlabs/ferryapp` (permissive licenses + `MPL-2.0`).
+
+## 5. Active Audit Exceptions
+
+*None yet.*
