@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#14B8A6"/>
+      <stop offset="55%" stop-color="#0F766E"/>
+      <stop offset="100%" stop-color="#0B4F4A"/>
+    </linearGradient>
+    <linearGradient id="shield" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.06"/>
+    </linearGradient>
+  </defs>
+  <!-- 240x240 rounded tile centered in 256x256 -->
+  <rect x="8" y="8" width="240" height="240" rx="54" fill="url(#bg)"/>
+  <rect x="11" y="11" width="234" height="234" rx="51" fill="none" stroke="#FFFFFF" stroke-opacity="0.18" stroke-width="2"/>
+  <!-- Shield emblem -->
+  <path d="M128 38 L194 64 V124 C194 166 165 198 128 214 C91 198 62 166 62 124 V64 Z"
+        fill="url(#shield)" stroke="#CCFBF1" stroke-opacity="0.7" stroke-width="6" stroke-linejoin="round"/>
+  <!-- Key emblem -->
+  <circle cx="128" cy="104" r="24" fill="none" stroke="#FFFFFF" stroke-width="14"/>
+  <path d="M128 128 V178 M128 156 H148 M128 172 H144"
+        fill="none" stroke="#FFFFFF" stroke-width="14" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
