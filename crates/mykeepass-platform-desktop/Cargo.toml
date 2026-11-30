@@ -8,7 +8,40 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+arboard.workspace = true
+base64.workspace = true
+chacha20poly1305.workspace = true
+challenge_response.workspace = true
+dirs.workspace = true
+image.workspace = true
+keyring.workspace = true
 mykeepass-core.workspace = true
+mykeepass-kdbx.workspace = true
+rand.workspace = true
+rfd.workspace = true
+secrecy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+tracing.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+arboard = { workspace = true, features = ["wayland-data-control"] }
+ksni.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+zbus.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+localauthentication-rs.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows.workspace = true
+
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+mundy.workspace = true
+tray-icon.workspace = true
 
 [lints]
 workspace = true
