@@ -19,6 +19,8 @@ accepted = [
     "0BSD",
     "CC0-1.0",
     "Unlicense",
+    # Permissive data license used by Mozilla CA root bundle (`webpki-roots`).
+    "CDLA-Permissive-2.0",
     # File-level copyleft: fine unmodified, with its source a link away.
     "MPL-2.0",
 ]
