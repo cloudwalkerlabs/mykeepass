@@ -44,8 +44,16 @@ hard invariants.
     `TempPutThenMove`, Basic/Digest/Auto/Bearer auth with `SecretStore`
     persistence, custom root CA pinning), verified end-to-end against an
     ephemeral `127.0.0.1:0` HTTP/HTTPS WebDAV test server.
-- **Next milestone:** **Phase 3 — Desktop Platform & Iced (`tiny-skia`) GUI**
+- **In progress (WIP checkpoint on `feat/phase-3-desktop-gui`):** **Phase 3 — Desktop Platform & Iced (`tiny-skia`) GUI**
   (see [`docs/PLAN.md`](PLAN.md#phase-3--desktop-platform--iced-tiny-skia-gui)).
+  - **Done in this checkpoint:**
+    - `crates/mykeepass-platform-desktop`: OS Keychain (`keyring` with pure-Rust `crypto-rust`) + isolated `FileSecretStore`/`MemorySecretStore`, native OS `BiometricGate` (macOS `LAContext`, Windows Hello `UserConsentVerifier`, Linux `polkit` D-Bus) + `ChaCha20Poly1305` `QuickUnlockManager`, USB `YubiKey` HMAC-SHA1 `ChallengeResponseProvider` (`challenge_response` with pure-Rust `nusb` on Linux/macOS and `rusb` on Windows), timed `ClipboardManager` (`arboard` + `wayland-data-control`) with SHA-256 content-match verification before auto-clear, `TrayController` (`ksni` on Linux, `tray-icon`+`mundy` on macOS/Windows), async `DesktopFileDialog` (`rfd` XDG portal / native), atomic `AppConfig` + `--data-dir` isolation + `IdleTracker` (12 unit tests passing).
+    - `crates/mykeepass-app`: Iced 0.14 (`tiny-skia`, zero `wgpu`/zero `lru`) desktop app with CLI (`--version`, `--help`, `--data-dir`, `--vault`), window icon & Linux `WM_CLASS`, Unlock/Create screen (recent vaults, keyfile browse & `.keyx` generation, YubiKey slots, Biometric Quick-Unlock), 3-pane workspace (Group Tree CRUD, ranked Searchable Entry List + Passkey/Attachment/Recycle Bin filters, Entry Inspector with view/edit, custom fields, copy + auto-clear countdown, file attachments, `<History>` viewer & restore), Password/Diceware Passphrase Generator modal, WebDAV Sync & Security Settings modal + live status pill & background `SyncOrchestrator` integration, KDBX 3.1->4.1 upgrade prompt, and idle auto-lock.
+  - **Remaining to finish Phase 3:**
+    1. Add headless `iced_test` E2E test suite in `crates/mykeepass-app/tests/gui_e2e.rs` covering create/open vault, group/entry CRUD, history viewer & restore, attachments, ranked search & filters, password/passphrase generator modal, WebDAV sync settings & live sync against ephemeral `127.0.0.1:0` server, idle auto-lock, and KDBX 3.1 upgrade.
+    2. Add `Xvfb` GUI smoke test (verifying `WM_CLASS=dev.fanchao.MyKeePass` and `_NET_WM_ICON` under `env -u WAYLAND_DISPLAY dbus-run-session -- xvfb-run --auto-servernum` with a temp `--data-dir`) and wire the same check into `packaging/linux/check_deb.sh`.
+    3. Capture desktop GUI screenshots (Unlock/Create, 3-pane Workspace, Password Generator modal, WebDAV Sync Settings modal) via `iced_test::Simulator::snapshot` (or `Xvfb`) and add them to `README.md` and the PR description.
+    4. Run full "Done means" verification (`cargo fmt --all --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --all-targets --locked` under `xvfb-run`/`dbus-run-session`, `cargo audit`, `cargo tree` boundary checks, `cargo-about` license check) and mark Phase 3 complete.
 
 ## Ground rules
 

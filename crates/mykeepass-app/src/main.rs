@@ -1,20 +1,10 @@
-//! MyKeePass desktop application entry point.
-//!
-//! Phase 0 placeholder binary; Phase 3 introduces the Iced (`tiny-skia`) GUI,
-//! system tray, auto-lock, and clipboard manager.
+//! MyKeePass desktop application entry point (`iced` with `tiny-skia` software renderer).
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::process::ExitCode;
 
-use mykeepass_browser::NATIVE_MESSAGING_HOST_NAME;
-use mykeepass_core::{APP_ID, BiometricGate};
-use mykeepass_platform_desktop::UnavailableBiometricGate;
-use mykeepass_sync::SyncStatus;
-use mykeepass_sync_webdav::WebDavEndpoint;
-
-/// Resolved application version string (`MYKEEPASS_VERSION` or `git describe`).
-pub const VERSION: &str = env!("MYKEEPASS_APP_VERSION");
+use mykeepass_app::{CliCommand, VERSION, help_text, parse_args, run_gui};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -22,28 +12,39 @@ fn main() -> ExitCode {
 }
 
 fn run(args: &[String]) -> ExitCode {
-    if args.iter().any(|arg| arg == "--version" || arg == "-V") {
-        println!("mykeepass {VERSION}");
-        return ExitCode::SUCCESS;
-    }
-    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
-        println!("mykeepass {VERSION} ({APP_ID})");
-        println!("Cross-platform pure-Rust KeePass password manager.");
-        return ExitCode::SUCCESS;
-    }
-
-    let biometric_ready = UnavailableBiometricGate.is_available();
-    let sync_status = SyncStatus::default();
-    let sample_endpoint = WebDavEndpoint {
-        url: "https://example.invalid/vault.kdbx".to_owned(),
-        username: None,
+    let command = match parse_args(args) {
+        Ok(cmd) => cmd,
+        Err(err) => {
+            eprintln!("error: {err}\n");
+            eprintln!("{}", help_text());
+            return ExitCode::from(2);
+        }
     };
-    let endpoint_valid = sample_endpoint.validate().is_ok();
-    println!(
-        "MyKeePass {VERSION} ({APP_ID}) — host={NATIVE_MESSAGING_HOST_NAME}, \
-         biometrics={biometric_ready}, sync={sync_status:?}, webdav_ready={endpoint_valid}"
-    );
-    ExitCode::SUCCESS
+
+    match command {
+        CliCommand::Version => {
+            println!("mykeepass {VERSION}");
+            ExitCode::SUCCESS
+        }
+        CliCommand::Help => {
+            println!("{}", help_text());
+            ExitCode::SUCCESS
+        }
+        CliCommand::RunGui(launch) => {
+            let _ = tracing_subscriber::fmt()
+                .with_env_filter(
+                    tracing_subscriber::EnvFilter::try_from_default_env()
+                        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
+                )
+                .try_init();
+
+            if let Err(err) = run_gui(launch) {
+                eprintln!("mykeepass failed to start GUI: {err}");
+                return ExitCode::FAILURE;
+            }
+            ExitCode::SUCCESS
+        }
+    }
 }
 
 #[cfg(test)]
@@ -58,7 +59,14 @@ mod tests {
     }
 
     #[test]
-    fn default_invocation_succeeds() {
-        assert_eq!(run(&[]), ExitCode::SUCCESS);
+    fn help_flag_succeeds() {
+        let code = run(&["--help".to_owned()]);
+        assert_eq!(code, ExitCode::SUCCESS);
+    }
+
+    #[test]
+    fn unknown_flag_returns_usage_error() {
+        let code = run(&["--not-a-real-flag".to_owned()]);
+        assert_eq!(code, ExitCode::from(2));
     }
 }
