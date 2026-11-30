@@ -1,0 +1,859 @@
+//! Portable headless vault service: lifecycle (create/open/lock), group & entry
+//! CRUD with automatic history & recycle bin / tombstone management, binary
+//! attachments, and atomic local persistence.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use chrono::Utc;
+use mykeepass_kdbx::{
+    BinaryAttachment, BinaryRef, CompositeKey, Database, DatabaseConfig, DeletedObject, Entry,
+    FormatVersion, Group, KeyFile,
+};
+use secrecy::SecretString;
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+use crate::error::VaultError;
+use crate::platform::{BackupStore, ChallengeResponseAdapter, ChallengeResponseProvider};
+use crate::search::{SearchHit, SearchOptions, search_database};
+
+/// Owned master credentials held only while a vault is unlocked (zeroized on drop).
+#[derive(Default)]
+pub struct MasterCredentials {
+    password: Option<SecretString>,
+    key_file: Option<KeyFile>,
+    challenge_response_slot: Option<u8>,
+}
+
+impl std::fmt::Debug for MasterCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MasterCredentials")
+            .field("has_password", &self.password.is_some())
+            .field("has_key_file", &self.key_file.is_some())
+            .field("challenge_response_slot", &self.challenge_response_slot)
+            .finish()
+    }
+}
+
+impl MasterCredentials {
+    /// Creates master credentials from a password alone.
+    #[must_use]
+    pub fn from_password(password: impl Into<SecretString>) -> Self {
+        Self {
+            password: Some(password.into()),
+            key_file: None,
+            challenge_response_slot: None,
+        }
+    }
+
+    /// Creates an empty credentials builder.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the master password component.
+    #[must_use]
+    pub fn with_password(mut self, password: impl Into<SecretString>) -> Self {
+        self.password = Some(password.into());
+        self
+    }
+
+    /// Sets the keyfile component.
+    #[must_use]
+    pub fn with_key_file(mut self, key_file: KeyFile) -> Self {
+        self.key_file = Some(key_file);
+        self
+    }
+
+    /// Enables hardware HMAC-SHA1 challenge-response on `slot` (typically `1` or `2`).
+    #[must_use]
+    pub const fn with_challenge_response_slot(mut self, slot: u8) -> Self {
+        self.challenge_response_slot = Some(slot);
+        self
+    }
+
+    fn build_composite<'a>(
+        &self,
+        adapter: Option<&'a ChallengeResponseAdapter>,
+    ) -> CompositeKey<'a> {
+        let mut key = CompositeKey::new();
+        if let Some(pw) = &self.password {
+            key = key.with_password(pw.clone());
+        }
+        if let Some(kf) = &self.key_file {
+            key = key.with_key_file(kf.clone());
+        }
+        if let Some(cr) = adapter {
+            key = key.with_challenge_response(cr);
+        }
+        key
+    }
+}
+
+struct UnlockedVault {
+    database: Database,
+    credentials: MasterCredentials,
+    path: Option<PathBuf>,
+    dirty: bool,
+}
+
+/// Stateful portable vault service managing an unlocked KDBX vault session.
+///
+/// Locking via [`VaultService::lock`] drops the decrypted database and master
+/// credentials immediately so all `SecretString` / `SecretBox` / `Zeroizing`
+/// allocations are zeroized.
+pub struct VaultService {
+    state: Option<UnlockedVault>,
+    challenge_response: Option<Arc<dyn ChallengeResponseProvider>>,
+    backup_store: Option<Arc<dyn BackupStore>>,
+}
+
+impl Default for VaultService {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VaultService {
+    /// Creates a new locked [`VaultService`] without optional platform hooks.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            state: None,
+            challenge_response: None,
+            backup_store: None,
+        }
+    }
+
+    /// Attaches a hardware [`ChallengeResponseProvider`] for opening/saving vaults.
+    #[must_use]
+    pub fn with_challenge_response(mut self, provider: Arc<dyn ChallengeResponseProvider>) -> Self {
+        self.challenge_response = Some(provider);
+        self
+    }
+
+    /// Attaches a [`BackupStore`] used to snapshot existing vault files before overwriting.
+    #[must_use]
+    pub fn with_backup_store(mut self, store: Arc<dyn BackupStore>) -> Self {
+        self.backup_store = Some(store);
+        self
+    }
+
+    /// Returns `true` if a vault is currently unlocked in memory.
+    #[must_use]
+    pub const fn is_unlocked(&self) -> bool {
+        self.state.is_some()
+    }
+
+    /// Returns `true` if the unlocked vault has unsaved changes.
+    #[must_use]
+    pub fn is_dirty(&self) -> bool {
+        self.state.as_ref().is_some_and(|s| s.dirty)
+    }
+
+    /// Returns the currently associated local file path, if any.
+    #[must_use]
+    pub fn path(&self) -> Option<&Path> {
+        self.state.as_ref().and_then(|s| s.path.as_deref())
+    }
+
+    /// Locks the vault and immediately drops (zeroizing) the decrypted database
+    /// and master credentials from memory.
+    pub fn lock(&mut self) {
+        self.state = None;
+    }
+
+    /// Creates a new unlocked KDBX 4.1 vault in memory with default cryptographic settings.
+    pub fn create(&mut self, name: impl Into<String>, credentials: MasterCredentials) {
+        self.create_with_config(name, DatabaseConfig::default_v4_1(), credentials);
+    }
+
+    /// Creates a new unlocked vault with an explicit [`DatabaseConfig`].
+    pub fn create_with_config(
+        &mut self,
+        name: impl Into<String>,
+        config: DatabaseConfig,
+        credentials: MasterCredentials,
+    ) {
+        let database = Database::with_config(name, config);
+        self.state = Some(UnlockedVault {
+            database,
+            credentials,
+            path: None,
+            dirty: true,
+        });
+    }
+
+    /// Opens and unlocks a KDBX database from raw bytes.
+    ///
+    /// # Errors
+    /// Returns [`VaultError`] if credentials are invalid, hardware challenge fails,
+    /// or the KDBX payload is malformed.
+    pub fn open_bytes(
+        &mut self,
+        bytes: &[u8],
+        credentials: MasterCredentials,
+    ) -> Result<(), VaultError> {
+        let adapter = self.make_cr_adapter(&credentials)?;
+        let composite = credentials.build_composite(adapter.as_ref());
+        let database = Database::open_bytes(bytes, &composite)?;
+        self.state = Some(UnlockedVault {
+            database,
+            credentials,
+            path: None,
+            dirty: false,
+        });
+        Ok(())
+    }
+
+    /// Opens and unlocks a KDBX database from disk.
+    ///
+    /// # Errors
+    /// Returns [`VaultError`] on I/O, credential, or KDBX decode failure.
+    pub fn open_file(
+        &mut self,
+        path: impl Into<PathBuf>,
+        credentials: MasterCredentials,
+    ) -> Result<(), VaultError> {
+        let path = path.into();
+        let bytes = std::fs::read(&path)?;
+        self.open_bytes(&bytes, credentials)?;
+        if let Some(unlocked) = &mut self.state {
+            unlocked.path = Some(path);
+        }
+        Ok(())
+    }
+
+    /// Returns a read-only reference to the unlocked [`Database`].
+    ///
+    /// # Errors
+    /// Returns [`VaultError::Locked`] if the vault is locked.
+    pub fn database(&self) -> Result<&Database, VaultError> {
+        self.state
+            .as_ref()
+            .map(|s| &s.database)
+            .ok_or(VaultError::Locked)
+    }
+
+    /// Computes the canonical 32-byte database hash (`SHA256(root_group.uuid)`),
+    /// compatible with the `keepassxc-browser` `get-databasehash` identifier.
+    ///
+    /// # Errors
+    /// Returns [`VaultError::Locked`] if the vault is locked.
+    pub fn database_hash(&self) -> Result<[u8; 32], VaultError> {
+        let db = self.database()?;
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&Sha256::digest(db.root.uuid.as_bytes()));
+        Ok(out)
+    }
+
+    /// Returns [`VaultService::database_hash`] formatted as lowercase hex.
+    ///
+    /// # Errors
+    /// Returns [`VaultError::Locked`] if the vault is locked.
+    pub fn database_hash_hex(&self) -> Result<String, VaultError> {
+        let hash = self.database_hash()?;
+        let mut s = String::with_capacity(64);
+        for b in hash {
+            use std::fmt::Write as _;
+            let _ = write!(&mut s, "{b:02x}");
+        }
+        Ok(s)
+    }
+
+    /// Upgrades a loaded KDBX 3.1 (or 4.0) vault to KDBX 4.1 in memory.
+    ///
+    /// # Errors
+    /// Returns [`VaultError::Locked`] if the vault is locked.
+    pub fn upgrade_to_v4_1(&mut self) -> Result<(), VaultError> {
+        let unlocked = self.state.as_mut().ok_or(VaultError::Locked)?;
+        unlocked.database.upgrade_to_v4_1();
+        unlocked.dirty = true;
+        Ok(())
+    }
+
+    /// Replaces the master credentials used for subsequent saves.
+    ///
+    /// # Errors
+    /// Returns [`VaultError::Locked`] if the vault is locked.
+    pub fn change_master_credentials(
+        &mut self,
+        new_credentials: MasterCredentials,
+    ) -> Result<(), VaultError> {
+        let unlocked = self.state.as_mut().ok_or(VaultError::Locked)?;
+        unlocked.credentials = new_credentials;
+        unlocked.database.meta.master_key_changed = Some(Utc::now());
+        unlocked.dirty = true;
+        Ok(())
+    }
+
+    /// Serializes the unlocked vault to encrypted KDBX 4.0/4.1 bytes.
+    ///
+    /// # Errors
+    /// Returns [`VaultError`] if locked, still on KDBX 3.1, or serialization fails.
+    pub fn export_bytes(&mut self) -> Result<Vec<u8>, VaultError> {
+        let cr_provider = self.challenge_response.clone();
+        let unlocked = self.state.as_mut().ok_or(VaultError::Locked)?;
+        let adapter = build_cr_adapter(cr_provider.as_ref(), &unlocked.credentials)?;
+        let composite = unlocked.credentials.build_composite(adapter.as_ref());
+        let bytes = unlocked.database.to_bytes(&composite)?;
+        Ok(bytes)
+    }
+
+    /// Atomically saves the vault to its associated file path.
+    ///
+    /// If a [`BackupStore`] is configured and the target file already exists on
+    /// disk, a rolling pre-save backup of the previous file bytes is written first.
+    ///
+    /// # Errors
+    /// Returns [`VaultError::Locked`], [`VaultError::NoPath`], or an I/O / codec error.
+    pub fn save(&mut self) -> Result<(), VaultError> {
+        let path = self
+            .state
+            .as_ref()
+            .ok_or(VaultError::Locked)?
+            .path
+            .clone()
+            .ok_or(VaultError::NoPath)?;
+        self.save_as(path)
+    }
+
+    /// Atomically saves the vault to `path` and associates `path` with the vault.
+    ///
+    /// # Errors
+    /// Returns [`VaultError`] if locked, version is KDBX 3.1 (call
+    /// [`VaultService::upgrade_to_v4_1`] first), or writing fails.
+    pub fn save_as(&mut self, path: impl Into<PathBuf>) -> Result<(), VaultError> {
+        let path = path.into();
+        let vault_id = self.database_hash_hex()?;
+
+        if let Some(backup_store) = &self.backup_store
+            && path.exists()
+        {
+            let existing = std::fs::read(&path)?;
+            backup_store.save_backup(&vault_id, &existing)?;
+        }
+
+        let bytes = self.export_bytes()?;
+        mykeepass_kdbx::atomic_write(&path, &bytes)?;
+
+        if let Some(unlocked) = &mut self.state {
+            unlocked.path = Some(path);
+            unlocked.dirty = false;
+        }
+        Ok(())
+    }
+
+    /// Searches entries in the unlocked database.
+    ///
+    /// # Errors
+    /// Returns [`VaultError::Locked`] if the vault is locked.
+    pub fn search(
+        &self,
+        query: &str,
+        options: &SearchOptions,
+    ) -> Result<Vec<SearchHit>, VaultError> {
+        let db = self.database()?;
+        Ok(search_database(db, query, options))
+    }
+
+    // -------------------------------------------------------------------------
+    // Group CRUD
+    // -------------------------------------------------------------------------
+
+    /// Creates a new subgroup under `parent_uuid` and returns its UUID.
+    ///
+    /// # Errors
+    /// Returns [`VaultError::Locked`] or [`VaultError::GroupNotFound`].
+    pub fn create_group(
+        &mut self,
+        parent_uuid: Uuid,
+        name: impl Into<String>,
+    ) -> Result<Uuid, VaultError> {
+        let unlocked = self.state.as_mut().ok_or(VaultError::Locked)?;
+        let parent = unlocked
+            .database
+            .find_group_mut(parent_uuid)
+            .ok_or(VaultError::GroupNotFound(parent_uuid))?;
+        let group = Group::new(name);
+        let uuid = group.uuid;
+        parent.groups.push(group);
+        unlocked.dirty = true;
+        Ok(uuid)
+    }
+
+    /// Renames an existing group and updates its `LastModificationTime`.
+    ///
+    /// # Errors
+    /// Returns [`VaultError::Locked`] or [`VaultError::GroupNotFound`].
+    pub fn rename_group(
+        &mut self,
+        group_uuid: Uuid,
+        new_name: impl Into<String>,
+    ) -> Result<(), VaultError> {
+        let unlocked = self.state.as_mut().ok_or(VaultError::Locked)?;
+        let group = unlocked
+            .database
+            .find_group_mut(group_uuid)
+            .ok_or(VaultError::GroupNotFound(group_uuid))?;
+        group.name = new_name.into();
+        group.times.touch_modified(Utc::now());
+        unlocked.dirty = true;
+        Ok(())
+    }
+
+    /// Moves `group_uuid` under `target_parent_uuid`, updating `LocationChanged`
+    /// and `PreviousParentGroup`.
+    ///
+    /// # Errors
+    /// Returns [`VaultError`] if locked, either group does not exist, or moving
+    /// would create a cycle (moving root or moving a group into its own subtree).
+    pub fn move_group(
+        &mut self,
+        group_uuid: Uuid,
+        target_parent_uuid: Uuid,
+    ) -> Result<(), VaultError> {
+        let unlocked = self.state.as_mut().ok_or(VaultError::Locked)?;
+        if unlocked.database.root.uuid == group_uuid {
+            return Err(VaultError::InvalidGroupOperation(
+                "cannot move the root group".into(),
+            ));
+        }
+        if group_uuid == target_parent_uuid {
+            return Err(VaultError::InvalidGroupOperation(
+                "cannot move a group into itself".into(),
+            ));
+        }
+        if unlocked
+            .database
+            .find_group(group_uuid)
+            .ok_or(VaultError::GroupNotFound(group_uuid))?
+            .find_group(target_parent_uuid)
+            .is_some()
+        {
+            return Err(VaultError::InvalidGroupOperation(
+                "cannot move a group into one of its descendants".into(),
+            ));
+        }
+        if unlocked.database.find_group(target_parent_uuid).is_none() {
+            return Err(VaultError::GroupNotFound(target_parent_uuid));
+        }
+
+        let (mut group, old_parent_uuid) =
+            remove_group_recursive(&mut unlocked.database.root, group_uuid)
+                .ok_or(VaultError::GroupNotFound(group_uuid))?;
+        group.previous_parent_group = Some(old_parent_uuid);
+        group.times.touch_moved(Utc::now());
+
+        let dest = unlocked
+            .database
+            .find_group_mut(target_parent_uuid)
+            .ok_or(VaultError::GroupNotFound(target_parent_uuid))?;
+        dest.groups.push(group);
+        unlocked.dirty = true;
+        Ok(())
+    }
+
+    /// Deletes a group: moves it into the Recycle Bin when enabled (unless
+    /// `permanent` is `true` or the group is already in the Recycle Bin), or
+    /// permanently deletes it and records `<DeletedObjects>` tombstones for the
+    /// group and all descendants.
+    ///
+    /// # Errors
+    /// Returns [`VaultError`] if locked, group is not found, or attempting to delete root.
+    pub fn delete_group(&mut self, group_uuid: Uuid, permanent: bool) -> Result<(), VaultError> {
+        let unlocked = self.state.as_mut().ok_or(VaultError::Locked)?;
+        if unlocked.database.root.uuid == group_uuid {
+            return Err(VaultError::InvalidGroupOperation(
+                "cannot delete the root group".into(),
+            ));
+        }
+
+        let already_in_bin = is_in_recycle_bin(&unlocked.database, group_uuid);
+        let use_recycle_bin = !permanent
+            && unlocked.database.meta.recycle_bin_enabled
+            && !already_in_bin
+            && unlocked.database.meta.recycle_bin_uuid != group_uuid;
+
+        let (mut group, old_parent_uuid) =
+            remove_group_recursive(&mut unlocked.database.root, group_uuid)
+                .ok_or(VaultError::GroupNotFound(group_uuid))?;
+
+        let now = Utc::now();
+        if use_recycle_bin {
+            let bin_uuid = ensure_recycle_bin(&mut unlocked.database, now);
+            group.previous_parent_group = Some(old_parent_uuid);
+            group.times.touch_moved(now);
+            if let Some(bin) = unlocked.database.find_group_mut(bin_uuid) {
+                bin.groups.push(group);
+            }
+        } else {
+            if unlocked.database.meta.recycle_bin_uuid == group_uuid {
+                unlocked.database.meta.recycle_bin_uuid = Uuid::nil();
+                unlocked.database.meta.recycle_bin_changed = Some(now);
+            }
+            record_group_tombstones(&group, now, &mut unlocked.database.deleted_objects);
+        }
+
+        unlocked.dirty = true;
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Entry CRUD, History & Attachments
+    // -------------------------------------------------------------------------
+
+    /// Inserts a new [`Entry`] into `group_uuid` and returns its UUID.
+    ///
+    /// # Errors
+    /// Returns [`VaultError::Locked`] or [`VaultError::GroupNotFound`].
+    pub fn add_entry(&mut self, group_uuid: Uuid, entry: Entry) -> Result<Uuid, VaultError> {
+        let unlocked = self.state.as_mut().ok_or(VaultError::Locked)?;
+        let group = unlocked
+            .database
+            .find_group_mut(group_uuid)
+            .ok_or(VaultError::GroupNotFound(group_uuid))?;
+        let uuid = entry.uuid;
+        group.entries.push(entry);
+        unlocked.dirty = true;
+        Ok(uuid)
+    }
+
+    /// Updates an entry in place, automatically preserving a `<History>` snapshot
+    /// of its pre-edit state (trimmed to database history limits) and updating
+    /// `LastModificationTime`.
+    ///
+    /// # Errors
+    /// Returns [`VaultError::Locked`] or [`VaultError::EntryNotFound`].
+    pub fn update_entry<F>(&mut self, entry_uuid: Uuid, updater: F) -> Result<(), VaultError>
+    where
+        F: FnOnce(&mut Entry),
+    {
+        let unlocked = self.state.as_mut().ok_or(VaultError::Locked)?;
+        let max_items = unlocked.database.meta.history_max_items;
+        let max_size = unlocked.database.meta.history_max_size;
+        let entry = unlocked
+            .database
+            .find_entry_mut(entry_uuid)
+            .ok_or(VaultError::EntryNotFound(entry_uuid))?;
+
+        entry.push_history_snapshot(max_items, max_size);
+        updater(entry);
+        entry.times.touch_modified(Utc::now());
+        unlocked.dirty = true;
+        Ok(())
+    }
+
+    /// Restores an entry's fields and attachments from `entry.history[history_index]`,
+    /// pushing the current state into history first so restoration is non-destructive.
+    ///
+    /// # Errors
+    /// Returns [`VaultError::Locked`], [`VaultError::EntryNotFound`], or
+    /// [`VaultError::HistoryIndexOutOfBounds`].
+    pub fn restore_entry_history(
+        &mut self,
+        entry_uuid: Uuid,
+        history_index: usize,
+    ) -> Result<(), VaultError> {
+        let unlocked = self.state.as_mut().ok_or(VaultError::Locked)?;
+        let max_items = unlocked.database.meta.history_max_items;
+        let max_size = unlocked.database.meta.history_max_size;
+        let entry = unlocked
+            .database
+            .find_entry_mut(entry_uuid)
+            .ok_or(VaultError::EntryNotFound(entry_uuid))?;
+
+        let snapshot = entry.history.get(history_index).cloned().ok_or(
+            VaultError::HistoryIndexOutOfBounds {
+                index: history_index,
+                len: entry.history.len(),
+            },
+        )?;
+
+        entry.push_history_snapshot(max_items, max_size);
+        let original_uuid = entry.uuid;
+        let original_creation = entry.times.creation_time;
+        let preserved_history = std::mem::take(&mut entry.history);
+
+        *entry = snapshot;
+        entry.uuid = original_uuid;
+        entry.times.creation_time = original_creation;
+        entry.times.touch_modified(Utc::now());
+        entry.history = preserved_history;
+        entry.trim_history(max_items, max_size);
+        unlocked.dirty = true;
+        Ok(())
+    }
+
+    /// Moves `entry_uuid` into `target_group_uuid`, updating `LocationChanged`
+    /// and `PreviousParentGroup`.
+    ///
+    /// # Errors
+    /// Returns [`VaultError::Locked`], [`VaultError::EntryNotFound`], or [`VaultError::GroupNotFound`].
+    pub fn move_entry(
+        &mut self,
+        entry_uuid: Uuid,
+        target_group_uuid: Uuid,
+    ) -> Result<(), VaultError> {
+        let unlocked = self.state.as_mut().ok_or(VaultError::Locked)?;
+        if unlocked.database.find_group(target_group_uuid).is_none() {
+            return Err(VaultError::GroupNotFound(target_group_uuid));
+        }
+        let (mut entry, old_parent_uuid) =
+            remove_entry_recursive(&mut unlocked.database.root, entry_uuid)
+                .ok_or(VaultError::EntryNotFound(entry_uuid))?;
+        entry.previous_parent_group = Some(old_parent_uuid);
+        entry.times.touch_moved(Utc::now());
+
+        let dest = unlocked
+            .database
+            .find_group_mut(target_group_uuid)
+            .ok_or(VaultError::GroupNotFound(target_group_uuid))?;
+        dest.entries.push(entry);
+        unlocked.dirty = true;
+        Ok(())
+    }
+
+    /// Deletes an entry: moves it to the Recycle Bin when enabled (unless
+    /// `permanent` is `true` or already inside the Recycle Bin), or permanently
+    /// deletes it and appends a `<DeletedObject>` tombstone.
+    ///
+    /// # Errors
+    /// Returns [`VaultError::Locked`] or [`VaultError::EntryNotFound`].
+    pub fn delete_entry(&mut self, entry_uuid: Uuid, permanent: bool) -> Result<(), VaultError> {
+        let unlocked = self.state.as_mut().ok_or(VaultError::Locked)?;
+        let already_in_bin = is_entry_in_recycle_bin(&unlocked.database, entry_uuid);
+        let use_recycle_bin =
+            !permanent && unlocked.database.meta.recycle_bin_enabled && !already_in_bin;
+
+        let (mut entry, old_parent_uuid) =
+            remove_entry_recursive(&mut unlocked.database.root, entry_uuid)
+                .ok_or(VaultError::EntryNotFound(entry_uuid))?;
+
+        let now = Utc::now();
+        if use_recycle_bin {
+            let bin_uuid = ensure_recycle_bin(&mut unlocked.database, now);
+            entry.previous_parent_group = Some(old_parent_uuid);
+            entry.times.touch_moved(now);
+            if let Some(bin) = unlocked.database.find_group_mut(bin_uuid) {
+                bin.entries.push(entry);
+            }
+        } else {
+            unlocked.database.deleted_objects.push(DeletedObject {
+                uuid: entry.uuid,
+                deletion_time: now,
+                unknown_elements: Vec::new(),
+            });
+        }
+
+        unlocked.dirty = true;
+        Ok(())
+    }
+
+    /// Attaches a binary file to `entry_uuid` using SHA-256 deduplication in
+    /// [`mykeepass_kdbx::BinaryPool`], recording a history snapshot first.
+    ///
+    /// Returns the assigned binary pool `Ref` ID.
+    ///
+    /// # Errors
+    /// Returns [`VaultError::Locked`] or [`VaultError::EntryNotFound`].
+    pub fn attach_file(
+        &mut self,
+        entry_uuid: Uuid,
+        attachment_name: impl Into<String>,
+        data: Vec<u8>,
+        protected: bool,
+    ) -> Result<usize, VaultError> {
+        let unlocked = self.state.as_mut().ok_or(VaultError::Locked)?;
+        if unlocked.database.find_entry(entry_uuid).is_none() {
+            return Err(VaultError::EntryNotFound(entry_uuid));
+        }
+
+        let ref_id = unlocked.database.binaries.add(data, protected);
+        let max_items = unlocked.database.meta.history_max_items;
+        let max_size = unlocked.database.meta.history_max_size;
+        let name = attachment_name.into();
+
+        let entry = unlocked
+            .database
+            .find_entry_mut(entry_uuid)
+            .ok_or(VaultError::EntryNotFound(entry_uuid))?;
+        entry.push_history_snapshot(max_items, max_size);
+
+        if let Some(existing) = entry.binaries.iter_mut().find(|b| b.key == name) {
+            existing.ref_id = ref_id;
+        } else {
+            entry.binaries.push(BinaryRef { key: name, ref_id });
+        }
+        entry.times.touch_modified(Utc::now());
+        unlocked.dirty = true;
+        Ok(ref_id)
+    }
+
+    /// Reads a binary attachment from `entry_uuid` by attachment name.
+    ///
+    /// # Errors
+    /// Returns [`VaultError::Locked`], [`VaultError::EntryNotFound`], or
+    /// [`VaultError::AttachmentNotFound`].
+    pub fn read_attachment(
+        &self,
+        entry_uuid: Uuid,
+        attachment_name: &str,
+    ) -> Result<&BinaryAttachment, VaultError> {
+        let db = self.database()?;
+        let entry = db
+            .find_entry(entry_uuid)
+            .ok_or(VaultError::EntryNotFound(entry_uuid))?;
+        let bin_ref = entry
+            .binaries
+            .iter()
+            .find(|b| b.key == attachment_name)
+            .ok_or_else(|| VaultError::AttachmentNotFound(attachment_name.to_owned()))?;
+        db.binaries
+            .get(bin_ref.ref_id)
+            .ok_or_else(|| VaultError::AttachmentNotFound(attachment_name.to_owned()))
+    }
+
+    /// Removes a named binary attachment reference from `entry_uuid`.
+    ///
+    /// Any unreferenced blobs are automatically garbage-collected on save.
+    ///
+    /// # Errors
+    /// Returns [`VaultError::Locked`], [`VaultError::EntryNotFound`], or
+    /// [`VaultError::AttachmentNotFound`].
+    pub fn remove_attachment(
+        &mut self,
+        entry_uuid: Uuid,
+        attachment_name: &str,
+    ) -> Result<(), VaultError> {
+        let unlocked = self.state.as_mut().ok_or(VaultError::Locked)?;
+        let max_items = unlocked.database.meta.history_max_items;
+        let max_size = unlocked.database.meta.history_max_size;
+        let entry = unlocked
+            .database
+            .find_entry_mut(entry_uuid)
+            .ok_or(VaultError::EntryNotFound(entry_uuid))?;
+        let idx = entry
+            .binaries
+            .iter()
+            .position(|b| b.key == attachment_name)
+            .ok_or_else(|| VaultError::AttachmentNotFound(attachment_name.to_owned()))?;
+
+        entry.push_history_snapshot(max_items, max_size);
+        entry.binaries.remove(idx);
+        entry.times.touch_modified(Utc::now());
+        unlocked.dirty = true;
+        Ok(())
+    }
+
+    /// Returns the format version of the currently unlocked database.
+    ///
+    /// # Errors
+    /// Returns [`VaultError::Locked`] if the vault is locked.
+    pub fn format_version(&self) -> Result<FormatVersion, VaultError> {
+        Ok(self.database()?.config.version)
+    }
+
+    fn make_cr_adapter(
+        &self,
+        credentials: &MasterCredentials,
+    ) -> Result<Option<ChallengeResponseAdapter>, VaultError> {
+        build_cr_adapter(self.challenge_response.as_ref(), credentials)
+    }
+}
+
+fn build_cr_adapter(
+    provider: Option<&Arc<dyn ChallengeResponseProvider>>,
+    credentials: &MasterCredentials,
+) -> Result<Option<ChallengeResponseAdapter>, VaultError> {
+    match credentials.challenge_response_slot {
+        Some(slot) => {
+            let prov = provider.ok_or_else(|| {
+                VaultError::Platform(crate::error::PlatformError::Unavailable(
+                    "challenge-response provider is not configured".into(),
+                ))
+            })?;
+            Ok(Some(ChallengeResponseAdapter::new(Arc::clone(prov), slot)))
+        }
+        None => Ok(None),
+    }
+}
+
+fn ensure_recycle_bin(db: &mut Database, now: chrono::DateTime<Utc>) -> Uuid {
+    if !db.meta.recycle_bin_uuid.is_nil() && db.find_group(db.meta.recycle_bin_uuid).is_some() {
+        return db.meta.recycle_bin_uuid;
+    }
+    let mut bin = Group::new("Recycle Bin");
+    bin.icon_id = 43; // Standard KeePass trash icon
+    bin.enable_searching = Some(false);
+    bin.enable_auto_type = Some(false);
+    let bin_uuid = bin.uuid;
+    db.root.groups.push(bin);
+    db.meta.recycle_bin_uuid = bin_uuid;
+    db.meta.recycle_bin_changed = Some(now);
+    bin_uuid
+}
+
+fn is_in_recycle_bin(db: &Database, group_uuid: Uuid) -> bool {
+    if db.meta.recycle_bin_uuid.is_nil() {
+        return false;
+    }
+    db.find_group(db.meta.recycle_bin_uuid)
+        .is_some_and(|bin| bin.find_group(group_uuid).is_some())
+}
+
+fn is_entry_in_recycle_bin(db: &Database, entry_uuid: Uuid) -> bool {
+    if db.meta.recycle_bin_uuid.is_nil() {
+        return false;
+    }
+    db.find_group(db.meta.recycle_bin_uuid)
+        .is_some_and(|bin| bin.find_entry(entry_uuid).is_some())
+}
+
+fn remove_group_recursive(parent: &mut Group, target: Uuid) -> Option<(Group, Uuid)> {
+    if let Some(pos) = parent.groups.iter().position(|g| g.uuid == target) {
+        return Some((parent.groups.remove(pos), parent.uuid));
+    }
+    for sub in &mut parent.groups {
+        if let Some(found) = remove_group_recursive(sub, target) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn remove_entry_recursive(parent: &mut Group, target: Uuid) -> Option<(Entry, Uuid)> {
+    if let Some(pos) = parent.entries.iter().position(|e| e.uuid == target) {
+        return Some((parent.entries.remove(pos), parent.uuid));
+    }
+    for sub in &mut parent.groups {
+        if let Some(found) = remove_entry_recursive(sub, target) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn record_group_tombstones(
+    group: &Group,
+    now: chrono::DateTime<Utc>,
+    out: &mut Vec<DeletedObject>,
+) {
+    for entry in &group.entries {
+        out.push(DeletedObject {
+            uuid: entry.uuid,
+            deletion_time: now,
+            unknown_elements: Vec::new(),
+        });
+    }
+    for sub in &group.groups {
+        record_group_tombstones(sub, now, out);
+    }
+    out.push(DeletedObject {
+        uuid: group.uuid,
+        deletion_time: now,
+        unknown_elements: Vec::new(),
+    });
+}

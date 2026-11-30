@@ -18,8 +18,19 @@ hard invariants.
     packaging script lint), `.github/workflows/build.yml`, `packaging/`
     (Linux `.deb`/APT/Arch, macOS universal `.app`/DMG/Cask, Windows NSIS,
     Cloudwalker Labs GPG release key), and `site/` landing page builder.
-- **Next milestone:** **Phase 1 — Lossless KDBX 4.0/4.1 Engine & Core Vault**
-  (see [`docs/PLAN.md`](PLAN.md#phase-1--lossless-kdbx-4041-engine--core-vault)).
+  - **Phase 1 — Lossless KDBX 4.0/4.1 Engine & Core Vault:** Pure-Rust
+    lossless KDBX 4.0/4.1 codec + KDBX 3.1 reader & upgrade path in
+    `crates/mykeepass-kdbx` (Argon2d/Argon2id/AES-KDF, AES-256-CBC/ChaCha20/
+    Twofish-256-CBC, ChaCha20/Salsa20 inner stream, GZip, composite keys with
+    v1/v2 XML/raw/hex/arbitrary keyfiles & `ChallengeResponseKey`, lossless
+    unknown XML/`CustomData`/`KPEX_PASSKEY_*`/`CustomIcons`/`History`/
+    `DeletedObjects` preservation, `<Binaries>` SHA-256 deduplication & GC,
+    atomic local writes), verified against real KeePassXC 2.8.0 KDBX
+    3.1/4.0/4.1 fixtures in `tests/fixtures/`, plus `crates/mykeepass-core`
+    `VaultService`, `LocalBackupStore`, ranked search, and CSPRNG
+    password/passphrase generator.
+- **Next milestone:** **Phase 2 — Entry-Level Merge & Background WebDAV Sync**
+  (see [`docs/PLAN.md`](PLAN.md#phase-2--entry-level-merge--background-webdav-sync)).
 
 ## Ground rules
 
@@ -54,17 +65,21 @@ Every PR must pass all of the following before merge:
 - [ ] `cargo about generate --locked --fail about.hbs -o THIRD_PARTY_LICENSES.html`
 - [ ] Relevant docs (`docs/HANDOFF.md`, `docs/ARCHITECTURE.md`, ADRs) updated
 
-## What to build next (Phase 1)
+## What to build next (Phase 2)
 
-1. Implement the pure-Rust lossless KDBX 4.0/4.1 parser & writer (plus KDBX 3.1
-   reader) in `crates/mykeepass-kdbx` using RustCrypto (`argon2`, `aes`,
-   `chacha20`, `twofish`, `salsa20`, `sha2`, `hmac`) and `quick-xml`.
-2. Implement composite key derivation (master password, keyfiles v1/v2 XML /
-   32-byte raw / 64-byte hex / arbitrary file, and `ChallengeResponseProvider`
-   hook) with `secrecy` / `zeroize` secret memory hygiene.
-3. Implement lossless XML preservation (`CustomData`, unrecognized elements,
-   `KPEX_PASSKEY_*`, custom icons, `History`, `DeletedObjects`) and `<Binaries>`
-   attachment pool with SHA-256 deduplication and GC.
-4. Implement `crates/mykeepass-core` vault service, search, password/passphrase
-   generator, and atomic local saves, verified against real KeePassXC KDBX 4.1
-   fixture databases in `tests/fixtures/`.
+1. Implement the pure, deterministic entry/group/metadata/attachment merger in
+   `crates/mykeepass-merge` with `proptest` property tests verifying
+   idempotency, lossless history preservation, `LocationChanged` moves,
+   `DeletedObjects` tombstone dominance, and collision-free binary `Ref`
+   remapping.
+2. Define the async `RemoteStorage` trait and unlocked-only background sync
+   state machine in `crates/mykeepass-sync` (unlock check, debounced save,
+   periodic poll, manual sync, rolling pre-merge backups via `BackupStore`,
+   exponential backoff, master-key-mismatch safe abort).
+3. Implement `crates/mykeepass-sync-webdav` (`reqwest` + `rustls` +
+   `quick-xml`): `PROPFIND`, `If-Match` / `If-None-Match` ETags,
+   Basic/Digest/Bearer auth, custom root CA pinning, and `412 Precondition
+   Failed` retry-with-remerge.
+4. Verify end-to-end against an ephemeral `127.0.0.1:0` WebDAV test server for
+   concurrent edits, 412 retries, deletions, attachment merges, offline queues,
+   and master key mismatch handling.
