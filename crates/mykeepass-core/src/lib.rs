@@ -73,6 +73,7 @@ mod tests {
         assert_eq!(PASSKEY_ATTRIBUTE_PREFIX, "KPEX_PASSKEY_");
     }
 
+    #[allow(clippy::too_many_lines)]
     #[test]
     fn vault_service_end_to_end_crud_history_attachments_search_and_backups()
     -> Result<(), VaultError> {
