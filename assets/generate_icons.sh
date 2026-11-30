@@ -17,7 +17,7 @@ trap 'rm -rf "$tmp"' EXIT
 
 # Drop timestamps and other metadata so unchanged icons re-render to the
 # same bytes.
-png_opts=(-strip -define png:exclude-chunks=date,time)
+png_opts=(-strip -define 'png:exclude-chunks=date,time')
 
 # render <svg> <size> <out.png>
 render() {
