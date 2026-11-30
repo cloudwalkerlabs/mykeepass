@@ -1,0 +1,105 @@
+# Checks every change: the "Done means" list in docs/HANDOFF.md.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    name: Rust
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Linux desktop build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libxkbcommon-dev libwayland-dev libdbus-1-dev
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo fmt --all --check
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit@0.22.2
+      - name: Dependency security and boundary checks
+        run: |
+          # lru is pulled in by iced's optional wgpu renderer, which we never
+          # enable. Fail if it becomes selected on ANY platform.
+          cargo tree --workspace --target all --locked -e normal,build,dev --prefix none > "$RUNNER_TEMP/mykeepass-dependencies.txt"
+          if grep -q '^lru ' "$RUNNER_TEMP/mykeepass-dependencies.txt"; then
+            echo "lru is now selected; revisit RUSTSEC-2026-0253 before shipping"
+            exit 1
+          fi
+          if grep -q '^wgpu ' "$RUNNER_TEMP/mykeepass-dependencies.txt"; then
+            echo "wgpu is now selected; iced must stay on tiny-skia"
+            exit 1
+          fi
+
+          # Enforce the two-tier mobile-ready boundary: Portable Core crates
+          # must remain pure Rust with zero desktop crates and zero C FFI.
+          forbidden='^(iced|wgpu|ksni|tray-icon|rfd|arboard|interprocess|keyring|nusb|rusb|openssl-sys|libsodium-sys) '
+          for crate in \
+            mykeepass-kdbx \
+            mykeepass-passkey \
+            mykeepass-merge \
+            mykeepass-sync \
+            mykeepass-sync-webdav \
+            mykeepass-core; do
+            deps=$(cargo tree -p "$crate" --target all --locked -e normal --prefix none)
+            if printf '%s\n' "$deps" | grep -Eq "$forbidden"; then
+              echo "Portable Core crate $crate pulled in a forbidden desktop or C FFI dependency:"
+              printf '%s\n' "$deps" | grep -E "$forbidden"
+              exit 1
+            fi
+          done
+
+          cargo audit --deny unsound
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --all-targets --locked
+      - name: Native Messaging proxy builds without iced
+        run: |
+          cargo build -p mykeepass-proxy --locked
+          count=$(cargo tree -p mykeepass-proxy -e normal --locked --prefix none | grep -c '^iced' || true)
+          if [ "$count" != 0 ]; then
+            echo "iced is in mykeepass-proxy's dependency tree"
+            exit 1
+          fi
+
+  # Every dependency's license must be one about.toml accepts: the packages
+  # ship their notices, and a new license needs a decision first.
+  licenses:
+    name: Licenses
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about@0.9
+      - run: cargo about generate --locked --fail about.hbs -o THIRD_PARTY_LICENSES.html
+
+  packaging-lint:
+    name: Packaging scripts
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Lint packaging and site scripts
+        run: |
+          shellcheck assets/generate_icons.sh packaging/release_key.sh packaging/linux/*.sh packaging/macos/*.sh
+          python3 -m py_compile site/build.py
