@@ -1,0 +1,34 @@
+# MyKeePass's Homebrew cask, for the cloudwalkerlabs/homebrew-tap tap:
+#
+#   brew install cloudwalkerlabs/tap/mykeepass
+#
+# The Build workflow fills in the @...@ fields (packaging/macos/cask.sh) and
+# pushes the result to the tap as Casks/mykeepass.rb with each release.
+cask "mykeepass" do
+  version "@VERSION@"
+  sha256 "@SHA256@"
+
+  url "@URL@"
+  name "MyKeePass"
+  desc "Pure-Rust KeePass password manager with WebDAV sync and browser passkeys"
+  homepage "https://cloudwalkerlabs.github.io/mykeepass/"
+
+  depends_on macos: :monterey
+
+  app "MyKeePass.app"
+  binary "#{appdir}/MyKeePass.app/Contents/MacOS/mykeepass-proxy"
+
+  # The app is signed with a self-signed certificate, not notarized, so
+  # Gatekeeper would refuse the copy Homebrew marked as downloaded.
+  postflight_steps do
+    run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{appdir}}/MyKeePass.app"]
+  end
+
+  uninstall quit: "dev.fanchao.MyKeePass"
+
+  zap trash: [
+    "~/Library/Application Support/dev.fanchao.MyKeePass",
+    "~/Library/Application Support/MyKeePass",
+    "~/Library/LaunchAgents/dev.fanchao.MyKeePass*.plist",
+  ]
+end

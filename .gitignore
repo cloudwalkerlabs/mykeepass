@@ -2,3 +2,5 @@
 .idea
 /_site/
 /THIRD_PARTY_LICENSES.html
+__pycache__/
+*.pyc

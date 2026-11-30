@@ -1,0 +1,567 @@
+# Builds MyKeePass when a release is published and attaches the packages to
+# the release: a universal macOS .app in a DMG, a Windows installer, Debian
+# packages for amd64 and arm64 (mykeepass + mykeepass-proxy), a PKGBUILD that
+# repackages those for Arch Linux, and SHA256SUMS of them all, signed with the
+# release key. It can also be run by hand (Actions -> Build -> Run workflow),
+# leaving the packages as run artifacts.
+# After a full release it also publishes the website (site/) with the apt
+# repository, the Homebrew cask (cloudwalkerlabs/homebrew-tap) and the AUR
+# package (mykeepass-bin). The scripts it runs are in packaging/.
+#
+# Organization secrets of cloudwalkerlabs (shared across apps; repository
+# secrets of the same name override them; without them a manual run still
+# builds with an ad-hoc signed macOS app):
+#   MACOS_CERT_P12, MACOS_CERT_PASSWORD  the self-signed "Cloudwalker Labs
+#       Code Signing" certificate, base64, and its password
+#   RELEASE_GPG_KEY, RELEASE_GPG_PASSPHRASE  the release key's signing
+#       subkey (packaging/release_key.sh) and its passphrase
+#   AUR_SSH_KEY  an SSH key of the AUR account that maintains mykeepass-bin
+#   TAP_DEPLOY_KEY  a deploy key of cloudwalkerlabs/homebrew-tap, with
+#       write access
+name: Build
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version shown to users, e.g. v0.1.0 (default: dev)"
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # The app's version comes from the release tag (or the manual run's input)
+  # as MAJOR.MINOR.PATCH, with an optional leading "v"; the build number is
+  # this workflow's run number. Without one, the app says "dev".
+  version:
+    name: Version
+    runs-on: ubuntu-24.04
+    outputs:
+      # In file names.
+      name: ${{ steps.version.outputs.name }}
+      # What the app reports, with a "v" in front (MYKEEPASS_VERSION;
+      # empty: git describe).
+      app: ${{ steps.version.outputs.app }}
+      # Numeric, for macOS's Info.plist and Windows's file version.
+      numeric: ${{ steps.version.outputs.numeric }}
+      deb: ${{ steps.version.outputs.deb }}
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - id: version
+        env:
+          TAG: ${{ github.event.release.tag_name || inputs.version }}
+          SHA: ${{ github.sha }}
+        run: |
+          if [ -n "$TAG" ]; then
+            version="${TAG#v}"
+            # macOS and Windows only accept numeric versions.
+            if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::Version '$TAG' isn't MAJOR.MINOR.PATCH (optionally prefixed with v)"
+              exit 1
+            fi
+            echo "name=$version" >> "$GITHUB_OUTPUT"
+            echo "app=$version" >> "$GITHUB_OUTPUT"
+            echo "numeric=$version" >> "$GITHUB_OUTPUT"
+            echo "deb=$version" >> "$GITHUB_OUTPUT"
+            echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          else
+            echo "name=dev-${SHA::7}" >> "$GITHUB_OUTPUT"
+            echo "numeric=0.0.0" >> "$GITHUB_OUTPUT"
+            # Sorts before any release.
+            echo "deb=0.0.0~dev+${SHA::7}" >> "$GITHUB_OUTPUT"
+          fi
+
+  # The release and website jobs sign with the release key, but run only
+  # for a release: check here, on every run, that its secrets can sign.
+  release-key:
+    name: Release key
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - env:
+          RELEASE_GPG_KEY: ${{ secrets.RELEASE_GPG_KEY }}
+          RELEASE_GPG_PASSPHRASE: ${{ secrets.RELEASE_GPG_PASSPHRASE }}
+        run: |
+          if [ -z "$RELEASE_GPG_KEY" ]; then
+            echo "::warning::No RELEASE_GPG_KEY secret: a release can't be signed"
+            exit 0
+          fi
+          packaging/release_key.sh "$RUNNER_TEMP/gnupg"
+
+  macos:
+    name: macOS (universal)
+    needs: version
+    runs-on: macos-15
+    env:
+      MYKEEPASS_VERSION: ${{ needs.version.outputs.app }}
+      # Keep in step with packaging/macos/build_app.sh.
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+      # The code signing certificate's SHA-256 fingerprint; a MACOS_CERT_P12
+      # with any other certificate fails the build.
+      MACOS_CERT_SHA256: D36C2948617F1477884B9ECBF47DA9385AF0F47E9794E2DBD68980B5FDBDA164
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # git describe, for a dev build's version.
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about@0.9
+      - run: |
+          # Separate builds for the desktop app and the proxy binary.
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --locked -p mykeepass-app --target "$target"
+            cargo build --release --locked -p mykeepass-proxy --target "$target"
+          done
+          cargo about generate --locked --fail about.hbs -o target/THIRD_PARTY_LICENSES.html
+      - name: Import the code signing certificate
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+        run: |
+          if [ -z "$MACOS_CERT_P12" ]; then
+            echo "::warning::No MACOS_CERT_P12 secret: the app is signed ad hoc"
+            exit 0
+          fi
+          keychain=$RUNNER_TEMP/signing.keychain-db
+          password=$(openssl rand -hex 16)
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          printf '%s' "$MACOS_CERT_P12" | base64 --decode >"$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k "$keychain" \
+            -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/cert.p12"
+          # Lets codesign use the key without a prompt.
+          security set-key-partition-list -S apple-tool:,apple:,codesign: \
+            -s -k "$password" "$keychain" >/dev/null
+          # shellcheck disable=SC2046 # The existing keychains, one per word.
+          security list-keychains -d user -s "$keychain" \
+            $(security list-keychains -d user | tr -d '"')
+          hashes=$(security find-certificate -a -Z "$keychain")
+          sha256=$(echo "$hashes" | awk '/SHA-256 hash:/ { print $3 }')
+          if [ "$sha256" != "$MACOS_CERT_SHA256" ]; then
+            echo "::error::MACOS_CERT_P12 holds certificate $sha256, not $MACOS_CERT_SHA256"
+            exit 1
+          fi
+          # codesign takes the identity by its SHA-1.
+          sha1=$(echo "$hashes" | awk '/SHA-1 hash:/ { print $3 }')
+          echo "MYKEEPASS_CODESIGN_IDENTITY=$sha1" >>"$GITHUB_ENV"
+      - name: Package
+        run: |
+          packaging/macos/build_app.sh \
+            "${{ needs.version.outputs.numeric }}" "${{ github.run_number }}" \
+            "dist/mykeepass-${{ needs.version.outputs.name }}-macos-universal.dmg" \
+            target/THIRD_PARTY_LICENSES.html \
+            target/aarch64-apple-darwin/release \
+            target/x86_64-apple-darwin/release
+      - name: Check the bundle
+        run: |
+          app=dist/MyKeePass.app
+          lipo "$app/Contents/MacOS/MyKeePass" -verify_arch arm64 x86_64
+          lipo "$app/Contents/MacOS/mykeepass-proxy" -verify_arch arm64 x86_64
+          codesign --verify --deep --strict --verbose=2 "$app"
+          codesign --display --requirements - "$app"
+          if [ -n "${MYKEEPASS_CODESIGN_IDENTITY:-}" ]; then
+            codesign --display --requirements - "$app" 2>&1 |
+              grep -qi "H\"$MYKEEPASS_CODESIGN_IDENTITY\""
+            codesign --display --requirements - "$app/Contents/MacOS/mykeepass-proxy" 2>&1 |
+              grep -qi "H\"$MYKEEPASS_CODESIGN_IDENTITY\""
+          fi
+          plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist"
+          plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist"
+          plutil -extract CFBundleVersion raw "$app/Contents/Info.plist"
+          "$app/Contents/MacOS/MyKeePass" --version
+          "$app/Contents/MacOS/mykeepass-proxy" --version
+          test -s "$app/Contents/Resources/THIRD_PARTY_LICENSES.html"
+          test -s "$app/Contents/Resources/LICENSE"
+          plutil -extract CFBundleLocalizations json -o - "$app/Contents/Info.plist"
+          rm -rf "$app"
+      - name: Check the Homebrew cask
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_ANALYTICS: "1"
+        run: |
+          dmg=$(ls dist/*.dmg)
+          brew tap-new --no-git mykeepass/local
+          tap=$(brew --repository mykeepass/local)
+          mkdir -p "$tap/Casks"
+          packaging/macos/cask.sh "${{ needs.version.outputs.numeric }}" \
+            "file://$PWD/$dmg" "$dmg" >"$tap/Casks/mykeepass.rb"
+          cat "$tap/Casks/mykeepass.rb"
+          brew style "$tap/Casks/mykeepass.rb" ||
+            echo "::warning::brew style has comments on the cask"
+          brew install --cask mykeepass/local/mykeepass
+          app=/Applications/MyKeePass.app
+          if xattr -p com.apple.quarantine "$app" 2>/dev/null; then
+            echo "::error::$app is still quarantined"
+            exit 1
+          fi
+          mykeepass-proxy --version
+          brew uninstall --cask mykeepass
+          test ! -e "$app"
+          brew untap mykeepass/local
+      - name: Remove the signing keychain
+        if: always()
+        run: security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2>/dev/null || true
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos
+          path: dist/*
+          if-no-files-found: error
+
+  windows:
+    name: Windows (x64)
+    needs: version
+    runs-on: windows-2025
+    env:
+      MYKEEPASS_VERSION: ${{ needs.version.outputs.app }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about@0.9
+      - run: |
+          cargo build --release --locked -p mykeepass-app
+          cargo build --release --locked -p mykeepass-proxy
+          cargo about generate --locked --fail about.hbs -o target/THIRD_PARTY_LICENSES.html
+      - name: Install NSIS
+        run: |
+          choco install nsis --no-progress -y
+          echo "C:\Program Files (x86)\NSIS" >> "$GITHUB_PATH"
+      - name: Package
+        run: |
+          mkdir dist
+          # makensis wants Windows paths.
+          root=$(cygpath -w "$PWD")
+          makensis -V3 \
+            "-DVERSION=${{ needs.version.outputs.name }}" \
+            "-DFILE_VERSION=${{ needs.version.outputs.numeric }}.${{ github.run_number }}" \
+            "-DAPP=$root\\target\\release\\mykeepass.exe" \
+            "-DPROXY=$root\\target\\release\\mykeepass-proxy.exe" \
+            "-DLICENSES=$root\\target\\THIRD_PARTY_LICENSES.html" \
+            "-DOUT=$root\\dist\\mykeepass-${{ needs.version.outputs.name }}-windows-x64-setup.exe" \
+            packaging/windows/installer.nsi
+      - name: Check the installer
+        run: |
+          ./dist/*-setup.exe //S
+          dir="$LOCALAPPDATA/Programs/MyKeePass"
+          ls -R "$dir"
+          test -f "$dir/MyKeePass.exe"
+          "$dir/mykeepass-proxy.exe" --version
+          test -s "$dir/THIRD_PARTY_LICENSES.html"
+          reg query 'HKCU\Software\Classes\AppUserModelId\dev.fanchao.MyKeePass'
+          # _?= runs the uninstaller in place, so this waits for it.
+          "$dir/uninstall.exe" //S "_?=$(cygpath -w "$dir")"
+          test ! -e "$dir/MyKeePass.exe"
+          if reg query 'HKCU\Software\Classes\AppUserModelId\dev.fanchao.MyKeePass'; then
+            echo "the uninstaller left the notification id registered"
+            exit 1
+          fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows
+          path: dist/*
+          if-no-files-found: error
+
+  linux:
+    name: Linux (${{ matrix.arch }})
+    needs: version
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    # Build on Debian 12 so the binaries run on Debian 12+ and Ubuntu 22.04+.
+    container: debian:12
+    env:
+      MYKEEPASS_VERSION: ${{ needs.version.outputs.app }}
+    steps:
+      - name: Install Linux build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl git gcc libc6-dev pkg-config dpkg-dev
+          git config --global --add safe.directory '*'
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about@0.9
+      - run: |
+          cargo build --release --locked -p mykeepass-app
+          cargo build --release --locked -p mykeepass-proxy
+          cargo about generate --locked --fail about.hbs -o target/THIRD_PARTY_LICENSES.html
+      - name: Package
+        run: |
+          packaging/linux/build_deb.sh \
+            target/release/mykeepass target/release/mykeepass-proxy \
+            target/THIRD_PARTY_LICENSES.html \
+            "${{ needs.version.outputs.deb }}" dist
+          dpkg-deb --info dist/*.deb
+          dpkg-deb --contents dist/*.deb
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+
+  linux-check:
+    name: Linux (${{ matrix.arch }}) installs and starts
+    needs: linux
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    container: debian:12
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: linux-${{ matrix.arch }}
+          path: dist
+      - run: packaging/linux/check_deb.sh dist/*.deb
+
+  arch:
+    name: Arch Linux PKGBUILD
+    # The PKGBUILD downloads the .debs from the release, so it needs a tag.
+    if: needs.version.outputs.tag != ''
+    needs: [version, linux]
+    runs-on: ubuntu-24.04
+    container: archlinux:base-devel
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: linux-*
+          path: debs
+          merge-multiple: true
+      - env:
+          TAG: ${{ needs.version.outputs.tag }}
+          DEB: ${{ needs.version.outputs.deb }}
+        run: |
+          mkdir dist
+          packaging/linux/pkgbuild.sh "$TAG" \
+            "debs/mykeepass_${DEB}_amd64.deb" "debs/mykeepass_${DEB}_arm64.deb" \
+            > dist/PKGBUILD
+          cat dist/PKGBUILD
+      - name: Check the package
+        env:
+          DEB: ${{ needs.version.outputs.deb }}
+        run: |
+          pacman -Syu --noconfirm
+          # makepkg refuses to run as root.
+          useradd -m builder
+          build=/home/builder/build
+          mkdir "$build"
+          cp dist/PKGBUILD "debs/mykeepass_${DEB}_amd64.deb" "$build/"
+          cp LICENSE "$build/LICENSE-$DEB"
+          chown -R builder "$build"
+          su builder -c "cd $build && makepkg --nodeps --noconfirm && makepkg --printsrcinfo >.SRCINFO"
+          cat "$build/.SRCINFO"
+          pacman -U --noconfirm "$build"/mykeepass-bin-*.pkg.tar.zst
+          mykeepass --version
+          mykeepass-proxy --version
+          test -s /usr/share/licenses/mykeepass-bin/LICENSE
+      - uses: actions/upload-artifact@v7
+        with:
+          name: arch
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Attach to release
+    if: github.event_name == 'release'
+    needs: [macos, windows, linux, linux-check, arch, release-key]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Sign
+        env:
+          RELEASE_GPG_KEY: ${{ secrets.RELEASE_GPG_KEY }}
+          RELEASE_GPG_PASSPHRASE: ${{ secrets.RELEASE_GPG_PASSPHRASE }}
+        run: |
+          (cd dist && sha256sum -- *) >"$RUNNER_TEMP/SHA256SUMS"
+          mv "$RUNNER_TEMP/SHA256SUMS" dist/
+          cat dist/SHA256SUMS
+          packaging/release_key.sh "$RUNNER_TEMP/gnupg"
+          GNUPGHOME=$RUNNER_TEMP/gnupg gpg --detach-sign --armor dist/SHA256SUMS
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"
+
+  # Publishes the website (site/) to GitHub Pages, with its download links
+  # filled in from this release (site/build.py) and the signed apt repository
+  # (packaging/linux/apt_repo.sh) in apt/.
+  # Needs Settings -> Pages -> Source: GitHub Actions.
+  website:
+    name: Website
+    if: github.event_name == 'release' && !github.event.release.prerelease
+    needs: release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    concurrency:
+      group: pages
+      cancel-in-progress: true
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: linux-*
+          path: debs
+          merge-multiple: true
+      - name: Build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+          RELEASE_GPG_KEY: ${{ secrets.RELEASE_GPG_KEY }}
+          RELEASE_GPG_PASSPHRASE: ${{ secrets.RELEASE_GPG_PASSPHRASE }}
+        run: |
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json tagName,url,assets > release.json
+          site/build.py release.json _site
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends apt-utils
+          packaging/release_key.sh "$RUNNER_TEMP/gnupg"
+          GNUPGHOME=$RUNNER_TEMP/gnupg packaging/linux/apt_repo.sh _site/apt debs/*.deb
+      # Debian 13 checks signatures with sqv, Debian 12 with gpgv.
+      - name: Check the apt repository
+        run: |
+          for image in debian:12 debian:13; do
+            docker run --rm -v "$PWD:/w" -w /w "$image" \
+              packaging/linux/check_apt_repo.sh _site/apt
+          done
+      - uses: actions/configure-pages@v6
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: _site
+      - id: deployment
+        uses: actions/deploy-pages@v5
+
+  # Pushes the release's PKGBUILD to the AUR as mykeepass-bin.
+  aur:
+    name: Publish to the AUR
+    if: github.event_name == 'release' && !github.event.release.prerelease
+    needs: [version, release]
+    runs-on: ubuntu-24.04
+    container: archlinux:base-devel
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: arch
+          path: dist
+      - env:
+          AUR_SSH_KEY: ${{ secrets.AUR_SSH_KEY }}
+          VERSION: ${{ needs.version.outputs.deb }}
+        run: |
+          pacman -Syu --noconfirm --needed git openssh
+          ssh=$RUNNER_TEMP/ssh
+          install -d -m 700 "$ssh"
+          printf '%s\n' "$AUR_SSH_KEY" >"$ssh/key"
+          chmod 600 "$ssh/key"
+          # From ssh-keyscan, matching the fingerprint aur.archlinux.org
+          # publishes (SHA256:RFzBCUItH9LZS0cKB5UE6ceAYhBD5C8GeOBip8Z11+4).
+          echo 'aur.archlinux.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEuBKrPzbawxA/k2g6NcyV5jmqwJ2s+zpgZGZ7tpLIcN' >"$ssh/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $ssh/key -o IdentitiesOnly=yes -o UserKnownHostsFile=$ssh/known_hosts -o StrictHostKeyChecking=yes"
+          git config --global --add safe.directory '*'
+          git clone ssh://aur@aur.archlinux.org/mykeepass-bin.git aur
+          cp dist/PKGBUILD aur/
+          # makepkg refuses to run as root.
+          useradd -m builder
+          chown -R builder aur
+          su builder -c "cd $PWD/aur && makepkg --printsrcinfo >.SRCINFO"
+          cd aur
+          git add PKGBUILD .SRCINFO
+          if git diff --cached --quiet; then
+            echo "mykeepass-bin is already at $VERSION"
+            exit 0
+          fi
+          git -c user.name=fanchao -c user.email=mykeepass@fanchao.dev \
+            commit -m "Update to $VERSION"
+          git push origin HEAD:master
+
+  # Pushes the cask for the release's DMG to the tap
+  # (brew install cloudwalkerlabs/tap/mykeepass).
+  homebrew:
+    name: Publish to the Homebrew tap
+    if: github.event_name == 'release' && !github.event.release.prerelease
+    needs: [version, release]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: macos
+          path: dist
+      - env:
+          TAP_DEPLOY_KEY: ${{ secrets.TAP_DEPLOY_KEY }}
+          TAG: ${{ needs.version.outputs.tag }}
+          VERSION: ${{ needs.version.outputs.numeric }}
+        run: |
+          ssh=$RUNNER_TEMP/ssh
+          install -d -m 700 "$ssh"
+          printf '%s\n' "$TAP_DEPLOY_KEY" >"$ssh/key"
+          chmod 600 "$ssh/key"
+          # GitHub's host key, as https://api.github.com/meta lists it.
+          echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' >"$ssh/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $ssh/key -o IdentitiesOnly=yes -o UserKnownHostsFile=$ssh/known_hosts -o StrictHostKeyChecking=yes"
+          git clone git@github.com:cloudwalkerlabs/homebrew-tap.git "$RUNNER_TEMP/tap"
+          dmg=$(ls dist/*.dmg)
+          mkdir -p "$RUNNER_TEMP/tap/Casks"
+          packaging/macos/cask.sh "$VERSION" \
+            "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$(basename "$dmg")" \
+            "$dmg" >"$RUNNER_TEMP/tap/Casks/mykeepass.rb"
+          cd "$RUNNER_TEMP/tap"
+          git add Casks/mykeepass.rb
+          if git diff --cached --quiet; then
+            echo "The cask is already at $VERSION"
+            exit 0
+          fi
+          git -c user.name=fanchao -c user.email=mykeepass@fanchao.dev \
+            commit -m "mykeepass $VERSION"
+          git push origin HEAD

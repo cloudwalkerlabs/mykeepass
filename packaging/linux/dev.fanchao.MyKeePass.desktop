@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=MyKeePass
+GenericName=Password Manager
+Comment=Pure-Rust KeePass password manager with WebDAV sync and browser passkeys
+TryExec=mykeepass
+Exec=mykeepass
+Icon=dev.fanchao.MyKeePass
+Terminal=false
+Categories=Utility;Security;
+Keywords=KeePass;KDBX;password;passkey;WebDAV;vault;
+StartupNotify=true
+StartupWMClass=dev.fanchao.MyKeePass
+SingleMainWindow=true

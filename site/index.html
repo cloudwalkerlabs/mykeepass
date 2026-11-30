@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MyKeePass: pure-Rust KeePass password manager</title>
+<meta name="description" content="MyKeePass is an open-source, pure-Rust KeePass password manager with lossless KDBX 4.0/4.1 support, automatic WebDAV entry-level sync, and keepassxc-browser autofill and passkeys.">
+<meta name="color-scheme" content="light dark">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<style>
+  :root {
+    --fg: #111827;
+    --muted: #4b5563;
+    --bg: #ffffff;
+    --surface: #f8fafc;
+    --border: #e5e7eb;
+    --accent: #0f766e;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --fg: #f3f4f6;
+      --muted: #9ca3af;
+      --bg: #0b1116;
+      --surface: #111827;
+      --border: #1f2937;
+      --accent: #2dd4bf;
+    }
+  }
+  body {
+    font: 16px/1.6 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    color: var(--fg);
+    background: var(--bg);
+    max-width: 50rem;
+    margin: 0 auto;
+    padding: 2rem 1.25rem 4rem;
+  }
+  header hgroup { display: flex; align-items: center; gap: 1rem; margin-bottom: 1rem; }
+  header hgroup img { width: 64px; height: 64px; }
+  header hgroup h1, header hgroup p { margin: 0; }
+  header hgroup p { color: var(--muted); }
+  nav ul { display: flex; gap: 1.25rem; list-style: none; padding: 0; margin: 0 0 2rem; }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  h2 { margin-top: 2.25rem; }
+  h3 { margin-top: 1.5rem; }
+  table { width: 100%; border-collapse: collapse; margin: 1rem 0; }
+  th, td { text-align: left; padding: 0.6rem 0.75rem; border-bottom: 1px solid var(--border); }
+  pre {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 0.85rem 1rem;
+    overflow-x: auto;
+    font-size: 0.9rem;
+  }
+  code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.9em; }
+  footer { margin-top: 3rem; padding-top: 1rem; border-top: 1px solid var(--border); color: var(--muted); }
+</style>
+</head>
+<body>
+<header>
+  <hgroup>
+    <img src="icon.svg" alt="">
+    <div>
+      <h1>MyKeePass</h1>
+      <p>A pure-Rust KeePass password manager for Linux, macOS, and Windows.</p>
+    </div>
+  </hgroup>
+  <nav>
+    <ul>
+      <li><a href="#download">Download</a></li>
+      <li><a href="https://github.com/cloudwalkerlabs/mykeepass">Source</a></li>
+    </ul>
+  </nav>
+</header>
+
+<main>
+<section>
+  <p>
+    MyKeePass is an open-source, pure-Rust KeePassXC alternative built with
+    <code>#![forbid(unsafe_code)]</code> and a portable headless core designed
+    for both desktop and future native mobile apps.
+  </p>
+  <h2>Highlights</h2>
+  <ul>
+    <li>Lossless KDBX 4.0 / 4.1 read and write (+ KDBX 3.1 read) on pure-Rust cryptography</li>
+    <li>Automatic entry-level WebDAV background sync with ETag <code>If-Match</code> concurrency</li>
+    <li>Drop-in <code>keepassxc-browser</code> login autofill and WebAuthn passkeys (<code>KPEX_PASSKEY_*</code>)</li>
+    <li>Lightweight native desktop UI in Iced (<code>tiny-skia</code>), system tray, auto-lock, and clipboard auto-clear</li>
+    <li>OS biometric quick-unlock and YubiKey HMAC-SHA1 challenge-response</li>
+  </ul>
+</section>
+
+<section id="download">
+  <h2>Download</h2>
+  <p>Latest version: <a href="{{release_url}}">{{tag}}</a></p>
+  <table>
+    <thead><tr><th>Platform</th><th>Package</th><th>Size</th></tr></thead>
+    <tbody>
+      <tr><td>macOS 12+ (Apple Silicon and Intel)</td><td><a href="{{macos_url}}">DMG</a></td><td>{{macos_size}}</td></tr>
+      <tr><td>Windows (x64)</td><td><a href="{{windows_url}}">Installer</a></td><td>{{windows_size}}</td></tr>
+      <tr><td>Debian, Ubuntu (x86_64)</td><td><a href="{{deb_amd64_url}}">.deb</a></td><td>{{deb_amd64_size}}</td></tr>
+      <tr><td>Debian, Ubuntu (arm64)</td><td><a href="{{deb_arm64_url}}">.deb</a></td><td>{{deb_arm64_size}}</td></tr>
+      <tr><td>Arch Linux</td><td><a href="{{arch_url}}">PKGBUILD</a></td><td>{{arch_size}}</td></tr>
+    </tbody>
+  </table>
+
+  <h3>macOS, with Homebrew</h3>
+  <pre><code>brew install cloudwalkerlabs/tap/mykeepass</code></pre>
+
+  <h3>Debian and Ubuntu</h3>
+  <p>Add MyKeePass's signed APT repository:</p>
+  <pre><code>sudo curl -fsSLo /etc/apt/keyrings/mykeepass.gpg https://cloudwalkerlabs.github.io/mykeepass/apt/mykeepass.gpg
+sudo curl -fsSLo /etc/apt/sources.list.d/mykeepass.sources https://cloudwalkerlabs.github.io/mykeepass/apt/mykeepass.sources
+sudo apt update
+sudo apt install mykeepass</code></pre>
+
+  <h3>Arch Linux</h3>
+  <p>
+    Install <a href="https://aur.archlinux.org/packages/mykeepass-bin">mykeepass-bin</a>
+    from the AUR, e.g. <code>yay -S mykeepass-bin</code>.
+  </p>
+
+  <h3>Verifying downloads</h3>
+  <p>
+    Each release has a <code>SHA256SUMS</code> file listing its packages,
+    signed with the Cloudwalker Labs <a href="mykeepass-release.asc">release key</a>,
+    which also signs the APT repository. Its fingerprint is
+    <code>28FB E823 E55F 0E1B 03C8  4298 37F0 8092 1B1E 4AF7</code>:
+  </p>
+  <pre><code>gpg --import mykeepass-release.asc
+gpg --verify SHA256SUMS.asc SHA256SUMS
+sha256sum --check --ignore-missing SHA256SUMS</code></pre>
+  <p>
+    The macOS app is signed with the Cloudwalker Labs certificate, whose
+    SHA-256 fingerprint is
+    <code>D3:6C:29:48:61:7F:14:77:88:4B:9E:CB:F4:7D:A9:38:5A:F0:F4:7E:97:94:E2:DB:D6:89:80:B5:FD:BD:A1:64</code>
+    (<code>codesign -dvvv /Applications/MyKeePass.app</code> shows it as
+    "Cloudwalker Labs Code Signing").
+  </p>
+  <p>
+    Older versions and release notes are on
+    <a href="https://github.com/cloudwalkerlabs/mykeepass/releases">GitHub Releases</a>.
+  </p>
+</section>
+</main>
+
+<footer>
+  <small>MyKeePass is open source under the MIT License. Not affiliated with KeePass or KeePassXC. ·
+  <a href="https://github.com/cloudwalkerlabs/mykeepass">github.com/cloudwalkerlabs/mykeepass</a></small>
+</footer>
+</body>
+</html>
