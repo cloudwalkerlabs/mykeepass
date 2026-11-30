@@ -1,0 +1,15 @@
+[package]
+name = "mykeepass-merge"
+description = "Deterministic entry-level KDBX database merger with lossless history and binary deduplication"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+mykeepass-kdbx.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

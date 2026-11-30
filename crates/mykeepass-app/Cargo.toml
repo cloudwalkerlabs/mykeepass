@@ -1,0 +1,25 @@
+[package]
+name = "mykeepass-app"
+description = "MyKeePass cross-platform desktop application"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "mykeepass"
+path = "src/main.rs"
+
+[dependencies]
+mykeepass-browser.workspace = true
+mykeepass-core.workspace = true
+mykeepass-platform-desktop.workspace = true
+mykeepass-sync.workspace = true
+mykeepass-sync-webdav.workspace = true
+
+[target.'cfg(windows)'.build-dependencies]
+winresource.workspace = true
+
+[lints]
+workspace = true

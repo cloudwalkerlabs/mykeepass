@@ -1,0 +1,17 @@
+[package]
+name = "mykeepass-core"
+description = "Portable headless vault service, platform capability traits, search, and password generator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+mykeepass-kdbx.workspace = true
+mykeepass-passkey.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+
+[lints]
+workspace = true

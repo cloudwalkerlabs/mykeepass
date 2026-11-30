@@ -1,6 +1,47 @@
-[package]
-name = "mykeepass"
+[workspace]
+resolver = "3"
+members = [
+    # Portable Headless Core Tier (100% pure Rust, zero C FFI, zero desktop deps)
+    "crates/mykeepass-kdbx",
+    "crates/mykeepass-passkey",
+    "crates/mykeepass-merge",
+    "crates/mykeepass-sync",
+    "crates/mykeepass-sync-webdav",
+    "crates/mykeepass-core",
+    # Desktop Shell Tier (Linux / macOS / Windows)
+    "crates/mykeepass-platform-desktop",
+    "crates/mykeepass-browser",
+    "crates/mykeepass-proxy",
+    "crates/mykeepass-app",
+]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
+repository = "https://github.com/cloudwalkerlabs/mykeepass"
+publish = false
 
-[dependencies]
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+dbg_macro = "deny"
+
+[workspace.dependencies]
+mykeepass-kdbx = { path = "crates/mykeepass-kdbx" }
+mykeepass-passkey = { path = "crates/mykeepass-passkey" }
+mykeepass-merge = { path = "crates/mykeepass-merge" }
+mykeepass-sync = { path = "crates/mykeepass-sync" }
+mykeepass-sync-webdav = { path = "crates/mykeepass-sync-webdav" }
+mykeepass-core = { path = "crates/mykeepass-core" }
+mykeepass-platform-desktop = { path = "crates/mykeepass-platform-desktop" }
+mykeepass-browser = { path = "crates/mykeepass-browser" }
+
+thiserror = "2"
+zeroize = { version = "1", features = ["derive"] }
+winresource = "0.1"

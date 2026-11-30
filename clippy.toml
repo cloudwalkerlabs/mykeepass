@@ -1,0 +1,15 @@
+doc-valid-idents = [
+    "..",
+    "MyKeePass",
+    "KeePassXC",
+    "KeePassDX",
+    "KeePassium",
+    "WebDAV",
+    "WebAuthn",
+    "YubiKey",
+    "NaCl",
+    "ETag",
+    "UniFFI",
+    "OpenDAL",
+    "RustCrypto",
+]

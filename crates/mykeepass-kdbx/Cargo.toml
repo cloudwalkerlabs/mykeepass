@@ -1,0 +1,15 @@
+[package]
+name = "mykeepass-kdbx"
+description = "Pure-Rust lossless KDBX 3.1/4.0/4.1 codec with keyfiles and binary attachments"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+zeroize.workspace = true
+
+[lints]
+workspace = true

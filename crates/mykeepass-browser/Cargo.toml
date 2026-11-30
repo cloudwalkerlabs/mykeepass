@@ -1,0 +1,16 @@
+[package]
+name = "mykeepass-browser"
+description = "keepassxc-browser NaCl crypto_box protocol server and local IPC listener"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+mykeepass-core.workspace = true
+mykeepass-passkey.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,16 @@
+[package]
+name = "mykeepass-sync"
+description = "RemoteStorage abstraction and unlocked-only background sync orchestrator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+mykeepass-kdbx.workspace = true
+mykeepass-merge.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
