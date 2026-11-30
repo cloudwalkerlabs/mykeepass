@@ -66,3 +66,12 @@ base64 = "0.22"
 hex = "0.4"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 uuid = { version = "1", features = ["v4"] }
+
+# Async runtime, traits, HTTP/TLS, and structured diagnostics (Portable Core compatible)
+async-trait = "0.1"
+http = "1"
+md-5 = "0.10"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "http2"] }
+tokio = { version = "1", default-features = false, features = ["sync", "time", "rt", "macros"] }
+tracing = "0.1"
+url = "2"

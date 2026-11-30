@@ -8,7 +8,32 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+async-trait.workspace = true
+base64.workspace = true
+chrono.workspace = true
+hex.workspace = true
+http.workspace = true
+md-5.workspace = true
+mykeepass-core.workspace = true
 mykeepass-sync.workspace = true
+quick-xml.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+secrecy.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+mykeepass-kdbx.workspace = true
+mykeepass-merge.workspace = true
+rcgen = "0.14"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "net", "io-util"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+uuid.workspace = true
 
 [lints]
 workspace = true

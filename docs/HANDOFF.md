@@ -29,8 +29,23 @@ hard invariants.
     3.1/4.0/4.1 fixtures in `tests/fixtures/`, plus `crates/mykeepass-core`
     `VaultService`, `LocalBackupStore`, ranked search, and CSPRNG
     password/passphrase generator.
-- **Next milestone:** **Phase 2 — Entry-Level Merge & Background WebDAV Sync**
-  (see [`docs/PLAN.md`](PLAN.md#phase-2--entry-level-merge--background-webdav-sync)).
+  - **Phase 2 — Entry-Level Merge & Background WebDAV Sync:** Pure,
+    deterministic entry/group/metadata/icon/custom-data/attachment merger in
+    `crates/mykeepass-merge` verified by `proptest` (idempotency, commutativity,
+    lossless `Entry.History` preservation, `LocationChanged` moves &
+    deterministic cycle-breaking, `DeletedObjects` tombstone dominance &
+    resurrection, collision-free `BinaryRef` remapping), async `RemoteStorage`
+    trait + `sync_once` engine + unlocked-only `SyncOrchestrator` state machine
+    in `crates/mykeepass-sync` (unlock check, debounced local saves, periodic
+    polling, manual sync, rolling pre-merge backups via `BackupStore`,
+    offline queues + exponential backoff, master-key-mismatch safe abort), and
+    pure-Rust `crates/mykeepass-sync-webdav` (`reqwest` + `rustls` +
+    `quick-xml`: `PROPFIND`, `If-Match`/`If-None-Match` ETags, `DirectPut` &
+    `TempPutThenMove`, Basic/Digest/Auto/Bearer auth with `SecretStore`
+    persistence, custom root CA pinning), verified end-to-end against an
+    ephemeral `127.0.0.1:0` HTTP/HTTPS WebDAV test server.
+- **Next milestone:** **Phase 3 — Desktop Platform & Iced (`tiny-skia`) GUI**
+  (see [`docs/PLAN.md`](PLAN.md#phase-3--desktop-platform--iced-tiny-skia-gui)).
 
 ## Ground rules
 
@@ -65,21 +80,18 @@ Every PR must pass all of the following before merge:
 - [ ] `cargo about generate --locked --fail about.hbs -o THIRD_PARTY_LICENSES.html`
 - [ ] Relevant docs (`docs/HANDOFF.md`, `docs/ARCHITECTURE.md`, ADRs) updated
 
-## What to build next (Phase 2)
+## What to build next (Phase 3)
 
-1. Implement the pure, deterministic entry/group/metadata/attachment merger in
-   `crates/mykeepass-merge` with `proptest` property tests verifying
-   idempotency, lossless history preservation, `LocationChanged` moves,
-   `DeletedObjects` tombstone dominance, and collision-free binary `Ref`
-   remapping.
-2. Define the async `RemoteStorage` trait and unlocked-only background sync
-   state machine in `crates/mykeepass-sync` (unlock check, debounced save,
-   periodic poll, manual sync, rolling pre-merge backups via `BackupStore`,
-   exponential backoff, master-key-mismatch safe abort).
-3. Implement `crates/mykeepass-sync-webdav` (`reqwest` + `rustls` +
-   `quick-xml`): `PROPFIND`, `If-Match` / `If-None-Match` ETags,
-   Basic/Digest/Bearer auth, custom root CA pinning, and `412 Precondition
-   Failed` retry-with-remerge.
-4. Verify end-to-end against an ephemeral `127.0.0.1:0` WebDAV test server for
-   concurrent edits, 412 retries, deletions, attachment merges, offline queues,
-   and master key mismatch handling.
+1. Implement desktop platform adapters in `crates/mykeepass-platform-desktop`:
+   OS Keychain (`keyring`), Biometric Quick-Unlock (`LAContext` on macOS,
+   Windows Hello on Windows, Secret Service / polkit on Linux), YubiKey
+   HMAC-SHA1 challenge-response (`challenge_response` crate), system tray
+   (`ksni`+`zbus` on Linux, `tray-icon`+`mundy` on macOS/Windows), timed
+   clipboard auto-clear (`arboard` with `wayland-data-control`), and file
+   dialogs (`rfd`).
+2. Build the Iced (`tiny-skia`) GUI in `crates/mykeepass-app`: Unlock/Create
+   screen, 3-pane workspace (Group Tree, Searchable Entry List, Entry Inspector
+   with file attachments and history viewer/restore), Password Generator modal,
+   WebDAV Sync settings + live status indicator, and idle/sleep auto-lock.
+3. Add headless `iced_test` E2E tests and `Xvfb` smoke tests while verifying
+   zero `wgpu` / `lru` dependency selection.

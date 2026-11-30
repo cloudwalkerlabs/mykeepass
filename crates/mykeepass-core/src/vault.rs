@@ -97,6 +97,14 @@ struct UnlockedVault {
     credentials: MasterCredentials,
     path: Option<PathBuf>,
     dirty: bool,
+    revision: u64,
+}
+
+impl UnlockedVault {
+    const fn mark_dirty(&mut self) {
+        self.dirty = true;
+        self.revision = self.revision.wrapping_add(1);
+    }
 }
 
 /// Stateful portable vault service managing an unlocked KDBX vault session.
@@ -159,6 +167,19 @@ impl VaultService {
         self.state.as_ref().and_then(|s| s.path.as_deref())
     }
 
+    /// Returns the monotonic local revision counter for the unlocked session,
+    /// incremented on every local mutation and merge commit.
+    #[must_use]
+    pub fn revision(&self) -> Option<u64> {
+        self.state.as_ref().map(|s| s.revision)
+    }
+
+    /// Returns the attached [`BackupStore`], if configured.
+    #[must_use]
+    pub fn backup_store(&self) -> Option<&Arc<dyn BackupStore>> {
+        self.backup_store.as_ref()
+    }
+
     /// Locks the vault and immediately drops (zeroizing) the decrypted database
     /// and master credentials from memory.
     pub fn lock(&mut self) {
@@ -183,6 +204,7 @@ impl VaultService {
             credentials,
             path: None,
             dirty: true,
+            revision: 1,
         });
     }
 
@@ -204,6 +226,7 @@ impl VaultService {
             credentials,
             path: None,
             dirty: false,
+            revision: 1,
         });
         Ok(())
     }
@@ -270,7 +293,7 @@ impl VaultService {
     pub fn upgrade_to_v4_1(&mut self) -> Result<(), VaultError> {
         let unlocked = self.state.as_mut().ok_or(VaultError::Locked)?;
         unlocked.database.upgrade_to_v4_1();
-        unlocked.dirty = true;
+        unlocked.mark_dirty();
         Ok(())
     }
 
@@ -285,8 +308,89 @@ impl VaultService {
         let unlocked = self.state.as_mut().ok_or(VaultError::Locked)?;
         unlocked.credentials = new_credentials;
         unlocked.database.meta.master_key_changed = Some(Utc::now());
-        unlocked.dirty = true;
+        unlocked.mark_dirty();
         Ok(())
+    }
+
+    /// Decrypts raw KDBX bytes (e.g., downloaded from a remote sync backend)
+    /// using the currently unlocked vault's master credentials.
+    ///
+    /// # Errors
+    /// Returns [`VaultError::Locked`] if locked, or [`VaultError::Kdbx`]
+    /// (including `KdbxError::InvalidCredentials` on master key mismatch).
+    pub fn decrypt_with_active_credentials(&self, bytes: &[u8]) -> Result<Database, VaultError> {
+        let unlocked = self.state.as_ref().ok_or(VaultError::Locked)?;
+        let adapter = build_cr_adapter(self.challenge_response.as_ref(), &unlocked.credentials)?;
+        let composite = unlocked.credentials.build_composite(adapter.as_ref());
+        Ok(Database::open_bytes(bytes, &composite)?)
+    }
+
+    /// Encrypts `database` to KDBX 4.x bytes using the currently unlocked
+    /// vault's master credentials without mutating the in-memory vault.
+    ///
+    /// # Errors
+    /// Returns [`VaultError::Locked`] if locked or [`VaultError::Kdbx`] on
+    /// serialization/encryption failure.
+    pub fn encrypt_with_active_credentials(
+        &self,
+        database: &mut Database,
+    ) -> Result<Vec<u8>, VaultError> {
+        let unlocked = self.state.as_ref().ok_or(VaultError::Locked)?;
+        let adapter = build_cr_adapter(self.challenge_response.as_ref(), &unlocked.credentials)?;
+        let composite = unlocked.credentials.build_composite(adapter.as_ref());
+        Ok(database.to_bytes(&composite)?)
+    }
+
+    /// Replaces the unlocked in-memory database with a merged [`Database`],
+    /// writes a rolling pre-merge backup snapshot (when a [`BackupStore`] is
+    /// configured on either the call or the service), and atomically persists
+    /// to disk if a local file path is associated.
+    ///
+    /// Returns the updated local revision counter.
+    ///
+    /// # Errors
+    /// Returns [`VaultError`] if locked, backup fails, encryption fails, or
+    /// atomic local write fails.
+    pub fn commit_merged_database(
+        &mut self,
+        mut database: Database,
+        pre_serialized: Option<&[u8]>,
+        extra_backup_store: Option<&dyn BackupStore>,
+    ) -> Result<u64, VaultError> {
+        let vault_id = self.database_hash_hex()?;
+        let path_opt = self.state.as_ref().ok_or(VaultError::Locked)?.path.clone();
+
+        // Snapshot pre-merge local state to backup store(s) before mutating or overwriting.
+        let own_backup = self.backup_store.clone();
+        let backup_target: Option<&dyn BackupStore> = extra_backup_store.or(own_backup.as_deref());
+        if let Some(store) = backup_target {
+            let pre_merge_bytes = if let Some(path) = &path_opt
+                && path.exists()
+            {
+                std::fs::read(path)?
+            } else {
+                self.export_bytes()?
+            };
+            store.save_backup(&vault_id, &pre_merge_bytes)?;
+        }
+
+        // Write merged vault atomically to disk if associated with a local path.
+        if let Some(path) = path_opt {
+            let owned_bytes;
+            let to_write = if let Some(bytes) = pre_serialized {
+                bytes
+            } else {
+                owned_bytes = self.encrypt_with_active_credentials(&mut database)?;
+                &owned_bytes
+            };
+            mykeepass_kdbx::atomic_write(&path, to_write)?;
+        }
+
+        let unlocked = self.state.as_mut().ok_or(VaultError::Locked)?;
+        unlocked.database = database;
+        unlocked.dirty = false;
+        unlocked.revision = unlocked.revision.wrapping_add(1);
+        Ok(unlocked.revision)
     }
 
     /// Serializes the unlocked vault to encrypted KDBX 4.0/4.1 bytes.
@@ -380,7 +484,7 @@ impl VaultService {
         let group = Group::new(name);
         let uuid = group.uuid;
         parent.groups.push(group);
-        unlocked.dirty = true;
+        unlocked.mark_dirty();
         Ok(uuid)
     }
 
@@ -400,7 +504,7 @@ impl VaultService {
             .ok_or(VaultError::GroupNotFound(group_uuid))?;
         group.name = new_name.into();
         group.times.touch_modified(Utc::now());
-        unlocked.dirty = true;
+        unlocked.mark_dirty();
         Ok(())
     }
 
@@ -452,7 +556,7 @@ impl VaultService {
             .find_group_mut(target_parent_uuid)
             .ok_or(VaultError::GroupNotFound(target_parent_uuid))?;
         dest.groups.push(group);
-        unlocked.dirty = true;
+        unlocked.mark_dirty();
         Ok(())
     }
 
@@ -497,7 +601,7 @@ impl VaultService {
             record_group_tombstones(&group, now, &mut unlocked.database.deleted_objects);
         }
 
-        unlocked.dirty = true;
+        unlocked.mark_dirty();
         Ok(())
     }
 
@@ -517,7 +621,7 @@ impl VaultService {
             .ok_or(VaultError::GroupNotFound(group_uuid))?;
         let uuid = entry.uuid;
         group.entries.push(entry);
-        unlocked.dirty = true;
+        unlocked.mark_dirty();
         Ok(uuid)
     }
 
@@ -542,7 +646,7 @@ impl VaultService {
         entry.push_history_snapshot(max_items, max_size);
         updater(entry);
         entry.times.touch_modified(Utc::now());
-        unlocked.dirty = true;
+        unlocked.mark_dirty();
         Ok(())
     }
 
@@ -583,7 +687,7 @@ impl VaultService {
         entry.times.touch_modified(Utc::now());
         entry.history = preserved_history;
         entry.trim_history(max_items, max_size);
-        unlocked.dirty = true;
+        unlocked.mark_dirty();
         Ok(())
     }
 
@@ -612,7 +716,7 @@ impl VaultService {
             .find_group_mut(target_group_uuid)
             .ok_or(VaultError::GroupNotFound(target_group_uuid))?;
         dest.entries.push(entry);
-        unlocked.dirty = true;
+        unlocked.mark_dirty();
         Ok(())
     }
 
@@ -648,7 +752,7 @@ impl VaultService {
             });
         }
 
-        unlocked.dirty = true;
+        unlocked.mark_dirty();
         Ok(())
     }
 
@@ -688,7 +792,7 @@ impl VaultService {
             entry.binaries.push(BinaryRef { key: name, ref_id });
         }
         entry.times.touch_modified(Utc::now());
-        unlocked.dirty = true;
+        unlocked.mark_dirty();
         Ok(ref_id)
     }
 
@@ -744,7 +848,7 @@ impl VaultService {
         entry.push_history_snapshot(max_items, max_size);
         entry.binaries.remove(idx);
         entry.times.touch_modified(Utc::now());
-        unlocked.dirty = true;
+        unlocked.mark_dirty();
         Ok(())
     }
 
