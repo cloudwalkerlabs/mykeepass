@@ -61,7 +61,7 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
 rand = "0.8"
 
 # Pure-Rust XML, encoding, time, and UUIDs
-quick-xml = "0.37"
+quick-xml = "0.41"
 base64 = "0.22"
 hex = "0.4"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }

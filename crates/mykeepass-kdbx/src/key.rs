@@ -188,7 +188,7 @@ fn parse_xml_keyfile(bytes: &[u8]) -> Result<KeyFile, KdbxError> {
                         })?;
                         if attr.key.as_ref() == b"Hash" {
                             let val = attr
-                                .unescape_value()
+                                .normalized_value(quick_xml::XmlVersion::Implicit1_0)
                                 .map_err(|err| {
                                     KdbxError::InvalidKeyFile(format!(
                                         "invalid Hash attribute: {err}"
@@ -206,7 +206,7 @@ fn parse_xml_keyfile(bytes: &[u8]) -> Result<KeyFile, KdbxError> {
             }
             Ok(Event::Text(e)) => {
                 let text = e
-                    .unescape()
+                    .xml10_content()
                     .map_err(|err| KdbxError::InvalidKeyFile(format!("invalid XML text: {err}")))?;
                 if path.as_slice() == ["KeyFile", "Meta", "Version"] {
                     version.push_str(&text);

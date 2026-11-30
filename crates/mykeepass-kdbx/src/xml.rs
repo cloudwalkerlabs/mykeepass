@@ -144,11 +144,17 @@ fn parse_root_element(
             }
             Ok(Event::Text(e)) => {
                 let text = e
-                    .unescape()
-                    .map_err(|err| KdbxError::Xml(format!("XML text unescape error: {err}")))?
+                    .xml10_content()
+                    .map_err(|err| KdbxError::Xml(format!("XML text decode error: {err}")))?
                     .into_owned();
                 if let Some(current) = stack.last_mut() {
-                    current.children.push(XmlNode::Text(text));
+                    push_text_node(&mut current.children, &text);
+                }
+            }
+            Ok(Event::GeneralRef(e)) => {
+                let resolved = resolve_general_ref(&e)?;
+                if let Some(current) = stack.last_mut() {
+                    push_text_node(&mut current.children, &resolved);
                 }
             }
             Ok(Event::CData(e)) => {
@@ -194,6 +200,35 @@ fn parse_root_element(
     finished_root.ok_or_else(|| KdbxError::Xml("empty XML document".into()))
 }
 
+fn push_text_node(children: &mut Vec<XmlNode>, text: &str) {
+    if let Some(XmlNode::Text(existing)) = children.last_mut() {
+        existing.push_str(text);
+    } else {
+        children.push(XmlNode::Text(text.to_owned()));
+    }
+}
+
+fn resolve_general_ref(e: &quick_xml::events::BytesRef<'_>) -> Result<String, KdbxError> {
+    if let Some(ch) = e
+        .resolve_char_ref()
+        .map_err(|err| KdbxError::Xml(format!("invalid XML char reference: {err}")))?
+    {
+        return Ok(ch.to_string());
+    }
+    let name = e
+        .decode()
+        .map_err(|err| KdbxError::Xml(format!("invalid XML entity reference: {err}")))?;
+    let resolved = match name.as_ref() {
+        "lt" => "<",
+        "gt" => ">",
+        "amp" => "&",
+        "quot" => "\"",
+        "apos" => "'",
+        other => return Ok(format!("&{other};")),
+    };
+    Ok(resolved.to_owned())
+}
+
 fn element_from_start(e: &BytesStart<'_>) -> Result<XmlElement, KdbxError> {
     let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
     let mut attributes = Vec::new();
@@ -201,8 +236,8 @@ fn element_from_start(e: &BytesStart<'_>) -> Result<XmlElement, KdbxError> {
         let attr = attr.map_err(|err| KdbxError::Xml(format!("XML attribute error: {err}")))?;
         let key = String::from_utf8_lossy(attr.key.as_ref()).into_owned();
         let val = attr
-            .unescape_value()
-            .map_err(|err| KdbxError::Xml(format!("XML attribute unescape error: {err}")))?
+            .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+            .map_err(|err| KdbxError::Xml(format!("XML attribute normalize error: {err}")))?
             .into_owned();
         attributes.push((key, val));
     }
