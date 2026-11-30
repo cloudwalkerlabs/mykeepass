@@ -66,3 +66,8 @@ base64 = "0.22"
 hex = "0.4"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 uuid = { version = "1", features = ["v4"] }
+
+# Async runtime, traits, and structured diagnostics (Portable Core compatible)
+async-trait = "0.1"
+tokio = { version = "1", default-features = false, features = ["sync", "time", "rt", "macros"] }
+tracing = "0.1"
