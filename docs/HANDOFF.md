@@ -6,11 +6,20 @@ hard invariants.
 
 ## Current status
 
-- **Completed:** GitHub repository setup (`cloudwalkerlabs/mykeepass`, default
-  branch `main`, squash-only merges), architectural specification, CI & OS
-  packaging plan, and agent documentation infrastructure.
-- **Next milestone:** **Phase 0 — Workspace Scaffolding, CI & Packaging
-  Skeleton** (see [`docs/PLAN.md`](PLAN.md#phase-0--workspace-scaffolding-ci--packaging-skeleton)).
+- **Completed:**
+  - GitHub repository setup (`cloudwalkerlabs/mykeepass`, default branch
+    `main`, squash-only merges), architectural specification, CI & OS
+    packaging plan, and agent documentation infrastructure.
+  - **Phase 0 — Workspace Scaffolding, CI & Packaging Skeleton:** 10-crate
+    two-tier Cargo workspace (`edition = "2024"`, `unsafe_code = "forbid"`,
+    strict Clippy), generated vector/platform icon assets, `about.toml` /
+    `about.hbs`, Dependabot, `.github/workflows/ci.yml` (fmt, audit,
+    two-tier & `lru`/`wgpu` boundary checks, clippy, tests, `cargo-about`,
+    packaging script lint), `.github/workflows/build.yml`, `packaging/`
+    (Linux `.deb`/APT/Arch, macOS universal `.app`/DMG/Cask, Windows NSIS,
+    Cloudwalker Labs GPG release key), and `site/` landing page builder.
+- **Next milestone:** **Phase 1 — Lossless KDBX 4.0/4.1 Engine & Core Vault**
+  (see [`docs/PLAN.md`](PLAN.md#phase-1--lossless-kdbx-4041-engine--core-vault)).
 
 ## Ground rules
 
@@ -31,8 +40,7 @@ hard invariants.
 
 ## "Done means" checklist
 
-Once the Cargo workspace and CI workflows are in place (Phase 0+), every PR
-must pass all of the following before merge:
+Every PR must pass all of the following before merge:
 
 - [ ] `cargo fmt --all --check`
 - [ ] `cargo clippy --workspace --all-targets --locked -- -D warnings`
@@ -46,15 +54,17 @@ must pass all of the following before merge:
 - [ ] `cargo about generate --locked --fail about.hbs -o THIRD_PARTY_LICENSES.html`
 - [ ] Relevant docs (`docs/HANDOFF.md`, `docs/ARCHITECTURE.md`, ADRs) updated
 
-## What to build next (Phase 0)
+## What to build next (Phase 1)
 
-1. Convert the root starter crate into the 10-crate Cargo workspace defined in
-   [`docs/ARCHITECTURE.md`](ARCHITECTURE.md#3-cargo-workspace-layout) with
-   `[workspace.lints]` (`unsafe_code = "forbid"`, strict clippy).
-2. Add `about.toml`, `about.hbs`, `.github/dependabot.yml`,
-   `.github/workflows/ci.yml`, and `.github/workflows/build.yml` modeled on
-   `cloudwalkerlabs/ferryapp`.
-3. Add the `packaging/` skeleton (`release-key.asc`, `release_key.sh`, Linux
-   `.deb`/APT/Arch scripts, macOS universal `.app`/DMG/Homebrew Cask scripts,
-   Windows NSIS installer) and initial `site/` landing page skeleton.
-4. Verify `ci.yml` passes green on `main` via a PR.
+1. Implement the pure-Rust lossless KDBX 4.0/4.1 parser & writer (plus KDBX 3.1
+   reader) in `crates/mykeepass-kdbx` using RustCrypto (`argon2`, `aes`,
+   `chacha20`, `twofish`, `salsa20`, `sha2`, `hmac`) and `quick-xml`.
+2. Implement composite key derivation (master password, keyfiles v1/v2 XML /
+   32-byte raw / 64-byte hex / arbitrary file, and `ChallengeResponseProvider`
+   hook) with `secrecy` / `zeroize` secret memory hygiene.
+3. Implement lossless XML preservation (`CustomData`, unrecognized elements,
+   `KPEX_PASSKEY_*`, custom icons, `History`, `DeletedObjects`) and `<Binaries>`
+   attachment pool with SHA-256 deduplication and GC.
+4. Implement `crates/mykeepass-core` vault service, search, password/passphrase
+   generator, and atomic local saves, verified against real KeePassXC KDBX 4.1
+   fixture databases in `tests/fixtures/`.

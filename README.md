@@ -12,7 +12,7 @@ A cross-platform desktop KeePassXC alternative written in pure Rust (`edition = 
 
 ## Status
 
-Initial repository setup and architectural planning are complete. Next up is **Phase 0** (workspace scaffolding, CI workflows, and packaging skeleton).
+**Phase 0 complete:** the 10-crate two-tier Cargo workspace, security/license/boundary CI gates, icon assets, and Linux/macOS/Windows packaging skeleton are in place. Next up is **Phase 1** (lossless KDBX 4.0/4.1 engine and core vault service).
 
 ## Documentation
 
