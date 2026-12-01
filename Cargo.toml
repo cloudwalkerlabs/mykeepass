@@ -67,6 +67,8 @@ base64 = "0.22"
 hex = "0.4"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 uuid = { version = "1", features = ["v4"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 
 # Async runtime, traits, HTTP/TLS, and structured diagnostics (Portable Core compatible)
 async-trait = "0.1"
@@ -91,8 +93,6 @@ localauthentication-rs = "0.1"
 futures-core = "0.3"
 mundy = { version = "0.2", default-features = false, features = ["color-scheme"] }
 rfd = "0.17"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tray-icon = { version = "0.25", default-features = false }
 windows = { version = "0.61", features = ["Security_Credentials_UI", "Foundation"] }
