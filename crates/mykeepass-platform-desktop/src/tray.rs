@@ -184,7 +184,7 @@ impl TrayController {
     ) -> Result<Option<Self>, PlatformError> {
         #[cfg(target_os = "linux")]
         {
-            Ok(spawn_linux_tray(initial_status.clone(), &decoded))
+            Ok(spawn_linux_tray(initial_status.clone(), decoded))
         }
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         {
@@ -322,10 +322,10 @@ impl ksni::Tray for LinuxTray {
 }
 
 #[cfg(target_os = "linux")]
-fn spawn_linux_tray(initial_status: TrayStatus, decoded: &DecodedIcon) -> Option<TrayController> {
+fn spawn_linux_tray(initial_status: TrayStatus, decoded: DecodedIcon) -> Option<TrayController> {
     use ksni::blocking::TrayMethods as _;
 
-    let argb = rgba_to_argb32(&decoded.rgba);
+    let argb = rgba_to_argb32(decoded.rgba);
     let icon = ksni::Icon {
         width: i32::try_from(decoded.width).unwrap_or(0),
         height: i32::try_from(decoded.height).unwrap_or(0),
@@ -349,15 +349,11 @@ fn spawn_linux_tray(initial_status: TrayStatus, decoded: &DecodedIcon) -> Option
 }
 
 #[cfg(target_os = "linux")]
-fn rgba_to_argb32(rgba: &[u8]) -> Vec<u8> {
-    let mut argb = Vec::with_capacity(rgba.len());
-    for px in rgba.as_chunks::<4>().0 {
-        argb.push(px[3]); // A
-        argb.push(px[0]); // R
-        argb.push(px[1]); // G
-        argb.push(px[2]); // B
+fn rgba_to_argb32(mut rgba: Vec<u8>) -> Vec<u8> {
+    for pixel in rgba.chunks_exact_mut(4) {
+        pixel.rotate_right(1);
     }
-    argb
+    rgba
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -431,6 +427,16 @@ fn spawn_desktop_tray(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_icon_conversion_reuses_rgba_storage() {
+        let rgba = vec![1, 2, 3, 4, 5, 6, 7, 8];
+        let allocation = rgba.as_ptr();
+        let argb = super::rgba_to_argb32(rgba);
+        assert_eq!(argb, [4, 1, 2, 3, 8, 5, 6, 7]);
+        assert_eq!(argb.as_ptr(), allocation);
+    }
 
     #[test]
     fn embedded_window_and_tray_icons_decode_as_rgba_pngs() -> Result<(), PlatformError> {
