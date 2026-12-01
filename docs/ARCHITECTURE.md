@@ -307,7 +307,10 @@ mykeepass/
 - **Entry-level deterministic merge (`mykeepass-merge`):**
   - UUID-anchored merging of Entries, Groups, Metadata, CustomIcons, CustomData, and Binary Attachments.
   - Conflicting edits: newer `LastModificationTime` becomes active; older snapshot is **preserved in `Entry.History`** (deduplicated and trimmed to DB history limits — zero data loss).
-  - Moves: latest `LocationChanged` wins.
+  - Moves: latest `LocationChanged` wins. Deleted-parent candidates first resolve
+    to surviving ancestors on both sides, before deterministic tie-breaking, so
+    equal deleted UUIDs with different ancestry cannot move entries/groups again
+    on repeated sync or depend on input order.
   - Deletions: `DeletedObjects` tombstones compared against `LastModificationTime` (`DeletionTime > LastModificationTime` keeps deleted; newer edit resurrects and clears stale tombstone).
   - Attachments: binary pools merged by SHA-256 content hash with collision-free `Ref` ID remapping.
   - Master key mismatch: abort merge safely, preserve local vault intact, notify user in UI.

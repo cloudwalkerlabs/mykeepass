@@ -18,6 +18,8 @@ hard invariants.
   Twenty-five focused tests execute all 23 shared scenarios and cover queue/byte
   saturation, cancellation, lifecycle races, failed persistence/cleanup recovery,
   pagination, mutation retention, keyfile use and secret export guards.
+  Merge validation also covers deterministic surviving-ancestor fallback for both
+  entries and groups, with two fixed regressions and 4,096 cases per property.
   [Implementation and integration notes](../crates/mykeepass-service/README.md)
   document bounds, host contracts and zeroization limits.
 
