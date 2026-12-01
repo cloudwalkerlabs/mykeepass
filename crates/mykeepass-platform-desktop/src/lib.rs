@@ -32,8 +32,8 @@ pub use crate::keychain::{
     FileSecretStore, MemorySecretStore, OsKeychainSecretStore, build_secret_store,
 };
 pub use crate::tray::{
-    DecodedIcon, TRAY_ICON_PNG, TRAY_ICON_TEMPLATE_PNG, TrayAction, TrayController, TrayStatus,
-    WINDOW_ICON_PNG, decode_png_rgba, detect_system_dark_mode,
+    DecodedIcon, TRAY_ICON_PNG, TRAY_ICON_TEMPLATE_PNG, ThemeQuery, TrayAction, TrayController,
+    TrayStatus, WINDOW_ICON_PNG, decode_png_rgba, detect_system_dark_mode,
 };
 
 #[cfg(test)]

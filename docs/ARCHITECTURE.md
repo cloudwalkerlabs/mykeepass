@@ -113,7 +113,7 @@ for retry. Modal/form and sync generations discard stale status, test, picker
 and client completions. Accepted settings writes are global, survive vault lock,
 and update current configuration even when their originating modal is gone.
 Lock drops decrypted vault data before awaiting settings persistence; quit also
-flushes queued configuration work. Startup config loading remains UI-11 debt.
+flushes queued configuration work. Startup loading has its own initialization worker boundary.
 
 Initial vault projections are built during unlock on its worker. Subsequent
 projections use the authoritative vault worker, permit one active job, coalesce
@@ -125,12 +125,22 @@ Entry and group lists use fixed-height viewport windows with overscan and spacer
 rows; search/filter changes reset entry scrolling. No full result list is
 constructed during rendering.
 
+Boot builds a loading screen without disk/keychain access. A worker reads
+configuration; successful completion seeds the ordered settings writer and
+recent-vault UI, while malformed/unreadable files remain untouched behind an
+explicit Retry action. Unlock/settings writes are gated until initialization
+succeeds. Window/tray PNGs decode on workers; Linux tray/D-Bus setup also runs
+there. macOS/Windows native tray and window operations retain main-thread setup.
+A main-thread `ThemeQuery` registers native observation without waiting; its
+initial result uses an async timeout. Test dependencies inject the theme and
+never create owner tray/clipboard/keychain state.
+
 UI surfaces use borders without blurred shadows for tiny-skia redraws.
-The [desktop blocking-work audit](UI_BLOCKING_AUDIT.md) records unresolved
-mutation, startup and projection paths. Sync runs synchronous core primitives
+The [desktop blocking-work audit](UI_BLOCKING_AUDIT.md) records the fixes and
+regressions for all audited desktop paths. Sync runs synchronous core primitives
 through the shared async vault worker and bounds off-lock merge/comparison jobs
-with a semaphore. UI mutations also run through that worker. A single captured command includes
-its autosave, cancels before admission on lock, and completes before lock/quit
+with a semaphore. UI mutations also run through that worker. A single captured
+command includes its autosave, cancels before admission on lock, and completes before lock/quit
 once admitted. UI generations preserve newer drafts and reject stale receipts;
 further edits to a newly inserted entry retain its UUID.
 

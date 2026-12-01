@@ -5,7 +5,7 @@ mod modals;
 mod unlock;
 pub(crate) mod workspace;
 
-use iced::widget::{container, stack};
+use iced::widget::{button, column, container, stack, text};
 use iced::{Element, Length};
 
 use crate::state::{ActiveModal, Message, MyKeePassApp};
@@ -62,7 +62,20 @@ pub mod ids {
 /// Renders the root UI element for `app`.
 #[must_use]
 pub fn root(app: &MyKeePassApp) -> Element<'_, Message> {
-    let base: Element<'_, Message> = if let Some(snapshot) = &app.snapshot {
+    let base: Element<'_, Message> = if !app.startup_ready() {
+        let mut content = column![text("Starting MyKeePass…").size(22)].spacing(16);
+        if let Some(error) = app.startup_error() {
+            content = content
+                .push(text(error))
+                .push(button("Retry").on_press(Message::RetryStartup));
+        } else {
+            content = content.push(text("Loading settings…"));
+        }
+        container(content)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .into()
+    } else if let Some(snapshot) = &app.snapshot {
         workspace::view(app, snapshot)
     } else {
         unlock::view(app)

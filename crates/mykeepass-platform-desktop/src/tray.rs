@@ -95,6 +95,50 @@ pub fn detect_system_dark_mode() -> Option<bool> {
     }
 }
 
+/// Async initial theme query. Construct on the native main thread; polling and
+/// the optional platform wait do not block that thread.
+pub struct ThemeQuery {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    stream: mundy::PreferencesStream,
+}
+impl ThemeQuery {
+    /// Registers thread-affine native preference observation without waiting.
+    #[must_use]
+    pub fn on_main_thread() -> Self {
+        Self {
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            stream: mundy::Preferences::stream(mundy::Interest::ColorScheme),
+        }
+    }
+    /// Awaits initial theme metadata, with a bounded async timeout.
+    #[cfg_attr(
+        not(any(target_os = "macos", target_os = "windows")),
+        allow(clippy::unused_async)
+    )]
+    pub async fn read(self) -> Option<bool> {
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        {
+            use futures_core::Stream as _;
+            let mut stream = Box::pin(self.stream);
+            let initial = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx));
+            match tokio::time::timeout(std::time::Duration::from_millis(200), initial)
+                .await
+                .ok()
+                .flatten()?
+                .color_scheme
+            {
+                mundy::ColorScheme::Dark => Some(true),
+                mundy::ColorScheme::Light => Some(false),
+                mundy::ColorScheme::NoPreference => None,
+            }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            None
+        }
+    }
+}
+
 /// Active desktop system tray controller.
 ///
 /// Degrades gracefully in headless environments (e.g. `Xvfb` without a
@@ -125,17 +169,34 @@ impl TrayController {
     /// # Errors
     /// Returns [`PlatformError::Backend`] only on unexpected internal decoding errors.
     pub fn spawn(initial_status: &TrayStatus) -> Result<Option<Self>, PlatformError> {
+        let png = if cfg!(target_os = "macos") {
+            TRAY_ICON_TEMPLATE_PNG
+        } else {
+            TRAY_ICON_PNG
+        };
+        Self::spawn_with_icon(initial_status, decode_png_rgba(png)?)
+    }
+
+    /// Creates native tray handles from a worker-decoded bitmap. Call on the
+    /// main thread on macOS/Windows; Linux setup may run on a worker.
+    ///
+    /// # Errors
+    /// Returns a platform error if native icon creation fails.
+    pub fn spawn_with_icon(
+        initial_status: &TrayStatus,
+        decoded: DecodedIcon,
+    ) -> Result<Option<Self>, PlatformError> {
         #[cfg(target_os = "linux")]
         {
-            spawn_linux_tray(initial_status.clone())
+            spawn_linux_tray(initial_status.clone(), decoded)
         }
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         {
-            spawn_desktop_tray(initial_status)
+            spawn_desktop_tray(initial_status, decoded)
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
         {
-            let _ = initial_status;
+            let _ = (initial_status, decoded);
             Ok(None)
         }
     }
@@ -265,10 +326,12 @@ impl ksni::Tray for LinuxTray {
 }
 
 #[cfg(target_os = "linux")]
-fn spawn_linux_tray(initial_status: TrayStatus) -> Result<Option<TrayController>, PlatformError> {
+fn spawn_linux_tray(
+    initial_status: TrayStatus,
+    decoded: DecodedIcon,
+) -> Result<Option<TrayController>, PlatformError> {
     use ksni::blocking::TrayMethods as _;
 
-    let decoded = decode_png_rgba(TRAY_ICON_PNG)?;
     let argb = rgba_to_argb32(&decoded.rgba);
     let icon = ksni::Icon {
         width: i32::try_from(decoded.width).unwrap_or(0),
@@ -315,16 +378,11 @@ struct DesktopMenuIds {
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn spawn_desktop_tray(
     initial_status: &TrayStatus,
+    decoded: DecodedIcon,
 ) -> Result<Option<TrayController>, PlatformError> {
     use tray_icon::menu::{Menu, MenuItem, PredefinedMenuItem};
     use tray_icon::{Icon, TrayIconBuilder};
 
-    let png_bytes = if cfg!(target_os = "macos") {
-        TRAY_ICON_TEMPLATE_PNG
-    } else {
-        TRAY_ICON_PNG
-    };
-    let decoded = decode_png_rgba(png_bytes)?;
     let icon = Icon::from_rgba(decoded.rgba, decoded.width, decoded.height)
         .map_err(|e| PlatformError::Backend(format!("invalid tray icon bitmap: {e}")))?;
 

@@ -21,7 +21,7 @@ use mykeepass_platform_desktop::{
     DesktopBiometricGate, DesktopFileDialog, FileAccess, FileService, IdleTracker, LocalFiles,
     QuickUnlockChange, QuickUnlockEnrollment, QuickUnlockManager, QuickUnlockStatus,
     ThemePreference, TrayAction, TrayController, TrayStatus, WebDavAuthKind, WebDavUploadMode,
-    build_secret_store, detect_system_dark_mode,
+    build_secret_store,
 };
 use mykeepass_sync::{RemoteStorage, SyncConfig, SyncHandle, SyncOrchestrator, SyncSnapshot};
 use mykeepass_sync_webdav::WebDavAuth;
@@ -38,6 +38,7 @@ use crate::projection_job::{ProjectionCache, ProjectionRequest};
 use crate::settings_job::{
     PreparedClient, SettingsWorker, build_client, credential_present, resolve_auth,
 };
+use crate::startup_job::{NativeStartup, StartupState};
 
 /// Injected runtime dependencies so tests can substitute hermetic mocks while
 /// production uses native desktop adapters.
@@ -54,7 +55,7 @@ pub struct AppDependencies {
     pub file_access: Arc<dyn FileAccess>,
     /// Optional system tray controller (`None` in headless tests).
     pub tray: Option<TrayController>,
-    /// System theme preference, detected on the desktop's main thread.
+    /// Initial system theme preference (injected by tests; queried asynchronously in production).
     pub system_dark_mode: bool,
     /// Use fast Argon2id parameters when creating vaults (tests only).
     pub use_fast_test_kdf: bool,
@@ -69,7 +70,6 @@ impl AppDependencies {
         let biometric_gate: Arc<dyn BiometricGate> = Arc::new(DesktopBiometricGate::new());
         let clipboard_backend: Arc<dyn ClipboardBackend> =
             Arc::new(mykeepass_platform_desktop::ArboardClipboard::new());
-        let tray = TrayController::spawn(&TrayStatus::default()).ok().flatten();
 
         Self {
             paths,
@@ -77,8 +77,8 @@ impl AppDependencies {
             biometric_gate,
             clipboard_backend,
             file_access: Arc::new(LocalFiles),
-            tray,
-            system_dark_mode: detect_system_dark_mode().unwrap_or(true),
+            tray: None,
+            system_dark_mode: true,
             use_fast_test_kdf: false,
         }
     }
@@ -540,6 +540,14 @@ impl SettingsModalState {
 /// Complete message enum driving all Iced UI events, async tasks, and subscriptions.
 #[derive(Debug, Clone)]
 pub enum Message {
+    /// Initial configuration worker completed.
+    StartupConfigLoaded(u64, Result<AppConfig, String>),
+    /// Retry a failed initial configuration load.
+    RetryStartup,
+    /// Worker-decoded native assets are ready for thread-affine setup.
+    NativeStartupReady(Result<NativeStartup, String>),
+    /// Initial system-theme metadata arrived asynchronously.
+    SystemThemeLoaded(Option<bool>),
     // --- Unlock / Create screen ---
     /// Switch between Unlock Existing and Create New tabs.
     SetUnlockMode(UnlockMode),
@@ -904,6 +912,7 @@ pub struct MyKeePassApp {
     file_jobs: FileJobs,
     quick_unlock_changes: crate::quick_unlock_change::QuickUnlockChanges,
     settings_worker: SettingsWorker,
+    startup: StartupState,
     mutations: MutationJobs,
     projection_cache: Arc<std::sync::Mutex<ProjectionCache>>,
     projection_generation: u64,
@@ -934,7 +943,16 @@ pub struct MyKeePassApp {
 impl MyKeePassApp {
     /// Boots the application with the provided [`LaunchOptions`] and [`AppDependencies`].
     pub fn boot(launch: &LaunchOptions, deps: AppDependencies) -> (Self, Task<Message>) {
-        let config = AppConfig::load(&deps.paths.config_file).unwrap_or_default();
+        Self::boot_with_loader(launch, deps, crate::startup_job::load_config)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn boot_with_loader(
+        launch: &LaunchOptions,
+        deps: AppDependencies,
+        loader: impl FnOnce(&Path) -> Result<AppConfig, String> + Send + 'static,
+    ) -> (Self, Task<Message>) {
+        let config = AppConfig::default();
         let backup_store = Arc::new(LocalBackupStore::with_default_retention(
             deps.paths.backup_dir.clone(),
         ));
@@ -959,6 +977,7 @@ impl MyKeePassApp {
         );
         let mut app = Self {
             settings_worker,
+            startup: StartupState::default(),
             mutations: MutationJobs::default(),
             projection_cache: Arc::default(),
             projection_generation: 0,
@@ -1037,8 +1056,51 @@ impl MyKeePassApp {
             quick_unlock_changes: crate::quick_unlock_change::QuickUnlockChanges::default(),
         };
 
-        let task = app.refresh_quick_unlock_status().unwrap_or_else(Task::none);
+        app.startup.active = Some(0);
+        let task = crate::startup_job::config_task(0, app.paths.config_file.clone(), loader);
         (app, task)
+    }
+
+    /// Whether startup configuration has loaded successfully.
+    #[must_use]
+    pub fn startup_ready(&self) -> bool {
+        self.startup.loaded
+    }
+    /// Cached startup error; retry leaves the original config file intact.
+    #[must_use]
+    pub fn startup_error(&self) -> Option<&str> {
+        self.startup.error.as_deref()
+    }
+
+    fn install_native_startup(&mut self, result: Result<NativeStartup, String>) -> Task<Message> {
+        if self.quit_requested {
+            return Task::none();
+        }
+        let assets = match result {
+            Ok(result) => result.0.try_lock().ok().and_then(|mut slot| slot.take()),
+            Err(error) => {
+                self.set_notice(
+                    NoticeLevel::Warning,
+                    format!("Native startup failed: {error}"),
+                );
+                None
+            }
+        };
+        let Some(assets) = assets else {
+            return Task::none();
+        };
+        #[cfg(target_os = "linux")]
+        {
+            self.tray = assets.tray;
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.tray = TrayController::spawn_with_icon(&TrayStatus::default(), assets.tray_icon)
+                .ok()
+                .flatten();
+        }
+        self.update_tray_status();
+        window::latest().and_then(move |id| window::set_icon(id, assets.window_icon.clone()))
     }
 
     /// Returns the dynamic window title.
@@ -1121,6 +1183,9 @@ impl MyKeePassApp {
     }
 
     fn quick_unlock_status_key(&self) -> Option<String> {
+        if !self.startup.loaded {
+            return None;
+        }
         if self.vault_lock_pending
             || self.unlock_pending()
             || self.quit_requested
@@ -1199,6 +1264,22 @@ impl MyKeePassApp {
 
     #[allow(clippy::too_many_lines, clippy::match_same_arms)]
     fn update_inner(&mut self, message: Message) -> Task<Message> {
+        if !self.startup.loaded
+            && !matches!(
+                message,
+                Message::StartupConfigLoaded(_, _)
+                    | Message::RetryStartup
+                    | Message::NativeStartupReady(_)
+                    | Message::SystemThemeLoaded(_)
+                    | Message::Quit
+                    | Message::LockVault
+                    | Message::VaultLockCompleted(_, _)
+                    | Message::ClipboardCompleted(_, _)
+                    | Message::Tick(_)
+            )
+        {
+            return Task::none();
+        }
         if matches!(
             message,
             Message::StartNewEntry
@@ -1311,6 +1392,9 @@ impl MyKeePassApp {
         if !matches!(
             message,
             Message::Tick(_)
+                | Message::StartupConfigLoaded(_, _)
+                | Message::NativeStartupReady(_)
+                | Message::SystemThemeLoaded(_)
                 | Message::SettingsTestConnectionResult(_, _)
                 | Message::SettingsCredentialsLoaded(_, _)
                 | Message::SettingsSaved(_, _)
@@ -1335,6 +1419,55 @@ impl MyKeePassApp {
         }
 
         match message {
+            Message::StartupConfigLoaded(id, result) => {
+                if self.startup.active != Some(id) || self.quit_requested {
+                    return Task::none();
+                }
+                self.startup.active = None;
+                match result {
+                    Ok(config) => {
+                        if self.unlock.vault_path_input.is_empty() {
+                            self.unlock.vault_path_input = config
+                                .last_vault
+                                .as_ref()
+                                .map_or_default(|path| path.display().to_string());
+                        }
+                        self.settings_worker = SettingsWorker::new(
+                            config.clone(),
+                            self.paths.config_file.clone(),
+                            self.secret_store.clone(),
+                        );
+                        self.idle_tracker.set_timeout(config.auto_lock_duration());
+                        self.settings_modal = SettingsModalState::from_config(&config, false);
+                        self.config = config;
+                        self.startup.loaded = true;
+                        self.startup.error = None;
+                    }
+                    Err(error) => self.startup.error = Some(error),
+                }
+                Task::none()
+            }
+            Message::RetryStartup => {
+                if self.startup.loaded || self.startup.active.is_some() {
+                    return Task::none();
+                }
+                self.startup.next_id = self.startup.next_id.wrapping_add(1);
+                let id = self.startup.next_id;
+                self.startup.active = Some(id);
+                self.startup.error = None;
+                crate::startup_job::config_task(
+                    id,
+                    self.paths.config_file.clone(),
+                    crate::startup_job::load_config,
+                )
+            }
+            Message::SystemThemeLoaded(preference) => {
+                if let Some(dark) = preference {
+                    self.system_dark_mode = dark;
+                }
+                Task::none()
+            }
+            Message::NativeStartupReady(result) => self.install_native_startup(result),
             // --- Unlock / Create ---
             Message::SetUnlockMode(mode) => {
                 if self.unlock.mode != mode {
@@ -2284,6 +2417,7 @@ impl MyKeePassApp {
             && settings_flush.is_none()
             && !save_pending
             && let Ok(mut guard) = self.vault.try_lock()
+            && !guard.is_unlocked()
         {
             guard.lock();
             Task::none()
@@ -3641,3 +3775,7 @@ pub(crate) fn apply_draft_to_entry(entry: &mut Entry, draft: &EntryDraft) {
 #[cfg(test)]
 #[path = "settings_tests.rs"]
 mod settings_tests;
+
+#[cfg(test)]
+#[path = "startup_tests.rs"]
+mod startup_tests;

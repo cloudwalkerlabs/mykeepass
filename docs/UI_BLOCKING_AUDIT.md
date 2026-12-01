@@ -53,7 +53,7 @@ judgment, not crash severity classifications.
 | UI-08 | P1 | Settings open/save/test and sync startup: `SettingsModalState::from_config`, `build_webdav_auth_from_modal`, `build_webdav_client_from_config`, `handle_test_webdav_connection`, `handle_save_settings` | Keychain loads/writes, config persistence, custom CA reads, PEM parsing and HTTP client construction occur before async HTTP work. `restart_sync_orchestrator_if_enabled` reaches this on unlock/settings completion. | **Fixed:** a dedicated settings worker performs credential reads/writes, custom CA loading, PEM parsing, client construction and config persistence behind deferred completions. Its bounded queue admits commands before futures are polled and orders settings and recent-vault writes against one worker-owned config. Views read cached credential presence; duplicate saves/tests are rejected. Modal/form and sync generations reject stale lookup, test, picker and startup results. Accepted global settings saves finish across lock; decrypted vault data drops before waiting for settings I/O. Quit also flushes queued config work. Errors preserve the draft for retry. HTTP transport remains async. |
 | UI-09 | P1 | Background and manual sync: `sync/engine.rs::try_initial_upload`, `try_direct_local_upload`, `decrypt_remote_and_snapshot_local`, `prepare_merged_upload`, `commit_pull_only`, `commit_after_upload`, and `run_merge_retry_loop` | Async functions directly call export/decrypt/encrypt, database clones, merge and semantic comparisons, backup storage and atomic local writes. This blocks Tokio executor workers, rather than the UI directly. Long vault locks also cause UI `try_lock` operations to fail or silently return. | **Fixed:** sync uses the shared async `VaultWorker` for export, decrypt/snapshot, revision-checked encryption and commit/backup/disk work. Off-lock merge, semantic comparisons and ciphertext copies use a semaphore-bounded blocking pool. Transport remains async and never owns the vault mutex. Owned `Arc` vault/backup handles keep dispatched jobs valid. HTTP 412 retries, pending edits and master-key-mismatch semantics are preserved; lock orders against admitted commits and late uploads cannot reopen a locked vault. |
 | UI-10 | P2 | Search, selection, filters, edits, sync revision changes: `state.rs::refresh_snapshot`, `flatten_groups`, `build_entry_detail`; `view/workspace.rs::entry_list_pane` | Synchronous full-vault search and counts, recursive subtree entry counts, protected-value/detail/history projection, and creation of every result row. Search refresh runs on each input change; rows are not virtualized. | **Fixed:** initial projections run on the unlock worker; subsequent projections use one coalesced vault-worker job with form/session generations and a 120ms search debounce. Stale jobs check cancellation before computing and cannot replace newer selections or reopened vaults. Revision caches share immutable group/entry/detail data via `Arc`; counts and group lookup indexes are cached, and subtree counts use one traversal. Entry and group lists construct only viewport rows plus overscan, with fixed row geometry and scroll reset on search/filter changes. A 10,000-entry synthetic debug profile measured 8.6ms cold and 25µs cached locally; these are diagnostic observations, not timing acceptance thresholds. |
-| UI-11 | P2 | Startup before/inside Iced boot: `lib.rs::run_gui`, `AppDependencies::desktop`, `MyKeePassApp::boot` | Icon decoding, config and isolated secret-store file reads, tray setup, and up-to-200ms blocking theme detection. | **Open.** Keep thread-affine native setup on main; move data loading and decoding to an initialization phase/worker. Already performed once, unlike UI-04. |
+| UI-11 | P2 | Startup before/inside Iced boot: `lib.rs::run_gui`, `AppDependencies::desktop`, `MyKeePassApp::boot` | Icon decoding, config reads, tray setup, and up-to-200ms blocking theme detection. Isolated secret-store construction is now lazy and does not read files. | **Fixed:** boot returns a loading screen and starts config loading on a blocking worker. Inputs/writes remain gated until success; corrupt/unreadable config stays intact with an explicit Retry action. Icons decode on workers and install after completion. Linux tray setup (including D-Bus waits) runs on the worker; macOS/Windows native tray handles still initialize on the main thread from decoded pixels. Theme observation registers on main, then awaits initial metadata with an async timeout. No startup path performs a WebDAV keychain read. |
 | UI-12 | P1 (observed rendering cost) | Card/modal styles: `theme.rs::card_style`, `modal_card_style` | tiny-skia builds shadow pixel buffers across the entire shadow bounds on redraw. Debug interaction capture spent substantial time here. This is rendering cost rather than an async scheduling defect. | **Fixed:** use existing one-pixel borders and rounded surfaces with no custom shadows, following Ferry. |
 
 Paths in the table are relative to `crates/mykeepass-app/src/` unless a
@@ -79,9 +79,9 @@ storage live in `crates/mykeepass-core/src/`.
   and ordinary bounded password generation are not equivalent to a
   KDF, file access or a native authentication wait. Do not replace cheap
   state changes with unnecessary task traffic.
-- No automatic repair of the remaining findings is claimed by this audit.
-  Border and unlock changes do not make the whole desktop nonblocking.
-  The optimized build still has the remaining paths above.
+- All findings in this audit now have explicit worker/scheduling fixes and
+  regression coverage. This does not identify the earlier non-reproducing typing
+  crash or replace profiling future features and pathological vaults.
 
 ## Regression coverage and next work
 
@@ -91,21 +91,19 @@ gate that waits on a worker while the UI processes a timer event. Existing
 create/reopen, KDBX 3.1 upgrade, attachments/history and isolated loopback
 WebDAV tests cover behavior around the change.
 
-Next address UI-11 startup. All
-callers must retain the same vault mutex rather than independently spawning
-unordered writes. Use channel-controlled slow storage,
-secret-store and clipboard fakes to prove UI/executor progress without
-flaky elapsed-time assertions. Test lock, late completions, mutation
-ordering and failed-save recovery explicitly. Only then optimize UI-10
-using representative synthetic vault sizes.
+Maintain the shared vault mutex for all callers rather than independently
+spawning unordered writes. Keep channel-controlled slow storage, secret-store
+and clipboard fakes to prove UI/executor progress without flaky elapsed-time
+assertions. Extend lock, stale-completion, ordering and failed-save recovery
+coverage with future workflows, and profile representative large vaults.
 
 Persistence regression tests also use a channel-controlled backup store on
 Tokio's single-thread executor: while a backup is held, the executor and UI
 continue processing events. They cover coalesced save requests, preserved
 form input on contention, failed-save/manual-retry recovery, edits after the
 saved revision, active and not-yet-polled saves versus lock, stale completions
-after re-unlock, and flushing coalesced edits before quit. The remaining
-synchronous mutation, projection and sync paths are still open findings.
+after re-unlock, and flushing coalesced edits before quit. The later command,
+projection and sync regressions cover the completed migration beyond persistence.
 
 Biometric-status tests hold native availability and keychain reads on workers
 while a single-thread Tokio executor processes UI events and rebuilds views.
@@ -175,3 +173,12 @@ bounded viewport rows including the final entry, coalescing while the vault is
 busy, and rejection of old searches across lock/re-unlock. Existing GUI tests
 cover selection, filters, history and dirty/save interactions with deferred
 projections. Pixel/index conversions are bounded by actual result lengths.
+
+Startup regressions hold config reads on a channel while the single-thread
+executor processes timer events and builds the loading view. They verify gating
+of premature writes/unlock, duplicate retry rejection, loaded-config seeding of
+the ordered writer, explicit launch-path precedence, stale startup completion
+rejection and malformed-config preservation/retry. Headless tests inject theme,
+tray and memory platform dependencies. Uncontended vault lock also drops the
+decrypted database on the vault worker rather than freeing a large vault in the
+UI callback. Native window/tray smoke validation remains in Linux CI.

@@ -40,8 +40,10 @@ jobs, but does not bound the duration of an individual save or lock's wait for i
 
 UI CRUD now runs as captured worker commands with autosave in the same job.
 Pending commands cancel at lock; admitted commands finish before lock/quit.
-Completions preserve newer form input and reject stale sessions. Sync now uses the service for crypto, snapshots and revision-checked commits,
-with semaphore-bounded off-lock merge/comparison jobs and async transport. Both must continue sharing the same vault
-mutex; snapshots, commits, queued mutations and lock ordering require regression
-coverage as migration proceeds. Platform services and large UI projections
-remain separate findings in the blocking-work audit.
+Completions preserve newer form input and reject stale sessions. Sync uses the
+service for crypto, snapshots and revision-checked commits, with semaphore-bounded
+off-lock merge/comparison jobs and async transport. Both share the same vault
+mutex. Snapshot/commit revisions, queued mutation cancellation, lock ordering and failed-save recovery have regression coverage.
+Desktop projections, native platform operations and startup also have worker
+boundaries, documented in the blocking-work audit. Uncontended lock drops the
+decrypted database on a worker so large vault destruction stays off the UI.

@@ -111,10 +111,14 @@ Vault projections now run on workers with revision caches, coalesced search
 requests, cancellation generations and a short search debounce. Group counts
 use one traversal; entry/group views render only viewport rows plus overscan.
 A synthetic 10,000-entry regression covers cache reuse and invalidation.
-**The remaining startup loading is not yet fully nonblocking:** address UI-11
-before treating the responsiveness audit as complete.
-Do not treat the earlier Phase 3 functional completion as responsiveness
-acceptance. See
+Startup now loads configuration and decodes icons on workers behind a loading
+screen with safe config-error retry. Theme setup registers on main and awaits
+metadata asynchronously. Native tray/window setup retains required thread
+placement; Linux tray setup runs on a worker. Uncontended lock drops large vault
+data on the worker too. All findings UI-01 through UI-12 in the responsiveness
+audit now have fixes and regression coverage.
+Keep the responsiveness regression suite as an acceptance requirement for
+future desktop features. See
 [ADR 0006](adr/0006-async-vault-service-and-worker-scheduling.md).
 
 1. **Follow `cloudwalkerlabs/ferryapp` conventions** for GitHub Actions CI
