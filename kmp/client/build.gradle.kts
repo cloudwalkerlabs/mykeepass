@@ -166,13 +166,17 @@ val cargoBuildIosSimulatorArm64 = tasks.register<Exec>("cargoBuildIosSimulatorAr
 kotlin {
     applyDefaultHierarchyTemplate()
 
+    compilerOptions {
+        freeCompilerArgs.add("-Xexpect-actual-classes")
+    }
+
     jvm {
         compilerOptions {
             jvmTarget.set(JvmTarget.JVM_21)
         }
     }
 
-    androidLibrary {
+    android {
         namespace = "com.cloudwalkerlabs.mykeepass.client"
         compileSdk = 36
         minSdk = 26
@@ -260,14 +264,17 @@ tasks.named("jvmProcessResources") {
 tasks.named<Test>("jvmTest") {
     dependsOn(stageDesktopNativeLib, "jvmJar")
     systemProperty("mykeepass.protocolDir", repoRoot.resolve("protocol/v1").absolutePath)
-    systemProperty(
-        "mykeepass.packagedJar",
-        tasks.named<Jar>("jvmJar").get().archiveFile.get().asFile.absolutePath,
-    )
-    systemProperty(
-        "mykeepass.runtimeClasspath",
-        configurations.getByName("jvmRuntimeClasspath").asPath,
-    )
+    systemProperty("mykeepass.fixturesDir", repoRoot.resolve("tests/fixtures").absolutePath)
+    doFirst {
+        systemProperty(
+            "mykeepass.packagedJar",
+            tasks.named<Jar>("jvmJar").get().archiveFile.get().asFile.absolutePath,
+        )
+        systemProperty(
+            "mykeepass.runtimeClasspath",
+            configurations.getByName("jvmRuntimeClasspath").asPath,
+        )
+    }
     testLogging {
         events("passed", "skipped", "failed")
         showStandardStreams = true

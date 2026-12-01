@@ -90,4 +90,17 @@ class ProtocolCodecTest {
             )
         }
     }
+
+    @Test
+    fun encodedRequestsIncludeJsonRpcVersionAndValidateStrictly() {
+        val bytes = ProtocolJson.encodeRequest(
+            id = "req_1",
+            method = "engine.negotiate",
+            params = EngineNegotiateParams(listOf(1), listOf("vault.basic")),
+            paramsSerializer = EngineNegotiateParams.serializer(),
+        )
+        val text = bytes.decodeToString()
+        assertTrue(text.contains("\"jsonrpc\":\"2.0\""))
+        assertEquals("req_1", ProtocolJson.validateRequestString(text))
+    }
 }

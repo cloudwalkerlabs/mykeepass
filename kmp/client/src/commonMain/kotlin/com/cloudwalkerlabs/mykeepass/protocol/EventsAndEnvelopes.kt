@@ -131,7 +131,7 @@ sealed interface ProtocolEvent {
  */
 @Serializable
 data class RpcRequestEnvelope<P>(
-    val jsonrpc: String = ProtocolConstants.JSONRPC_VERSION,
+    val jsonrpc: String,
     val id: String,
     val method: String,
     val params: P,
