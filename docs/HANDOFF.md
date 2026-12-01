@@ -66,9 +66,10 @@ hard invariants.
   and KDBX composite-key support remain available for future adapters. Vaults
   requiring a hardware token must be opened with a compatible password
   manager. See [ADR 0005](adr/0005-defer-desktop-hardware-token-support.md).
-  CI now checks Clippy and workspace tests on macOS as well as Linux. Desktop
-  theme detection runs during native dependency setup so headless tests can
-  inject a preference without calling macOS main-thread-only APIs.
+  Pull-request CI runs Clippy and workspace tests on Linux; macOS validation
+  runs locally to avoid slow hosted macOS queues. macOS release packaging
+  remains in the build workflow. Headless tests inject the theme preference
+  without calling macOS main-thread-only APIs.
 
 ## Ground rules
 

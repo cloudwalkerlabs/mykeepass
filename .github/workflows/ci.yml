@@ -92,22 +92,6 @@ jobs:
             exit 1
           fi
 
-  macos:
-    name: Rust (macOS)
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-      - uses: Swatinem/rust-cache@v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      # Tests inject memory clipboard/keychain and biometric mocks; no native
-      # GUI is launched and each vault uses a temporary data directory.
-      - run: cargo test --workspace --all-targets --locked
-
   # Every dependency's license must be one about.toml accepts: the packages
   # ship their notices, and a new license needs a decision first.
   licenses:

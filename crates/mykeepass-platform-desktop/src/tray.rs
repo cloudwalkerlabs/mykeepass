@@ -111,31 +111,27 @@ impl ThemeQuery {
         }
     }
     /// Awaits initial theme metadata, with a bounded async timeout.
-    #[cfg_attr(
-        not(any(target_os = "macos", target_os = "windows")),
-        allow(clippy::unused_async)
-    )]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub async fn read(self) -> Option<bool> {
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        use futures_core::Stream as _;
+        let mut stream = Box::pin(self.stream);
+        let initial = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx));
+        match tokio::time::timeout(std::time::Duration::from_millis(200), initial)
+            .await
+            .ok()
+            .flatten()?
+            .color_scheme
         {
-            use futures_core::Stream as _;
-            let mut stream = Box::pin(self.stream);
-            let initial = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx));
-            match tokio::time::timeout(std::time::Duration::from_millis(200), initial)
-                .await
-                .ok()
-                .flatten()?
-                .color_scheme
-            {
-                mundy::ColorScheme::Dark => Some(true),
-                mundy::ColorScheme::Light => Some(false),
-                mundy::ColorScheme::NoPreference => None,
-            }
+            mundy::ColorScheme::Dark => Some(true),
+            mundy::ColorScheme::Light => Some(false),
+            mundy::ColorScheme::NoPreference => None,
         }
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        {
-            None
-        }
+    }
+
+    /// Returns an immediately ready future where no native theme query is needed.
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    pub fn read(self) -> impl std::future::Future<Output = Option<bool>> {
+        std::future::ready(None)
     }
 }
 
@@ -188,7 +184,7 @@ impl TrayController {
     ) -> Result<Option<Self>, PlatformError> {
         #[cfg(target_os = "linux")]
         {
-            spawn_linux_tray(initial_status.clone(), decoded)
+            Ok(spawn_linux_tray(initial_status.clone(), &decoded))
         }
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         {
@@ -326,10 +322,7 @@ impl ksni::Tray for LinuxTray {
 }
 
 #[cfg(target_os = "linux")]
-fn spawn_linux_tray(
-    initial_status: TrayStatus,
-    decoded: DecodedIcon,
-) -> Result<Option<TrayController>, PlatformError> {
+fn spawn_linux_tray(initial_status: TrayStatus, decoded: &DecodedIcon) -> Option<TrayController> {
     use ksni::blocking::TrayMethods as _;
 
     let argb = rgba_to_argb32(&decoded.rgba);
@@ -347,10 +340,10 @@ fn spawn_linux_tray(
     };
 
     match tray.spawn() {
-        Ok(handle) => Ok(Some(TrayController { rx, handle })),
+        Ok(handle) => Some(TrayController { rx, handle }),
         Err(err) => {
             tracing::debug!(error = %err, "Linux SNI system tray unavailable; continuing without tray");
-            Ok(None)
+            None
         }
     }
 }
