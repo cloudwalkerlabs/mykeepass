@@ -97,6 +97,8 @@ pub(crate) struct UnlockRequest {
 #[derive(Clone)]
 pub struct UnlockedVault {
     pub(crate) vault: Arc<Mutex<VaultService>>,
+    pub(crate) snapshot: crate::state::UiVaultSnapshot,
+    pub(crate) projection_cache: Arc<std::sync::Mutex<crate::projection_job::ProjectionCache>>,
     pub(crate) path: PathBuf,
     pub(crate) password: Option<SecretString>,
     pub(crate) keyfile: Option<PathBuf>,
@@ -143,7 +145,13 @@ impl UnlockRequest {
                 "Vault unlocked"
             }
         };
+        let mut cache = crate::projection_job::ProjectionCache::default();
+        let snapshot = crate::projection_job::ProjectionRequest::initial()
+            .build(&vault, &mut cache)
+            .map_err(|error| error.to_string())?;
         Ok(UnlockedVault {
+            snapshot,
+            projection_cache: Arc::new(std::sync::Mutex::new(cache)),
             vault: Arc::new(Mutex::new(vault)),
             path: self.path,
             password: self.password,

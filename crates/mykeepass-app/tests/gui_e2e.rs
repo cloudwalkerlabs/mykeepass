@@ -126,7 +126,7 @@ impl Gui {
                     let mut messages = Vec::new();
                     while let Some(action) = stream.next().await {
                         assert!(
-                            matches!(action, Action::Output(_)),
+                            matches!(action, Action::Output(_) | Action::Widget(_)),
                             "unexpected Iced action"
                         );
                         if let Action::Output(message) = action {
@@ -2233,10 +2233,11 @@ async fn all_outputs(task: iced::Task<Message>) -> TestResult<Vec<Message>> {
     tokio::time::timeout(Duration::from_secs(5), async move {
         let mut messages = Vec::new();
         while let Some(action) = stream.next().await {
-            let Action::Output(message) = action else {
-                return Err("unexpected task action".into());
-            };
-            messages.push(message);
+            match action {
+                Action::Output(message) => messages.push(message),
+                Action::Widget(_) => {}
+                _ => return Err("unexpected task action".into()),
+            }
         }
         Ok(messages)
     })
@@ -2671,6 +2672,64 @@ async fn quit_waits_for_admitted_mutation_and_its_autosave() -> TestResult {
             .groups
             .iter()
             .any(|group| group.name == "Accepted before quit")
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn search_projection_coalesces_input_and_rejects_results_after_lock() -> TestResult {
+    let mut gui = Gui::new()?;
+    gui.create("Search projection")?;
+    gui.add_entry("Final query", "owner")?;
+    let shared = gui.app.vault.clone();
+    let held = shared.lock().await;
+    let first = gui
+        .app
+        .update(Message::SearchQueryChanged("Obsolete".into()));
+    let running = tokio::spawn(async move { all_outputs(first).await.map_err(|e| e.to_string()) });
+    gui.send(Message::SearchQueryChanged("Intermediate".into()));
+    gui.send(Message::SearchQueryChanged("Final query".into()));
+    gui.send(Message::Tick(Instant::now()));
+    let root_view = view::root(&gui.app);
+    drop(root_view);
+    drop(held);
+    for message in running.await?? {
+        gui.send(message);
+    }
+    assert_eq!(
+        gui.app
+            .snapshot
+            .as_ref()
+            .ok_or("missing snapshot")?
+            .entries
+            .len(),
+        1
+    );
+    gui.contains("Final query")?;
+    let stale = gui
+        .app
+        .update(Message::SearchQueryChanged("No match".into()));
+    gui.send(Message::LockVault);
+    gui.unlock(PASSWORD)?;
+    let count = gui
+        .app
+        .snapshot
+        .as_ref()
+        .ok_or("missing new snapshot")?
+        .entries
+        .len();
+    for message in all_outputs(stale).await? {
+        gui.send(message);
+    }
+    assert_eq!(gui.app.search_query, "");
+    assert_eq!(
+        gui.app
+            .snapshot
+            .as_ref()
+            .ok_or("missing snapshot")?
+            .entries
+            .len(),
+        count
     );
     Ok(())
 }

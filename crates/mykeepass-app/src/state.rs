@@ -9,8 +9,8 @@ use iced::keyboard::{self, Key, Modifiers};
 use iced::{Subscription, Task, Theme, time, window};
 use mykeepass_core::{
     BackupStore, BiometricGate, Capitalization, GeneratedSecret, LocalBackupStore,
-    PassphraseConfig, PasswordConfig, SavedRevision, SearchHit, SearchOptions, SecretStore,
-    VaultService, VaultWorker, generate_passphrase, generate_password,
+    PassphraseConfig, PasswordConfig, SavedRevision, SearchHit, SecretStore, VaultService,
+    VaultWorker, generate_passphrase, generate_password,
 };
 use mykeepass_kdbx::{
     Database, DatabaseConfig, Entry, EntryString, EntryValue, FIELD_NOTES, FIELD_PASSWORD,
@@ -34,6 +34,7 @@ use crate::cli::LaunchOptions;
 use crate::clipboard_state::{ClipboardAction, ClipboardState};
 use crate::file_job::{FileJobKind, FileJobOutcome, FileJobToken, FileJobs, signal_completion};
 use crate::mutation_job::{Mutation, MutationEffect, MutationJobs, MutationReceipt};
+use crate::projection_job::{ProjectionCache, ProjectionRequest};
 use crate::settings_job::{
     PreparedClient, SettingsWorker, build_client, credential_present, resolve_auth,
 };
@@ -368,15 +369,21 @@ pub struct UiVaultSnapshot {
     /// Optional Recycle Bin UUID.
     pub recycle_bin_uuid: Option<Uuid>,
     /// Flattened group tree for the left sidebar.
-    pub groups: Vec<GroupNodeView>,
+    pub groups: Arc<Vec<GroupNodeView>>,
+    /// Group lookup index built with the revision projection.
+    pub group_index: Arc<std::collections::HashMap<Uuid, usize>>,
     /// Filtered & ranked entry hits for the middle pane.
-    pub entries: Vec<SearchHit>,
+    pub entries: Arc<Vec<SearchHit>>,
     /// Detailed view model for the currently selected entry.
-    pub selected_entry: Option<EntryDetailView>,
+    pub selected_entry: Option<Arc<EntryDetailView>>,
     /// Total non-recycle-bin entry count.
     pub total_entry_count: usize,
     /// Total passkey entry count.
     pub passkey_count: usize,
+    /// Total entries with attachments, cached for the revision.
+    pub attachment_count: usize,
+    /// Cached recycle-bin subtree entry count.
+    pub recycle_bin_count: usize,
 }
 
 /// State of the Unlock / Create screen.
@@ -616,6 +623,12 @@ pub enum Message {
     CancelEditEntry,
     /// Save the active [`EntryDraft`] to the vault.
     SaveEntryDraft,
+    /// Coalesced worker projection completed.
+    ProjectionCompleted(u64, Result<Option<UiVaultSnapshot>, String>),
+    /// Entry-list viewport changed (offset and height in pixels).
+    EntryListScrolled(f32, f32),
+    /// Group-tree viewport changed (offset and height in pixels).
+    GroupListScrolled(f32, f32),
     /// A captured mutation and its autosave completed on the shared vault worker.
     MutationCompleted(u64, Result<Option<MutationReceipt>, String>),
     /// Update draft title.
@@ -892,6 +905,20 @@ pub struct MyKeePassApp {
     quick_unlock_changes: crate::quick_unlock_change::QuickUnlockChanges,
     settings_worker: SettingsWorker,
     mutations: MutationJobs,
+    projection_cache: Arc<std::sync::Mutex<ProjectionCache>>,
+    projection_generation: u64,
+    projection_active: Option<u64>,
+    projection_signal: Arc<std::sync::atomic::AtomicU64>,
+    projection_requested: bool,
+    projection_debounce: bool,
+    /// Entry-list viewport offset in pixels.
+    pub entry_list_offset: f32,
+    /// Entry-list viewport height in pixels.
+    pub entry_list_height: f32,
+    /// Group-tree viewport offset in pixels.
+    pub group_list_offset: f32,
+    /// Group-tree viewport height in pixels.
+    pub group_list_height: f32,
     form_generation: u64,
     editor_generation: u64,
     settings_generation: u64,
@@ -924,7 +951,6 @@ impl MyKeePassApp {
         let now = Instant::now();
         let idle_tracker = IdleTracker::new(now, config.auto_lock_duration());
         let settings_modal = SettingsModalState::from_config(&config, false);
-        let system_dark_mode = deps.system_dark_mode;
 
         let settings_worker = SettingsWorker::new(
             config.clone(),
@@ -934,6 +960,16 @@ impl MyKeePassApp {
         let mut app = Self {
             settings_worker,
             mutations: MutationJobs::default(),
+            projection_cache: Arc::default(),
+            projection_generation: 0,
+            projection_active: None,
+            projection_signal: Arc::default(),
+            projection_requested: false,
+            projection_debounce: false,
+            entry_list_offset: 0.0,
+            entry_list_height: 800.0,
+            group_list_offset: 0.0,
+            group_list_height: 800.0,
             form_generation: 0,
             editor_generation: 0,
             settings_generation: 0,
@@ -983,7 +1019,7 @@ impl MyKeePassApp {
             settings_modal,
             notice: None,
             now,
-            system_dark_mode,
+            system_dark_mode: deps.system_dark_mode,
             active_password_for_enroll: None,
             active_keyfile_for_enroll: None,
             vault_lock_pending: false,
@@ -1124,7 +1160,24 @@ impl MyKeePassApp {
 
     /// Main Iced state transition handler.
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        let reset_scroll = matches!(
+            message,
+            Message::SearchQueryChanged(_)
+                | Message::ClearSearch
+                | Message::SetEntryFilter(_)
+                | Message::SelectGroup(_)
+        );
         let mut task = self.update_inner(message);
+        if reset_scroll {
+            self.entry_list_offset = 0.0;
+            task = Task::batch([
+                task,
+                iced::widget::operation::scroll_to(
+                    iced::widget::Id::new("entry-list"),
+                    iced::widget::scrollable::AbsoluteOffset { x: 0.0, y: 0.0 },
+                ),
+            ]);
+        }
         if self.save_requested
             && self.save_operation.is_none()
             && self.is_unlocked()
@@ -1137,6 +1190,9 @@ impl MyKeePassApp {
         }
         if self.sync_prepare_requested {
             task = Task::batch([task, self.prepare_sync_client()]);
+        }
+        if self.projection_requested && self.projection_active.is_none() && self.is_unlocked() {
+            task = Task::batch([task, self.start_projection()]);
         }
         task
     }
@@ -1262,6 +1318,9 @@ impl MyKeePassApp {
                 | Message::SyncNowCompleted(_)
                 | Message::VaultLockCompleted(_, _)
                 | Message::ClipboardCompleted(_, _)
+                | Message::ProjectionCompleted(_, _)
+                | Message::EntryListScrolled(_, _)
+                | Message::GroupListScrolled(_, _)
                 | Message::MutationCompleted(_, _)
                 | Message::VaultSaveCompleted(_, _)
                 | Message::QuickUnlockStatusCompleted(_, _)
@@ -1444,7 +1503,10 @@ impl MyKeePassApp {
             Message::StartRenameGroup => {
                 self.new_group_input = None;
                 if let (Some(snap), Some(group_uuid)) = (&self.snapshot, self.selected_group)
-                    && let Some(node) = snap.groups.iter().find(|g| g.uuid == group_uuid)
+                    && let Some(node) = snap
+                        .group_index
+                        .get(&group_uuid)
+                        .and_then(|index| snap.groups.get(*index))
                     && !node.is_root
                     && !node.is_recycle_bin
                 {
@@ -1467,21 +1529,28 @@ impl MyKeePassApp {
             // --- Search & entry selection ---
             Message::SearchQueryChanged(query) => {
                 self.search_query = query;
+                self.projection_debounce = true;
+                self.entry_list_offset = 0.0;
                 self.refresh_snapshot();
                 Task::none()
             }
             Message::ClearSearch => {
                 self.search_query.clear();
+                self.entry_list_offset = 0.0;
                 self.refresh_snapshot();
                 Task::none()
             }
             Message::SetEntryFilter(filter) => {
                 self.entry_filter = filter;
+                self.entry_list_offset = 0.0;
                 self.refresh_snapshot();
                 Task::none()
             }
             Message::SelectEntry(uuid) => {
                 self.selected_entry_uuid = Some(uuid);
+                if let Some(snapshot) = &mut self.snapshot {
+                    snapshot.selected_entry = None;
+                }
                 self.entry_draft = None;
                 self.inspector_reveal_password = false;
                 self.revealed_custom_fields.clear();
@@ -1727,6 +1796,20 @@ impl MyKeePassApp {
                     true,
                     "Upgraded database to KDBX 4.1 (Argon2id + ChaCha20) and saved",
                 );
+                Task::none()
+            }
+            Message::GroupListScrolled(offset, height) => {
+                self.group_list_offset = offset;
+                self.group_list_height = height;
+                Task::none()
+            }
+            Message::EntryListScrolled(offset, height) => {
+                self.entry_list_offset = offset;
+                self.entry_list_height = height;
+                Task::none()
+            }
+            Message::ProjectionCompleted(id, result) => {
+                self.complete_projection(id, result);
                 Task::none()
             }
             Message::MutationCompleted(id, result) => {
@@ -2111,6 +2194,8 @@ impl MyKeePassApp {
             }
         };
         self.vault = opened.vault;
+        self.snapshot = Some(opened.snapshot);
+        self.projection_cache = opened.projection_cache;
         self.clipboard.new_session();
         let _ = self.quick_unlock_changes.invalidate();
         self.file_jobs.invalidate();
@@ -2145,10 +2230,9 @@ impl MyKeePassApp {
         self.revealed_custom_fields.clear();
         self.history_expanded = false;
         self.idle_tracker.record_activity(self.now);
-        self.refresh_snapshot();
         if let Some(snap) = &self.snapshot {
             self.selected_group = Some(snap.root_uuid);
-            self.selected_entry_uuid = snap.entries.first().map(|h| h.entry_uuid);
+            self.selected_entry_uuid = snap.selected_entry.as_ref().map(|entry| entry.uuid);
         }
         self.refresh_snapshot();
         self.restart_sync_orchestrator_if_enabled();
@@ -2169,6 +2253,14 @@ impl MyKeePassApp {
         self.unlock_operation = None;
         self.file_jobs.invalidate();
         self.quick_unlock_status.invalidate();
+        self.projection_generation = self.projection_generation.wrapping_add(1);
+        self.projection_signal.store(
+            self.projection_generation,
+            std::sync::atomic::Ordering::Release,
+        );
+        self.projection_requested = false;
+        self.projection_active = None;
+        self.projection_cache = Arc::default();
         if self.vault_lock_pending {
             return Task::none();
         }
@@ -2665,9 +2757,10 @@ impl MyKeePassApp {
                 // Requests received while the worker was active need another save
                 // only if that write did not cover their revision (or an upgrade).
                 if !self.upgrade_requested
-                    && self.snapshot.as_ref().is_some_and(|snapshot| {
-                        snapshot.revision == saved.revision && !snapshot.dirty
-                    })
+                    && self
+                        .snapshot
+                        .as_ref()
+                        .is_some_and(|snapshot| snapshot.revision <= saved.revision)
                 {
                     self.save_requested = false;
                 }
@@ -3270,155 +3363,109 @@ impl MyKeePassApp {
         }
     }
 
-    /// Rebuilds the lock-free [`UiVaultSnapshot`] from [`VaultService`].
+    /// Requests a coalesced projection; database work runs on a vault worker.
     pub fn refresh_snapshot(&mut self) {
-        if self.vault_lock_pending {
+        if self.vault_lock_pending || !self.is_unlocked() {
             return;
         }
-        let Ok(guard) = self.vault.try_lock() else {
-            return;
+        self.projection_generation = self.projection_generation.wrapping_add(1);
+        self.projection_signal.store(
+            self.projection_generation,
+            std::sync::atomic::Ordering::Release,
+        );
+        self.projection_requested = true;
+    }
+
+    fn start_projection(&mut self) -> Task<Message> {
+        self.projection_requested = false;
+        let id = self.projection_generation;
+        self.projection_active = Some(id);
+        let delay = std::mem::take(&mut self.projection_debounce);
+        let signal = self.projection_signal.clone();
+        let cache = self.projection_cache.clone();
+        let request = ProjectionRequest {
+            group: self.selected_group,
+            selected: self.selected_entry_uuid,
+            query: self.search_query.clone(),
+            filter: self.entry_filter,
+            initial: false,
         };
-        let Ok(db) = guard.database() else {
-            self.snapshot = None;
-            return;
-        };
-
-        let recycle_bin_uuid = if db.meta.recycle_bin_enabled && !db.meta.recycle_bin_uuid.is_nil()
-        {
-            Some(db.meta.recycle_bin_uuid)
-        } else {
-            None
-        };
-
-        let mut groups = Vec::new();
-        flatten_groups(&db.root, 0, true, recycle_bin_uuid, &mut groups);
-
-        let is_selected_recycle_bin =
-            recycle_bin_uuid.is_some() && self.selected_group == recycle_bin_uuid;
-
-        let search_options = match self.entry_filter {
-            EntryFilter::All => {
-                if !self.search_query.trim().is_empty() {
-                    SearchOptions {
-                        scope_group: None,
-                        include_recycle_bin: false,
-                        ..SearchOptions::default()
-                    }
-                } else if is_selected_recycle_bin {
-                    SearchOptions {
-                        scope_group: recycle_bin_uuid,
-                        include_recycle_bin: true,
-                        include_unsearchable_groups: true,
-                        ..SearchOptions::default()
-                    }
-                } else {
-                    SearchOptions {
-                        scope_group: self.selected_group,
-                        include_recycle_bin: false,
-                        ..SearchOptions::default()
-                    }
+        let worker = VaultWorker::new(self.vault.clone());
+        Task::perform(
+            async move {
+                if delay {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
                 }
-            }
-            EntryFilter::Passkeys => SearchOptions {
-                only_passkeys: true,
-                ..SearchOptions::default()
+                if signal.load(std::sync::atomic::Ordering::Acquire) != id {
+                    return Ok(None);
+                }
+                worker
+                    .run(move |vault| {
+                        if signal.load(std::sync::atomic::Ordering::Acquire) != id {
+                            return Ok(None);
+                        }
+                        let mut cache = cache
+                            .lock()
+                            .map_err(|_| mykeepass_core::VaultError::WorkerFailed)?;
+                        request.build(vault, &mut cache).map(Some)
+                    })
+                    .await
+                    .map_err(|error| error.to_string())
             },
-            EntryFilter::Attachments => SearchOptions {
-                only_with_attachments: true,
-                ..SearchOptions::default()
-            },
-            EntryFilter::RecycleBin => SearchOptions {
-                scope_group: recycle_bin_uuid,
-                include_recycle_bin: true,
-                include_unsearchable_groups: true,
-                ..SearchOptions::default()
-            },
-        };
+            move |result| Message::ProjectionCompleted(id, result),
+        )
+    }
 
-        let entries = if self.entry_filter == EntryFilter::RecycleBin && recycle_bin_uuid.is_none()
-        {
-            Vec::new()
-        } else {
-            guard
-                .search(&self.search_query, &search_options)
-                .unwrap_or_default()
-        };
-
-        // Keep selected entry if it still exists in the database.
-        let selected_entry = self
-            .selected_entry_uuid
-            .and_then(|uuid| build_entry_detail(db, uuid));
-        if selected_entry.is_none() {
-            self.selected_entry_uuid = None;
+    fn complete_projection(&mut self, id: u64, result: Result<Option<UiVaultSnapshot>, String>) {
+        if self.projection_active != Some(id) {
+            return;
         }
-
-        let all_hits = guard
-            .search("", &SearchOptions::default())
-            .unwrap_or_default();
-        let total_entry_count = all_hits.len();
-        let passkey_count = all_hits.iter().filter(|h| h.has_passkey).count();
-
-        let name = if db.meta.database_name.trim().is_empty() {
-            db.root.name.clone()
-        } else {
-            db.meta.database_name.clone()
-        };
-
-        self.snapshot = Some(UiVaultSnapshot {
-            name,
-            path: guard.path().map(Path::to_path_buf),
-            format_version: db.config.version,
-            dirty: guard.is_dirty(),
-            revision: guard.revision().unwrap_or(0),
-            database_hash_hex: guard.database_hash_hex().unwrap_or_default(),
-            root_uuid: db.root.uuid,
-            recycle_bin_uuid,
-            groups,
-            entries,
-            selected_entry,
-            total_entry_count,
-            passkey_count,
-        });
+        self.projection_active = None;
+        if id != self.projection_generation || !self.is_unlocked() {
+            return;
+        }
+        match result {
+            Ok(Some(snapshot)) => {
+                self.selected_entry_uuid =
+                    snapshot.selected_entry.as_ref().map(|detail| detail.uuid);
+                self.snapshot = Some(snapshot);
+            }
+            Ok(None) => {}
+            Err(error) => self.set_notice(
+                NoticeLevel::Error,
+                format!("Could not refresh vault: {error}"),
+            ),
+        }
     }
 }
 
-fn flatten_groups(
+pub(crate) fn flatten_groups(
     group: &Group,
     depth: usize,
     is_root: bool,
     recycle_bin_uuid: Option<Uuid>,
     out: &mut Vec<GroupNodeView>,
 ) {
+    let index = out.len();
     let is_recycle_bin = recycle_bin_uuid == Some(group.uuid);
-    let total_entries = count_group_entries(group, recycle_bin_uuid, is_recycle_bin);
     out.push(GroupNodeView {
         uuid: group.uuid,
         name: group.name.clone(),
         depth,
         direct_entries: group.entries.len(),
-        total_entries,
+        total_entries: group.entries.len(),
         is_recycle_bin,
         is_root,
     });
+    let mut total = group.entries.len();
     for sub in &group.groups {
+        let child_index = out.len();
         flatten_groups(sub, depth + 1, false, recycle_bin_uuid, out);
+        if !out[child_index].is_recycle_bin {
+            total += out[child_index].total_entries;
+        }
     }
-}
-
-fn count_group_entries(
-    group: &Group,
-    recycle_bin_uuid: Option<Uuid>,
-    include_recycle_bin: bool,
-) -> usize {
-    if !include_recycle_bin && recycle_bin_uuid == Some(group.uuid) {
-        return 0;
-    }
-    let sub_total: usize = group
-        .groups
-        .iter()
-        .map(|g| count_group_entries(g, recycle_bin_uuid, include_recycle_bin))
-        .sum();
-    group.entries.len() + sub_total
+    out[index].total_entries = total;
 }
 
 pub(crate) fn find_entry_group_uuid(group: &Group, entry_uuid: Uuid) -> Option<Uuid> {
@@ -3454,7 +3501,7 @@ fn find_entry_with_path<'a>(
     None
 }
 
-fn build_entry_detail(db: &Database, entry_uuid: Uuid) -> Option<EntryDetailView> {
+pub(crate) fn build_entry_detail(db: &Database, entry_uuid: Uuid) -> Option<EntryDetailView> {
     let mut segments = Vec::new();
     let (entry, group_uuid, group_path) =
         find_entry_with_path(&db.root, entry_uuid, &mut segments)?;

@@ -3,7 +3,7 @@
 mod inspector;
 mod modals;
 mod unlock;
-mod workspace;
+pub(crate) mod workspace;
 
 use iced::widget::{container, stack};
 use iced::{Element, Length};

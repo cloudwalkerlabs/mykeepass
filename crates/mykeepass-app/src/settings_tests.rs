@@ -172,7 +172,10 @@ async fn accepted_settings_save_serializes_recent_paths_and_lock_waits_without_r
         .lock()
         .await
         .create("Private", mykeepass_core::MasterCredentials::new());
-    f.app.refresh_snapshot();
+    f.app.snapshot = Some(crate::projection_job::ProjectionRequest::initial().build(
+        &*f.app.vault.lock().await,
+        &mut crate::projection_job::ProjectionCache::default(),
+    )?);
     f.secrets.pause_write.store(true, Ordering::SeqCst);
     // Admission is eager: even an unpolled task must be ordered before lock.
     let saving = f.app.update(Message::SettingsSave);
@@ -286,7 +289,10 @@ async fn client_preparation_and_ca_errors_are_deferred_and_stale_results_are_ign
         .lock()
         .await
         .create("Private", mykeepass_core::MasterCredentials::new());
-    f.app.refresh_snapshot();
+    f.app.snapshot = Some(crate::projection_job::ProjectionRequest::initial().build(
+        &*f.app.vault.lock().await,
+        &mut crate::projection_job::ProjectionCache::default(),
+    )?);
     f.app.config.webdav.enabled = true;
     f.app.config.webdav.base_url = "http://127.0.0.1:1/dav/".into();
     f.secrets.pause_read.store(true, Ordering::SeqCst);

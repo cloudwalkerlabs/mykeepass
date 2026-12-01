@@ -107,8 +107,12 @@ Sync now schedules crypto, snapshots, backup/disk commits and revision checks
 through the same async vault worker; off-lock merge/comparison work has a bounded
 blocking queue. HTTP transport stays async, and concurrent edits/conflict retry
 semantics remain covered by memory and loopback tests.
-**The remaining desktop is not yet fully nonblocking:** startup loading and
-projections/rendering remain open findings. Address UI-10 and UI-11 next.
+Vault projections now run on workers with revision caches, coalesced search
+requests, cancellation generations and a short search debounce. Group counts
+use one traversal; entry/group views render only viewport rows plus overscan.
+A synthetic 10,000-entry regression covers cache reuse and invalidation.
+**The remaining startup loading is not yet fully nonblocking:** address UI-11
+before treating the responsiveness audit as complete.
 Do not treat the earlier Phase 3 functional completion as responsiveness
 acceptance. See
 [ADR 0006](adr/0006-async-vault-service-and-worker-scheduling.md).

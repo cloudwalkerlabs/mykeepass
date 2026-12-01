@@ -115,6 +115,16 @@ and update current configuration even when their originating modal is gone.
 Lock drops decrypted vault data before awaiting settings persistence; quit also
 flushes queued configuration work. Startup config loading remains UI-11 debt.
 
+Initial vault projections are built during unlock on its worker. Subsequent
+projections use the authoritative vault worker, permit one active job, coalesce
+new input and discard stale generations before work and on completion. Search
+input has a 120ms debounce. Revision caches retain shared immutable group,
+result and selected-detail projections; changed queries reuse counts and groups,
+and selection changes reuse results. Group subtree counts use one traversal.
+Entry and group lists use fixed-height viewport windows with overscan and spacer
+rows; search/filter changes reset entry scrolling. No full result list is
+constructed during rendering.
+
 UI surfaces use borders without blurred shadows for tiny-skia redraws.
 The [desktop blocking-work audit](UI_BLOCKING_AUDIT.md) records unresolved
 mutation, startup and projection paths. Sync runs synchronous core primitives

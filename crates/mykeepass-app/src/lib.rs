@@ -7,6 +7,7 @@ pub mod cli;
 mod clipboard_state;
 mod file_job;
 mod mutation_job;
+mod projection_job;
 pub use mutation_job::MutationReceipt;
 mod quick_unlock_change;
 mod quick_unlock_status;
