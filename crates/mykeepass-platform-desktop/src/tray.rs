@@ -348,9 +348,9 @@ fn spawn_linux_tray(initial_status: TrayStatus, decoded: DecodedIcon) -> Option<
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 fn rgba_to_argb32(mut rgba: Vec<u8>) -> Vec<u8> {
-    for pixel in rgba.chunks_exact_mut(4) {
+    for pixel in rgba.as_chunks_mut::<4>().0 {
         pixel.rotate_right(1);
     }
     rgba
@@ -428,7 +428,6 @@ fn spawn_desktop_tray(
 mod tests {
     use super::*;
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn linux_icon_conversion_reuses_rgba_storage() {
         let rgba = vec![1, 2, 3, 4, 5, 6, 7, 8];
