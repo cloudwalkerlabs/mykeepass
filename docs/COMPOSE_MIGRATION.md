@@ -1,9 +1,11 @@
 # Compose and embedded Rust service migration
 
-Status: M0 contract/parity/budgets committed with measured headless evidence
-(native Iced baseline still open); M1 portable dispatcher and M2 minimal native
-bridge + typed Kotlin Multiplatform client implemented and verified on Desktop
-JVM, Android emulator and iOS Simulator; M3 Compose vertical slice is next.
+Status: M0 contract/parity/budgets committed (isolated macOS arm64 native
+baseline completed; Linux/Windows native baselines remain for M4/M6); M1
+portable dispatcher and M2 minimal native bridge + typed Kotlin Multiplatform
+client verified; **M3 shared Compose vertical slice implemented and verified
+across Desktop JVM, Android emulator, and iOS Simulator with a recorded
+Conditional GO gate decision into M4** (Iced remains the default application).
 Decisions: [ADR 0007](adr/0007-compose-multiplatform-and-embedded-json-rpc.md),
 [ADR 0008](adr/0008-minimal-audited-ffi-bridge.md).
 
@@ -182,7 +184,62 @@ secret-copy limitations. This phase does not require a rich UI.
 **Prerequisite:** M2. **Owner:** shared-UI task; platform smoke tasks may run
 separately after the shared client contract is stable.
 
-**Scope:** proposed `apps/compose/` with shared screens and small platform launchers.
+**Scope:** `kmp/compose-ui` (shared Compose Multiplatform screens, theme,
+vector icons, and `VaultAppController`), `kmp/desktop-app` (Desktop JVM
+launcher + `jpackage` DMG packaging), `kmp/android-app` (Android SAF Compose
+host + connected instrumentation test), and `kmp/ios-app` (SwiftUI host
+embedding `ComposeUIViewController` + `MyKeePassComposeApp.xcframework`).
+
+**Progress & Recorded Gate Decision (2026-12-02): CONDITIONAL GO into M4**
+(Iced remains the working default application until M4/M6 gates pass).
+
+- **Bridge selection confirmed:** [ADR 0008](adr/0008-minimal-audited-ffi-bridge.md)
+  minimal audited C ABI (`cinterop` on iOS) + JNI (Desktop JVM & Android) over
+  `crates/mykeepass-bridge`, preserving `unsafe_code = "forbid"` in all Portable
+  Core and existing desktop crates.
+- **Three-platform real-Rust verification:**
+  - **Desktop JVM (`aarch64-apple-darwin`, release Rust):** 6/6
+    `ComposeVerticalSliceTest` + `DesktopScreenshotCaptureTest` pass: create
+    disposable vault -> lock -> reopen; KeePassXC 4.1 fixture search -> hidden
+    default password -> explicit reveal/hide -> metadata edit preserving
+    untouched password -> save -> lock -> lossless reopen with passkeys,
+    attachments, and private-key export denial intact; XML v2.0 keyfile via
+    bounded binary transfer; lock-during-in-flight race leaving zero secrets in
+    UI state; compact phone navigation + `Ctrl+L` shortcut; and 10,000-entry
+    search + cursor pagination (**7.84 ms median / 9.23 ms p95**, n=20).
+  - **Android (`aarch64-linux-android`, `Pixel_8` AVD):** Connected
+    `AndroidComposeVerticalSliceTest` passed (`OK (1 test)`, 3.12 s,
+    `LiveBridgeCounts(0, 0, 0)`) against packaged `libmykeepass_bridge.so`, plus
+    visual unlock and KeePassXC 4.1 workspace verification (`android-app-release-unsigned.apk`
+    = **11 MiB**).
+  - **iOS (`aarch64-apple-ios` + `aarch64-apple-ios-sim`, `iPhone 17 Pro` Simulator):**
+    `MyKeePassComposeApp.xcframework` built for both device and simulator slices,
+    linked into `kmp/ios-app` via `xcodebuild`, and verified live on iOS
+    Simulator for unlock and KeePassXC 4.1 workspace against real
+    `libmykeepass_bridge.a`.
+  - Visual screenshots captured and reviewed across all three targets under
+    `docs/screenshots/m3-compose-*.png`.
+- **Paired macOS arm64 budget results ([`protocol/BUDGETS.md`](../protocol/BUDGETS.md)):**
+  - **PASS:** command round trip (0.165 ms p95), 10,000-entry search without
+    debounce (9.23 ms p95), input-to-visible 10,000-entry search (110.14 ms p95
+    vs 130.89 ms Iced), cold packaged startup (992.49 ms ready / 1,116.59 ms
+    wall p95 vs 321.27 ms Iced, n=20), peak unlock RSS (411.27 MiB vs 325.25 MiB
+    Iced, 1.26x), installed app size (117.29 MiB vs 16.91 MiB Iced), and
+    compressed DMG size (60.20 MiB vs 7.20 MiB Iced).
+  - **OPEN MEMORY GATES (carried into M4 without weakening budgets):**
+    1. *Unlocked open-window steady RSS (30s idle):* Compose measured **426.69 MiB**
+       vs Iced **299.62 MiB** (+127.07 MiB delta — passes the +200 MiB paired
+       limit, but exceeds the 350 MiB absolute target by 76.7 MiB on macOS
+       Retina due to Metal/Skia backing surfaces + JVM native/metaspace + Rust
+       arenas).
+    2. *Locked tray-only steady RSS (30s idle, hidden window):* Not yet
+       measurable because M3 has no tray/window-hide lifecycle (open-window
+       locked RSS remained 429.59 MiB Compose / 297.36 MiB Iced). M4 must
+       measure real window-disposed tray-resident RSS and either meet `<= 200 MiB`
+       or bring an explicit architecture/budget review before M6/M7.
+  - **Remaining non-macOS/mobile gates:** Linux (Xvfb/D-Bus) and Windows paired
+    native baselines belong to M4/M6; physical Android/iOS device testing
+    remains an open M5/M6 release gate.
 
 **Tasks:** create/unlock a disposable vault, search/select, edit/save and lock;
 responsive phone/tablet/desktop navigation, keyboard input and basic accessibility.

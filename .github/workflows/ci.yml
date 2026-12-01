@@ -150,8 +150,8 @@ jobs:
           distribution: temurin
           java-version: '21'
       - uses: gradle/actions/setup-gradle@v4
-      - name: Build Linux native bridge, package JVM JAR, and run KMP conformance & drift tests
-        run: ./kmp/gradlew -p kmp :client:jvmTest --no-daemon
+      - name: Build Linux native bridge, package JVM JAR, and run KMP client + Compose UI tests
+        run: ./kmp/gradlew -p kmp :client:jvmTest :compose-ui:jvmTest :desktop-app:test --no-daemon
 
   packaging-lint:
     name: Packaging scripts
