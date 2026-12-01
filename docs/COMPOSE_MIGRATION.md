@@ -1,7 +1,8 @@
 # Compose and embedded Rust service migration
 
 Status: M0 contract/parity/budgets committed with measured headless evidence;
-native Iced baseline still open. No service/bridge/Compose implementation yet.
+native Iced baseline still open. M1 dispatcher foundation implemented; vault
+integration, native bridge and Compose screens remain outstanding.
 Decision: [ADR 0007](adr/0007-compose-multiplatform-and-embedded-json-rpc.md).
 
 ## Scope and sequencing
@@ -85,6 +86,18 @@ that baseline. M1 must execute the fixture scenarios, not merely validate JSON.
 
 **Scope:** proposed `crates/mykeepass-service`, existing core worker adapters,
 contract fixtures. No native exports or UI dependencies in portable crates.
+
+**Progress:** `mykeepass-service` now owns a transport-free runtime, bounded
+request/result lanes, strict v1 request DTOs, engine controls, queued cancellation,
+an already-locked barrier and bounded lifecycle events with reconciliation.
+Nine tests decode the shared request corpus, execute the unsupported-version and
+shutdown traces, and exercise invalid input, saturation, duplicate active IDs,
+cancellation, shutdown drain and event overflow. CI includes the service in the
+portable dependency boundary. No domain capabilities are advertised. This is
+the first M1 task, **not M1 acceptance**: authoritative vault worker integration,
+sessions/revisions and delivery revocation, save recovery/idempotency, scoped
+file/platform ownership, binary transfers and the remaining executable fixture
+scenarios are next. M2 remains blocked on the real M1 vault slice.
 
 **Tasks:** implement typed parsing/validation, dispatch, opaque sessions, bounded
 request/result/event routing and explicit worker/runtime integration. Start with

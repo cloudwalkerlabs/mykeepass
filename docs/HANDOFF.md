@@ -6,7 +6,7 @@ hard invariants.
 
 ## Current status
 
-- **Compose migration M0 in progress:** [ADR 0007](adr/0007-compose-multiplatform-and-embedded-json-rpc.md)
+- **Compose migration M1 started; M0 native baseline still open:** [ADR 0007](adr/0007-compose-multiplatform-and-embedded-json-rpc.md)
   adopts shared Compose Multiplatform screens over an embedded Rust JSON-RPC
   service. Retain the Rust engine and working Iced app through migration gates.
   [Migration phases M0–M7](COMPOSE_MIGRATION.md) define agent-sized tasks,
@@ -15,7 +15,17 @@ hard invariants.
   fixtures and desktop parity ledger. [Budgets and measured headless Iced
   diagnostics](../protocol/BUDGETS.md) are committed. Native packaged startup,
   window/tray memory and package baselines remain open; M0 is not fully accepted.
-  No dispatcher, native bridge or Compose screens are implemented yet.
+  `mykeepass-service` supplies the first transport-free M1 foundation:
+  strict typed request decoding for all 19 registered methods, duplicate-key
+  rejection, zeroizing buffers/strings, an explicitly owned runtime, bounded
+  request/result lanes, queued cancellation, engine controls and an already-locked
+  vault barrier with bounded events/reconciliation. Nine tests cover the shared
+  request corpus, implemented control traces, limits, saturation, duplicate IDs,
+  cancellation and shutdown drain. Only engine capabilities are available.
+  Vault workers, sessions/revisions, persistence, native file capabilities,
+  binary transfers and their race fixtures remain unimplemented;
+  **M1 acceptance is incomplete**. No native bridge or Compose screens exist.
+  See the [service implementation notes](../crates/mykeepass-service/README.md).
 
 - **Completed:**
   - GitHub repository setup (`cloudwalkerlabs/mykeepass`, default branch
@@ -140,7 +150,8 @@ future desktop features. See
 2. **Never bypass `#![forbid(unsafe_code)]`** in workspace crates.
 3. **Protect the two-tier boundary.** Portable Core crates
    (`mykeepass-kdbx`, `mykeepass-passkey`, `mykeepass-merge`,
-   `mykeepass-sync`, `mykeepass-sync-webdav`, `mykeepass-core`) must stay pure
+   `mykeepass-sync`, `mykeepass-sync-webdav`, `mykeepass-core`,
+   `mykeepass-service`) must stay pure
    Rust with zero C FFI and zero desktop-only crates so desktop, iOS and Android
    Compose shells can embed the Rust engine through a small message bridge.
    Native exports stay outside Portable Core.
@@ -168,9 +179,14 @@ Every PR must pass all of the following before merge:
 
 ## What to build next
 
-Review the [M0 contract](../protocol/README.md), then implement
-[M1's transport-free dispatcher](COMPOSE_MIGRATION.md#m1--build-the-portable-rust-dispatcher)
-against the shared fixtures. Also finish the [isolated native Iced baseline](../protocol/BUDGETS.md#open-native-baseline-gate)
+Continue [M1's transport-free dispatcher](COMPOSE_MIGRATION.md#m1--build-the-portable-rust-dispatcher)
+from `mykeepass-service`. Integrate the authoritative `VaultWorker`, opaque
+sessions and delivery revocation with injected scoped file access; then implement
+create/unlock, search/details, update/save and lock recovery. Execute their shared
+race/failure scenarios before advertising `vault.basic`. Add platform reply and
+binary transfer owners before advertising those capabilities. The existing
+control loop has no domain workers: shutdown/lock must acquire their real barriers
+as those workers are introduced. Also finish the [isolated native Iced baseline](../protocol/BUDGETS.md#open-native-baseline-gate)
 before the M3 performance decision. This explicitly allows M1 after contract merge
 while M0's native measurement gate stays open.
 Do not replace the working Iced app or expand Compose screens before M2/M3 prove
