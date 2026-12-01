@@ -205,7 +205,10 @@ Modeled directly on `cloudwalkerlabs/ferryapp`:
 - `cargo audit --deny unsound`
 - `cargo tree` boundary checks (no `lru`/`wgpu`, no `iced`/desktop crates in Portable Core or `mykeepass-proxy`)
 - `cargo clippy --workspace --all-targets --locked -- -D warnings`
-- `cargo test --workspace --all-targets --locked` (including `iced_test` headless UI tests)
+- `cargo test --workspace --all-targets --locked` in a private D-Bus and Xvfb session.
+  The headless `iced_test` scenarios use temporary data directories and a loopback WebDAV server.
+- `packaging/linux/check_gui.sh` verifies the X11 `WM_CLASS` and `_NET_WM_ICON`
+  of the desktop binary in CI and after installing the Debian package.
 - `licenses` job: `cargo about generate --locked --fail about.hbs -o THIRD_PARTY_LICENSES.html`
 - `.github/dependabot.yml`: weekly `cargo` (with `iced*` grouped separately) and `github-actions` updates.
 

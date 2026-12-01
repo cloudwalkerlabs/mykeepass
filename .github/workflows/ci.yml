@@ -27,7 +27,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            pkg-config libxkbcommon-dev libwayland-dev libdbus-1-dev
+            pkg-config libxkbcommon-dev libwayland-dev libdbus-1-dev \
+            dbus-x11 xauth x11-utils xvfb
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
@@ -72,7 +73,16 @@ jobs:
 
           cargo audit --deny unsound
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --all-targets --locked
+      - name: Test workspace in an isolated display session
+        run: |
+          runtime_dir=$(mktemp -d)
+          trap 'rm -rf "$runtime_dir"' EXIT
+          env -u WAYLAND_DISPLAY XDG_RUNTIME_DIR="$runtime_dir" \
+            dbus-run-session -- xvfb-run --auto-servernum cargo test --workspace --all-targets --locked
+      - name: Verify the Linux window class and icon
+        run: |
+          cargo build -p mykeepass-app --locked
+          packaging/linux/check_gui.sh target/debug/mykeepass
       - name: Native Messaging proxy builds without iced
         run: |
           cargo build -p mykeepass-proxy --locked

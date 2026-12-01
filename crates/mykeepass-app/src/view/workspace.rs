@@ -56,6 +56,7 @@ fn top_toolbar<'a>(app: &'a MyKeePassApp, snap: &'a UiVaultSnapshot) -> Element<
             "Search entries, usernames, URLs, tags...",
             &app.search_query,
         )
+        .id(super::ids::SEARCH)
         .on_input(Message::SearchQueryChanged)
         .padding([7, 10])
         .width(Length::Fill)
@@ -167,18 +168,27 @@ fn group_tree_pane<'a>(app: &'a MyKeePassApp, snap: &'a UiVaultSnapshot) -> Elem
     let header = row![
         text("GROUPS").size(11).color(palette.text_muted),
         space::horizontal(),
-        button(lucide::folder_plus().size(14))
-            .padding([4, 6])
-            .style(theme::secondary_button)
-            .on_press(Message::ToggleNewGroupForm),
-        button(lucide::pencil().size(13))
-            .padding([4, 6])
-            .style(theme::secondary_button)
-            .on_press(Message::StartRenameGroup),
-        button(lucide::trash().size(13))
-            .padding([4, 6])
-            .style(theme::secondary_button)
-            .on_press(Message::DeleteSelectedGroup),
+        container(
+            button(lucide::folder_plus().size(14))
+                .padding([4, 6])
+                .style(theme::secondary_button)
+                .on_press(Message::ToggleNewGroupForm),
+        )
+        .id(super::ids::NEW_GROUP),
+        container(
+            button(lucide::pencil().size(13))
+                .padding([4, 6])
+                .style(theme::secondary_button)
+                .on_press(Message::StartRenameGroup),
+        )
+        .id(super::ids::RENAME_GROUP),
+        container(
+            button(lucide::trash().size(13))
+                .padding([4, 6])
+                .style(theme::secondary_button)
+                .on_press(Message::DeleteSelectedGroup),
+        )
+        .id(super::ids::DELETE_GROUP),
     ]
     .spacing(4)
     .align_y(Alignment::Center);
@@ -192,6 +202,7 @@ fn group_tree_pane<'a>(app: &'a MyKeePassApp, snap: &'a UiVaultSnapshot) -> Elem
                 column![
                     text("New Subgroup").size(11).color(palette.text_muted),
                     text_input("Group name", new_name)
+                        .id(super::ids::NEW_GROUP_NAME)
                         .on_input(Message::NewGroupNameChanged)
                         .on_submit(Message::CreateGroupConfirm)
                         .padding(6)
@@ -223,6 +234,7 @@ fn group_tree_pane<'a>(app: &'a MyKeePassApp, snap: &'a UiVaultSnapshot) -> Elem
                 column![
                     text("Rename Group").size(11).color(palette.text_muted),
                     text_input("New name", rename_val)
+                        .id(super::ids::RENAME_GROUP_NAME)
                         .on_input(Message::RenameGroupNameChanged)
                         .on_submit(Message::ConfirmRenameGroup)
                         .padding(6)

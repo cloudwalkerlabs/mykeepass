@@ -34,7 +34,7 @@ zeroize.workspace = true
 
 [dev-dependencies]
 iced_test.workspace = true
-rand.workspace = true
+tempfile = "3"
 tokio = { workspace = true, features = ["net", "io-util", "macros", "rt-multi-thread"] }
 
 [target.'cfg(windows)'.build-dependencies]

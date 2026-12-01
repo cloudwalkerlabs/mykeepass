@@ -687,6 +687,8 @@ pub enum Message {
     UpgradeVaultToV41,
     /// Lock the vault immediately and zeroize secrets.
     LockVault,
+    /// The shared vault was dropped after waiting for a sync operation.
+    VaultLockCompleted,
 
     // --- Password / Passphrase Generator modal ---
     /// Open the Password Generator modal.
@@ -860,6 +862,8 @@ pub struct MyKeePassApp {
     active_keyfile_for_enroll: Option<PathBuf>,
     /// Active `YubiKey` slot while unlocked (for quick-unlock enrollment).
     active_yubikey_slot_for_enroll: Option<u8>,
+    /// The workspace is hidden while a contended vault lock completes.
+    vault_lock_pending: bool,
 }
 
 impl MyKeePassApp {
@@ -932,6 +936,7 @@ impl MyKeePassApp {
             active_password_for_enroll: None,
             active_keyfile_for_enroll: None,
             active_yubikey_slot_for_enroll: None,
+            vault_lock_pending: false,
         };
 
         (app, Task::none())
@@ -1022,7 +1027,10 @@ impl MyKeePassApp {
     #[allow(clippy::too_many_lines, clippy::match_same_arms)]
     pub fn update(&mut self, message: Message) -> Task<Message> {
         // Any interactive message resets the idle auto-lock clock.
-        if !matches!(message, Message::Tick(_) | Message::SyncNowCompleted(_)) {
+        if !matches!(
+            message,
+            Message::Tick(_) | Message::SyncNowCompleted(_) | Message::VaultLockCompleted
+        ) {
             self.now = Instant::now();
             self.idle_tracker.record_activity(self.now);
         }
@@ -1482,8 +1490,9 @@ impl MyKeePassApp {
                 self.handle_upgrade_vault();
                 Task::none()
             }
-            Message::LockVault => {
-                self.lock_vault(None);
+            Message::LockVault => self.lock_vault(None),
+            Message::VaultLockCompleted => {
+                self.vault_lock_pending = false;
                 Task::none()
             }
 
@@ -1677,6 +1686,9 @@ impl MyKeePassApp {
             }
             Message::SyncNow => self.handle_sync_now(),
             Message::SyncNowCompleted(result) => {
+                if !self.is_unlocked() {
+                    return Task::none();
+                }
                 if let Some(handle) = &self.sync_handle {
                     self.sync_snapshot = handle.snapshot();
                 }
@@ -1709,6 +1721,10 @@ impl MyKeePassApp {
     // -------------------------------------------------------------------------
 
     fn handle_unlock_or_create(&mut self) {
+        if self.vault_lock_pending {
+            self.unlock.error = Some("Vault is still locking. Please try again.".into());
+            return;
+        }
         let vault_path_str = self.unlock.vault_path_input.trim().to_owned();
         if vault_path_str.is_empty() {
             self.unlock.error = Some("Please enter or browse for a .kdbx vault file path.".into());
@@ -1813,6 +1829,10 @@ impl MyKeePassApp {
     }
 
     fn handle_biometric_quick_unlock(&mut self) {
+        if self.vault_lock_pending {
+            self.unlock.error = Some("Vault is still locking. Please try again.".into());
+            return;
+        }
         let vault_path_str = self.unlock.vault_path_input.trim().to_owned();
         if vault_path_str.is_empty() {
             self.unlock.error = Some("Select a vault first.".into());
@@ -1868,6 +1888,7 @@ impl MyKeePassApp {
     }
 
     fn finish_unlock_transition(&mut self, msg: &str) {
+        self.unlock.mode = UnlockMode::Unlock;
         self.selected_group = None;
         self.selected_entry_uuid = None;
         self.search_query.clear();
@@ -1888,11 +1909,22 @@ impl MyKeePassApp {
         self.set_notice(NoticeLevel::Success, msg);
     }
 
-    /// Locks the vault immediately, zeroizing all in-memory secrets and pausing background sync.
-    pub fn lock_vault(&mut self, reason: Option<&str>) {
-        if let Ok(mut guard) = self.vault.try_lock() {
-            guard.lock();
+    /// Clears the workspace and locks the vault as soon as the sync engine
+    /// releases its current access to the shared vault.
+    pub fn lock_vault(&mut self, reason: Option<&str>) -> Task<Message> {
+        if self.vault_lock_pending {
+            return Task::none();
         }
+        let lock_task = if let Ok(mut guard) = self.vault.try_lock() {
+            guard.lock();
+            Task::none()
+        } else {
+            self.vault_lock_pending = true;
+            let vault = Arc::clone(&self.vault);
+            Task::perform(async move { vault.lock().await.lock() }, |()| {
+                Message::VaultLockCompleted
+            })
+        };
         if let Some(old_handle) = self.sync_handle.take()
             && let Ok(rt) = tokio::runtime::Handle::try_current()
         {
@@ -1918,6 +1950,8 @@ impl MyKeePassApp {
         self.new_group_input = None;
         self.rename_group_input = None;
         self.active_modal = None;
+        self.generator.preview = None;
+        self.settings_modal.clear_secrets();
         self.active_password_for_enroll = None;
         self.active_keyfile_for_enroll = None;
         self.active_yubikey_slot_for_enroll = None;
@@ -1928,6 +1962,7 @@ impl MyKeePassApp {
             self.set_notice(NoticeLevel::Info, "Vault locked");
         }
         self.update_tray_status();
+        lock_task
     }
 
     // -------------------------------------------------------------------------
@@ -2634,8 +2669,7 @@ impl MyKeePassApp {
 
         // 3. Idle auto-lock.
         if self.is_unlocked() && self.idle_tracker.is_expired(now) {
-            self.lock_vault(Some("Vault locked due to inactivity"));
-            return Task::none();
+            return self.lock_vault(Some("Vault locked due to inactivity"));
         }
 
         // 4. Observe background sync status & refresh UI snapshot if vault revision changed.
@@ -2662,7 +2696,7 @@ impl MyKeePassApp {
                 }
                 TrayAction::LockVault => {
                     if self.is_unlocked() {
-                        self.lock_vault(Some("Vault locked from system tray"));
+                        return self.lock_vault(Some("Vault locked from system tray"));
                     }
                 }
                 TrayAction::SyncNow => {
@@ -2742,6 +2776,9 @@ impl MyKeePassApp {
 
     /// Rebuilds the lock-free [`UiVaultSnapshot`] from [`VaultService`].
     pub fn refresh_snapshot(&mut self) {
+        if self.vault_lock_pending {
+            return;
+        }
         let Ok(guard) = self.vault.try_lock() else {
             return;
         };

@@ -334,10 +334,13 @@ pub fn settings_modal(app: &MyKeePassApp) -> Element<'_, Message> {
         text(format!("Last synced: {last_sync_str}"))
             .size(11)
             .color(palette.text_muted),
-        checkbox(s.webdav_enabled)
-            .label("Enable automatic background WebDAV sync while unlocked")
-            .on_toggle(Message::SettingsToggleWebDav)
-            .size(16),
+        container(
+            checkbox(s.webdav_enabled)
+                .label("Enable automatic background WebDAV sync while unlocked")
+                .on_toggle(Message::SettingsToggleWebDav)
+                .size(16),
+        )
+        .id(super::ids::SETTINGS_ENABLE_WEBDAV),
     ]
     .spacing(10);
 
@@ -358,6 +361,7 @@ pub fn settings_modal(app: &MyKeePassApp) -> Element<'_, Message> {
                     "https://cloud.example.com/remote.php/dav/files/alice/",
                     &s.base_url
                 )
+                .id(super::ids::SETTINGS_BASE_URL)
                 .on_input(Message::SettingsBaseUrlChanged)
                 .padding(8)
                 .style(theme::input_style),
@@ -367,6 +371,7 @@ pub fn settings_modal(app: &MyKeePassApp) -> Element<'_, Message> {
             column![
                 text("Remote Vault Path").size(12).color(palette.text_muted),
                 text_input("vault.kdbx", &s.remote_path)
+                    .id(super::ids::SETTINGS_REMOTE_PATH)
                     .on_input(Message::SettingsRemotePathChanged)
                     .padding(8)
                     .style(theme::input_style),
@@ -420,6 +425,7 @@ pub fn settings_modal(app: &MyKeePassApp) -> Element<'_, Message> {
                 column![
                     text("Username").size(12).color(palette.text_muted),
                     text_input("alice", &s.username)
+                        .id(super::ids::SETTINGS_USERNAME)
                         .on_input(Message::SettingsUsernameChanged)
                         .padding(8)
                         .style(theme::input_style),
@@ -440,6 +446,7 @@ pub fn settings_modal(app: &MyKeePassApp) -> Element<'_, Message> {
                 row![
                     text_input(secret_placeholder, &s.secret_input)
                         .secure(!s.show_secret)
+                        .id(super::ids::SETTINGS_SECRET)
                         .on_input(Message::SettingsSecretChanged)
                         .padding(8)
                         .width(Length::Fill)
@@ -541,6 +548,7 @@ pub fn settings_modal(app: &MyKeePassApp) -> Element<'_, Message> {
                     .size(12)
                     .color(palette.text_muted),
                 text_input("15", &s.auto_lock_minutes_input)
+                    .id(super::ids::SETTINGS_AUTO_LOCK)
                     .on_input(Message::SettingsAutoLockMinutesChanged)
                     .padding(8)
                     .style(theme::input_style),
@@ -644,7 +652,8 @@ pub fn settings_modal(app: &MyKeePassApp) -> Element<'_, Message> {
             header,
             rule::horizontal(1),
             scrollable(column![webdav_section, rule::horizontal(1), security_section].spacing(16),)
-                .height(Length::Shrink),
+                .height(Length::Fill)
+                .spacing(8),
             rule::horizontal(1),
             footer,
         ]

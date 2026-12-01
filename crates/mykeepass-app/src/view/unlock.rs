@@ -94,6 +94,7 @@ pub fn view(app: &MyKeePassApp) -> Element<'_, Message> {
             column![
                 text("Vault Name").size(12).color(palette.text_muted),
                 text_input("Personal Vault", &app.unlock.new_vault_name)
+                    .id(super::ids::UNLOCK_VAULT_NAME)
                     .on_input(Message::NewVaultNameChanged)
                     .padding(10)
                     .style(theme::input_style),
@@ -113,6 +114,7 @@ pub fn view(app: &MyKeePassApp) -> Element<'_, Message> {
             text(path_label).size(12).color(palette.text_muted),
             row![
                 text_input("/path/to/vault.kdbx", &app.unlock.vault_path_input)
+                    .id(super::ids::UNLOCK_VAULT_PATH)
                     .on_input(Message::UnlockVaultPathChanged)
                     .on_submit(Message::SubmitUnlockOrCreate)
                     .padding(10)
@@ -139,6 +141,7 @@ pub fn view(app: &MyKeePassApp) -> Element<'_, Message> {
             row![
                 text_input("Enter master password", &app.unlock.password)
                     .secure(!app.unlock.show_password)
+                    .id(super::ids::UNLOCK_PASSWORD)
                     .on_input(Message::MasterPasswordChanged)
                     .on_submit(Message::SubmitUnlockOrCreate)
                     .padding(10)
@@ -167,6 +170,7 @@ pub fn view(app: &MyKeePassApp) -> Element<'_, Message> {
                     .color(palette.text_muted),
                 text_input("Re-enter master password", &app.unlock.confirm_password)
                     .secure(!app.unlock.show_password)
+                    .id(super::ids::UNLOCK_CONFIRM_PASSWORD)
                     .on_input(Message::ConfirmPasswordChanged)
                     .on_submit(Message::SubmitUnlockOrCreate)
                     .padding(10)

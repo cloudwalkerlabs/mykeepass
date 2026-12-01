@@ -574,6 +574,7 @@ fn edit_form<'a>(
         column![
             text("Title *").size(12).color(palette.text_muted),
             text_input("e.g. GitHub Account", &draft.title)
+                .id(super::ids::DRAFT_TITLE)
                 .on_input(Message::DraftTitleChanged)
                 .padding(9)
                 .style(theme::input_style),
@@ -582,6 +583,7 @@ fn edit_form<'a>(
         column![
             text("Username").size(12).color(palette.text_muted),
             text_input("alice@example.com", &draft.username)
+                .id(super::ids::DRAFT_USERNAME)
                 .on_input(Message::DraftUsernameChanged)
                 .padding(9)
                 .style(theme::input_style),
@@ -592,6 +594,7 @@ fn edit_form<'a>(
             row![
                 text_input("Enter or generate password", &draft.password)
                     .secure(!draft.reveal_password)
+                    .id(super::ids::DRAFT_PASSWORD)
                     .on_input(Message::DraftPasswordChanged)
                     .padding(9)
                     .width(Length::Fill)
@@ -619,6 +622,7 @@ fn edit_form<'a>(
         column![
             text("URL").size(12).color(palette.text_muted),
             text_input("https://example.com", &draft.url)
+                .id(super::ids::DRAFT_URL)
                 .on_input(Message::DraftUrlChanged)
                 .padding(9)
                 .style(theme::input_style),
@@ -629,6 +633,7 @@ fn edit_form<'a>(
                 .size(12)
                 .color(palette.text_muted),
             text_input("work;cloud;prod", &draft.tags)
+                .id(super::ids::DRAFT_TAGS)
                 .on_input(Message::DraftTagsChanged)
                 .padding(9)
                 .style(theme::input_style),
@@ -637,6 +642,7 @@ fn edit_form<'a>(
         column![
             text("Notes").size(12).color(palette.text_muted),
             text_input("Additional notes...", &draft.notes)
+                .id(super::ids::DRAFT_NOTES)
                 .on_input(Message::DraftNotesChanged)
                 .padding(9)
                 .style(theme::input_style),

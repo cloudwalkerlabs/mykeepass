@@ -12,7 +12,15 @@ A cross-platform desktop KeePassXC alternative written in pure Rust (`edition = 
 
 ## Status
 
-**Phase 0 complete:** the 10-crate two-tier Cargo workspace, security/license/boundary CI gates, icon assets, and Linux/macOS/Windows packaging skeleton are in place. Next up is **Phase 1** (lossless KDBX 4.0/4.1 engine and core vault service).
+The KDBX vault engine, WebDAV sync, and desktop interface are implemented. See the [project handoff](docs/HANDOFF.md) for milestone and verification status.
+
+## Desktop screenshots
+
+| Create a vault | Browse and edit entries |
+| --- | --- |
+| ![Create Vault form](docs/screenshots/create-vault-tiny-skia.png) | ![Three-pane vault workspace](docs/screenshots/workspace-tiny-skia.png) |
+| **Generate a password or passphrase** | **Configure WebDAV sync** |
+| ![Password and passphrase generator](docs/screenshots/generator-tiny-skia.png) | ![WebDAV sync and security settings](docs/screenshots/webdav-settings-tiny-skia.png) |
 
 ## Documentation
 
