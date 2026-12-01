@@ -14,13 +14,13 @@ use mykeepass_core::{
 };
 use mykeepass_kdbx::{
     Database, DatabaseConfig, Entry, EntryString, EntryValue, FIELD_NOTES, FIELD_PASSWORD,
-    FIELD_TITLE, FIELD_URL, FIELD_USERNAME, FormatVersion, Group, KeyFile, atomic_write,
+    FIELD_TITLE, FIELD_URL, FIELD_USERNAME, FormatVersion, Group,
 };
 use mykeepass_platform_desktop::{
     AppConfig, AppPaths, ClipboardBackend, ClipboardManager, ClipboardTickOutcome,
-    DesktopBiometricGate, DesktopFileDialog, IdleTracker, QuickUnlockManager, QuickUnlockStatus,
-    ThemePreference, TrayAction, TrayController, TrayStatus, WebDavAuthKind, WebDavUploadMode,
-    build_secret_store, detect_system_dark_mode,
+    DesktopBiometricGate, DesktopFileDialog, FileAccess, FileService, IdleTracker, LocalFiles,
+    QuickUnlockManager, QuickUnlockStatus, ThemePreference, TrayAction, TrayController, TrayStatus,
+    WebDavAuthKind, WebDavUploadMode, build_secret_store, detect_system_dark_mode,
 };
 use mykeepass_sync::{RemoteStorage, SyncConfig, SyncHandle, SyncOrchestrator, SyncSnapshot};
 use mykeepass_sync_webdav::{UploadStrategy, WebDavAuth, WebDavClient, WebDavConfig};
@@ -30,6 +30,9 @@ use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::cli::LaunchOptions;
+use crate::file_job::{
+    FileJobKind, FileJobOutcome, FileJobToken, FileJobs, signal_completion, wait_for_file_job,
+};
 
 /// Injected runtime dependencies so tests can substitute hermetic mocks while
 /// production uses native desktop adapters.
@@ -42,6 +45,8 @@ pub struct AppDependencies {
     pub biometric_gate: Arc<dyn BiometricGate>,
     /// Clipboard backend (`arboard` or `MemoryClipboard` in tests).
     pub clipboard_backend: Arc<dyn ClipboardBackend>,
+    /// File I/O adapter, invoked on blocking workers.
+    pub file_access: Arc<dyn FileAccess>,
     /// Optional system tray controller (`None` in headless tests).
     pub tray: Option<TrayController>,
     /// System theme preference, detected on the desktop's main thread.
@@ -66,6 +71,7 @@ impl AppDependencies {
             secret_store,
             biometric_gate,
             clipboard_backend,
+            file_access: Arc::new(LocalFiles),
             tray,
             system_dark_mode: detect_system_dark_mode().unwrap_or(true),
             use_fast_test_kdf: false,
@@ -559,7 +565,7 @@ pub enum Message {
     /// Open save dialog to generate a fresh XML v2.0 `.keyx` keyfile.
     GenerateKeyfilePrompt,
     /// Save dialog returned a destination for generated keyfile.
-    GenerateKeyfileAt(Option<PathBuf>),
+    GenerateKeyfileAt(FileJobToken, Option<PathBuf>),
     /// Submit unlock or create vault action.
     SubmitUnlockOrCreate,
     /// Trigger Biometric Quick-Unlock for the selected vault path.
@@ -660,11 +666,13 @@ pub enum Message {
     /// Open file dialog to attach a file to the selected entry.
     AttachFilePrompt,
     /// File dialog returned a file to attach.
-    AttachFileSelected(Option<PathBuf>),
+    AttachFileSelected(FileJobToken, Option<PathBuf>),
+    /// A file write or attachment commit worker completed.
+    FileJobCompleted(FileJobToken, Result<FileJobOutcome, String>),
     /// Open save dialog to export a named attachment.
     ExportAttachmentPrompt(String),
     /// Save dialog returned destination path for attachment export.
-    ExportAttachmentSelected(String, Option<PathBuf>),
+    ExportAttachmentSelected(FileJobToken, String, Option<PathBuf>),
     /// Remove named attachment from the selected entry.
     RemoveAttachment(String),
 
@@ -801,6 +809,8 @@ pub struct MyKeePassApp {
     pub backup_store: Arc<LocalBackupStore>,
     /// Authoritative vault service shared with background [`SyncOrchestrator`].
     pub vault: Arc<AsyncMutex<VaultService>>,
+    /// Async file service with injectable storage.
+    pub files: FileService,
     /// Active background sync orchestrator handle (when WebDAV sync is enabled).
     pub sync_handle: Option<Arc<SyncHandle>>,
     /// Latest observed [`SyncSnapshot`] from the background orchestrator.
@@ -868,6 +878,7 @@ pub struct MyKeePassApp {
     save_finished: Option<tokio::sync::watch::Receiver<Option<Result<(), String>>>>,
     quit_requested: bool,
     quick_unlock_status: crate::quick_unlock_status::QuickUnlockStatusCache,
+    file_jobs: FileJobs,
 }
 
 impl MyKeePassApp {
@@ -899,6 +910,7 @@ impl MyKeePassApp {
             biometric_gate: deps.biometric_gate,
             backup_store,
             vault: Arc::new(AsyncMutex::new(vault_service)),
+            files: FileService::new(deps.file_access),
             sync_handle: None,
             sync_snapshot: SyncSnapshot::default(),
             clipboard: ClipboardManager::new(deps.clipboard_backend),
@@ -945,6 +957,7 @@ impl MyKeePassApp {
             save_finished: None,
             quit_requested: false,
             quick_unlock_status: crate::quick_unlock_status::QuickUnlockStatusCache::default(),
+            file_jobs: FileJobs::default(),
         };
 
         let task = app.refresh_quick_unlock_status().unwrap_or_else(Task::none);
@@ -1096,7 +1109,6 @@ impl MyKeePassApp {
                     | Message::KeyfilePathPicked(_)
                     | Message::ClearKeyfilePath
                     | Message::GenerateKeyfilePrompt
-                    | Message::GenerateKeyfileAt(_)
                     | Message::OpenSettings
             )
         {
@@ -1110,6 +1122,10 @@ impl MyKeePassApp {
                 | Message::VaultLockCompleted(_)
                 | Message::VaultSaveCompleted(_, _)
                 | Message::QuickUnlockStatusCompleted(_, _)
+                | Message::FileJobCompleted(_, _)
+                | Message::AttachFileSelected(_, _)
+                | Message::ExportAttachmentSelected(_, _, _)
+                | Message::GenerateKeyfileAt(_, _)
         ) {
             self.now = Instant::now();
             self.idle_tracker.record_activity(self.now);
@@ -1118,16 +1134,21 @@ impl MyKeePassApp {
         match message {
             // --- Unlock / Create ---
             Message::SetUnlockMode(mode) => {
+                if self.unlock.mode != mode {
+                    self.file_jobs.invalidate_keyfile();
+                }
                 self.unlock.mode = mode;
                 self.unlock.error = None;
                 Task::none()
             }
             Message::UnlockVaultPathChanged(path) => {
+                self.file_jobs.invalidate_keyfile();
                 self.unlock.vault_path_input = path;
                 self.unlock.error = None;
                 Task::none()
             }
             Message::SelectRecentVault(path) => {
+                self.file_jobs.invalidate_keyfile();
                 self.unlock.mode = UnlockMode::Unlock;
                 self.unlock.vault_path_input = path.display().to_string();
                 self.unlock.error = None;
@@ -1152,6 +1173,7 @@ impl MyKeePassApp {
             }
             Message::VaultPathPicked(path) => {
                 if let Some(p) = path {
+                    self.file_jobs.invalidate_keyfile();
                     self.unlock.vault_path_input = p.display().to_string();
                     self.unlock.error = None;
                 }
@@ -1176,6 +1198,7 @@ impl MyKeePassApp {
                 Task::none()
             }
             Message::KeyfilePathChanged(path) => {
+                self.file_jobs.invalidate_keyfile();
                 self.unlock.keyfile_path_input = path;
                 self.unlock.error = None;
                 Task::none()
@@ -1191,15 +1214,20 @@ impl MyKeePassApp {
             }
             Message::KeyfilePathPicked(path) => {
                 if let Some(p) = path {
+                    self.file_jobs.invalidate_keyfile();
                     self.unlock.keyfile_path_input = p.display().to_string();
                 }
                 Task::none()
             }
             Message::ClearKeyfilePath => {
+                self.file_jobs.invalidate_keyfile();
                 self.unlock.keyfile_path_input.clear();
                 Task::none()
             }
             Message::GenerateKeyfilePrompt => {
+                let Some(token) = self.begin_file_job(FileJobKind::Keyfile) else {
+                    return Task::none();
+                };
                 let start_dir = Path::new(self.unlock.vault_path_input.trim())
                     .parent()
                     .map(Path::to_path_buf);
@@ -1208,26 +1236,19 @@ impl MyKeePassApp {
                         DesktopFileDialog::pick_keyfile_save(start_dir.as_deref(), "vault.keyx")
                             .await
                     },
-                    Message::GenerateKeyfileAt,
+                    move |path| Message::GenerateKeyfileAt(token, path),
                 )
             }
-            Message::GenerateKeyfileAt(Some(path)) => {
-                let (_kf, xml) = KeyFile::generate_v2();
-                match atomic_write(&path, xml.as_bytes()) {
-                    Ok(()) => {
-                        self.unlock.keyfile_path_input = path.display().to_string();
-                        self.set_notice(
-                            NoticeLevel::Success,
-                            format!("Generated XML v2.0 keyfile at {}", path.display()),
-                        );
-                    }
-                    Err(err) => {
-                        self.unlock.error = Some(format!("Failed to write keyfile: {err}"));
-                    }
+            Message::GenerateKeyfileAt(token, path) => {
+                if !self.file_jobs.accept_picker(token) {
+                    return Task::none();
                 }
-                Task::none()
+                let Some(path) = path else {
+                    self.file_jobs.finish(token);
+                    return Task::none();
+                };
+                self.start_keyfile_generation(token, path)
             }
-            Message::GenerateKeyfileAt(None) => Task::none(),
             Message::SubmitUnlockOrCreate => self.start_unlock(false),
             Message::BiometricQuickUnlock => self.start_unlock(true),
             Message::RefreshQuickUnlockStatus => {
@@ -1517,31 +1538,51 @@ impl MyKeePassApp {
             }
 
             // --- Attachments ---
-            Message::AttachFilePrompt => Task::perform(
-                async move { DesktopFileDialog::pick_attachment_open(None).await },
-                Message::AttachFileSelected,
-            ),
-            Message::AttachFileSelected(Some(path)) => {
-                self.handle_attach_file(&path);
-                Task::none()
-            }
-            Message::AttachFileSelected(None) => Task::none(),
-            Message::ExportAttachmentPrompt(name) => {
-                let name_clone = name.clone();
+            Message::AttachFilePrompt => {
+                let Some(token) = self.begin_file_job(FileJobKind::Import) else {
+                    return Task::none();
+                };
                 Task::perform(
-                    async move {
-                        let picked =
-                            DesktopFileDialog::pick_attachment_save(None, &name_clone).await;
-                        (name_clone, picked)
-                    },
-                    |(name, path)| Message::ExportAttachmentSelected(name, path),
+                    async move { DesktopFileDialog::pick_attachment_open(None).await },
+                    move |path| Message::AttachFileSelected(token, path),
                 )
             }
-            Message::ExportAttachmentSelected(name, Some(dest)) => {
-                self.handle_export_attachment(&name, &dest);
+            Message::AttachFileSelected(token, path) => {
+                if !self.file_jobs.accept_picker(token) {
+                    return Task::none();
+                }
+                let Some(path) = path else {
+                    self.file_jobs.finish(token);
+                    return Task::none();
+                };
+                self.start_attachment_import(token, path)
+            }
+            Message::FileJobCompleted(token, result) => {
+                self.complete_file_job(token, result);
                 Task::none()
             }
-            Message::ExportAttachmentSelected(_, None) => Task::none(),
+            Message::ExportAttachmentPrompt(name) => {
+                let Some(token) = self.begin_file_job(FileJobKind::Export) else {
+                    return Task::none();
+                };
+                Task::perform(
+                    async move {
+                        let picked = DesktopFileDialog::pick_attachment_save(None, &name).await;
+                        (name, picked)
+                    },
+                    move |(name, path)| Message::ExportAttachmentSelected(token, name, path),
+                )
+            }
+            Message::ExportAttachmentSelected(token, name, path) => {
+                if !self.file_jobs.accept_picker(token) {
+                    return Task::none();
+                }
+                let Some(path) = path else {
+                    self.file_jobs.finish(token);
+                    return Task::none();
+                };
+                self.start_attachment_export(token, name, path)
+            }
             Message::RemoveAttachment(name) => {
                 self.handle_remove_attachment(&name);
                 Task::none()
@@ -1824,7 +1865,7 @@ impl MyKeePassApp {
     }
 
     fn start_unlock(&mut self, biometric: bool) -> Task<Message> {
-        if self.unlock_pending() || self.is_unlocked() {
+        if self.unlock_pending() || self.is_unlocked() || self.keyfile_pending() {
             return Task::none();
         }
         if self.vault_lock_pending {
@@ -1874,6 +1915,7 @@ impl MyKeePassApp {
             biometric: biometric.then(|| self.quick_unlock_manager()),
             backup: Arc::clone(&self.backup_store) as Arc<dyn BackupStore>,
         };
+        self.file_jobs.invalidate_keyfile();
         self.next_unlock_operation = self.next_unlock_operation.wrapping_add(1);
         let id = self.next_unlock_operation;
         self.unlock_operation = Some(id);
@@ -1909,6 +1951,7 @@ impl MyKeePassApp {
             }
         };
         self.vault = opened.vault;
+        self.file_jobs.invalidate();
         self.quick_unlock_status.invalidate();
         self.active_password_for_enroll = opened.password;
         self.active_keyfile_for_enroll = opened.keyfile;
@@ -1957,15 +2000,18 @@ impl MyKeePassApp {
         // Hide the workspace immediately, but finish accepted saves before
         // dropping secrets. A save future may not have been polled yet.
         self.unlock_operation = None;
+        self.file_jobs.invalidate();
         self.quick_unlock_status.invalidate();
         if self.vault_lock_pending {
             return Task::none();
         }
         self.save_operation = None;
         let save_finished = self.save_finished.take();
+        let file_finished = self.file_jobs.barrier();
         let save_pending = std::mem::take(&mut self.save_requested);
         let upgrade_pending = std::mem::take(&mut self.upgrade_requested);
         let lock_task = if save_finished.is_none()
+            && file_finished.is_none()
             && !save_pending
             && let Ok(mut guard) = self.vault.try_lock()
         {
@@ -1984,6 +2030,11 @@ impl MyKeePassApp {
                     } else {
                         Ok(())
                     };
+                    let previous_file = if let Some(barrier) = file_finished {
+                        wait_for_file_job(barrier).await
+                    } else {
+                        Ok(())
+                    };
                     worker
                         .run(move |vault| {
                             let result = if save_pending {
@@ -1998,6 +2049,7 @@ impl MyKeePassApp {
                             } else {
                                 previous_save
                             };
+                            let result = result.and(previous_file);
                             vault.lock();
                             Ok(result)
                         })
@@ -2224,68 +2276,202 @@ impl MyKeePassApp {
         }
     }
 
-    fn handle_attach_file(&mut self, path: &Path) {
-        let Some(entry_uuid) = self.selected_entry_uuid else {
-            return;
-        };
-        let file_name = path.file_name().map_or_else(
-            || "attachment.bin".to_owned(),
-            |s| s.to_string_lossy().into_owned(),
-        );
-        let data = match std::fs::read(path) {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                self.set_notice(
-                    NoticeLevel::Error,
-                    format!("Failed to read attachment: {err}"),
-                );
-                return;
-            }
-        };
-        let res = {
-            let Ok(mut guard) = self.vault.try_lock() else {
-                self.set_notice(
-                    NoticeLevel::Warning,
-                    "Vault is busy saving or syncing; try again",
-                );
-                return;
-            };
-            guard.attach_file(entry_uuid, &file_name, data, false)
-        };
-        match res {
-            Ok(_) => self.after_local_mutation(&format!("Attached '{file_name}'")),
-            Err(err) => self.set_notice(NoticeLevel::Error, err.to_string()),
-        }
+    /// Identity of the current file picker or worker, if one is active.
+    #[must_use]
+    pub fn file_job_token(&self) -> Option<FileJobToken> {
+        self.file_jobs.token()
     }
 
-    fn handle_export_attachment(&mut self, name: &str, dest: &Path) {
-        let Some(entry_uuid) = self.selected_entry_uuid else {
-            return;
+    /// Whether the current form is waiting for its requested keyfile.
+    #[must_use]
+    pub fn keyfile_pending(&self) -> bool {
+        self.file_jobs.keyfile_pending()
+    }
+
+    fn begin_file_job(&mut self, kind: FileJobKind) -> Option<FileJobToken> {
+        if self.vault_lock_pending || self.unlock_pending() {
+            return None;
+        }
+        let entry = if kind == FileJobKind::Keyfile {
+            if self.is_unlocked() {
+                return None;
+            }
+            None
+        } else {
+            if !self.is_unlocked() {
+                return None;
+            }
+            Some(self.selected_entry_uuid?)
         };
-        let bytes = {
-            let Ok(guard) = self.vault.try_lock() else {
-                self.set_notice(
-                    NoticeLevel::Warning,
-                    "Vault is busy saving or syncing; try again",
-                );
-                return;
-            };
-            guard
-                .read_attachment(entry_uuid, name)
-                .map(|att| att.data.clone())
+        let token = self.file_jobs.begin(kind, entry);
+        if token.is_none() {
+            self.set_notice(NoticeLevel::Info, "A file operation is already in progress");
+        }
+        token
+    }
+
+    fn start_attachment_import(&mut self, token: FileJobToken, path: PathBuf) -> Task<Message> {
+        let Some(entry) = token.entry else {
+            return Task::none();
         };
-        match bytes {
-            Ok(data) => match atomic_write(dest, &data) {
-                Ok(()) => self.set_notice(
-                    NoticeLevel::Success,
-                    format!("Exported '{name}' to {}", dest.display()),
-                ),
-                Err(err) => self.set_notice(
-                    NoticeLevel::Error,
-                    format!("Failed to save attachment: {err}"),
-                ),
+        let Some(cancelled) = self.file_jobs.cancellation() else {
+            return Task::none();
+        };
+        let name = path.file_name().map_or_else(
+            || "attachment.bin".to_owned(),
+            |name| name.to_string_lossy().into_owned(),
+        );
+        let files = self.files.clone();
+        let worker = VaultWorker::new(Arc::clone(&self.vault));
+        Task::perform(
+            async move {
+                if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                    return Ok(FileJobOutcome::Cancelled);
+                }
+                let mut bytes = files.read(path).await.map_err(|e| e.to_string())?;
+                // Move the buffer into the worker even when cancelled, so its
+                // destruction/zeroization also stays off the UI and executor.
+                worker
+                    .run(move |vault| {
+                        if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                            return Ok(FileJobOutcome::Cancelled);
+                        }
+                        vault.attach_file(entry, &name, std::mem::take(&mut *bytes), false)?;
+                        let saved = if vault.path().is_some()
+                            && vault.format_version()? != FormatVersion::V3_1
+                        {
+                            vault.save().map(|()| true).map_err(|e| e.to_string())
+                        } else {
+                            Ok(false)
+                        };
+                        Ok(FileJobOutcome::Imported { name, saved })
+                    })
+                    .await
+                    .map_err(|e| e.to_string())
             },
-            Err(err) => self.set_notice(NoticeLevel::Error, err.to_string()),
+            move |result| Message::FileJobCompleted(token, result),
+        )
+    }
+
+    fn start_attachment_export(
+        &mut self,
+        token: FileJobToken,
+        name: String,
+        path: PathBuf,
+    ) -> Task<Message> {
+        let Some(entry) = token.entry else {
+            return Task::none();
+        };
+        let Some(cancelled) = self.file_jobs.cancellation() else {
+            return Task::none();
+        };
+        let finished = self.file_jobs.track_completion();
+        let worker = VaultWorker::new(Arc::clone(&self.vault));
+        let files = self.files.clone();
+        Task::perform(
+            async move {
+                let result = async {
+                    let read_name = name.clone();
+                    let read_cancelled = Arc::clone(&cancelled);
+                    let bytes = worker
+                        .run(move |vault| {
+                            if read_cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                                return Ok(None);
+                            }
+                            vault
+                                .read_attachment(entry, &read_name)
+                                .map(|attachment| Some(attachment.data.clone()))
+                        })
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let Some(bytes) = bytes else {
+                        return Ok(FileJobOutcome::Cancelled);
+                    };
+                    if files
+                        .write(path.clone(), bytes, cancelled)
+                        .await
+                        .map_err(|e| e.to_string())?
+                    {
+                        Ok(FileJobOutcome::Exported { name, path })
+                    } else {
+                        Ok(FileJobOutcome::Cancelled)
+                    }
+                }
+                .await;
+                signal_completion(&finished, &result);
+                result
+            },
+            move |result| Message::FileJobCompleted(token, result),
+        )
+    }
+
+    fn start_keyfile_generation(&mut self, token: FileJobToken, path: PathBuf) -> Task<Message> {
+        let Some(cancelled) = self.file_jobs.cancellation() else {
+            return Task::none();
+        };
+        let finished = self.file_jobs.track_completion();
+        self.unlock.error = None;
+        let files = self.files.clone();
+        Task::perform(
+            async move {
+                let result = files
+                    .generate_keyfile(path.clone(), cancelled)
+                    .await
+                    .map(|written| {
+                        if written {
+                            FileJobOutcome::KeyfileGenerated(path)
+                        } else {
+                            FileJobOutcome::Cancelled
+                        }
+                    })
+                    .map_err(|e| e.to_string());
+                signal_completion(&finished, &result);
+                result
+            },
+            move |result| Message::FileJobCompleted(token, result),
+        )
+    }
+
+    fn complete_file_job(&mut self, token: FileJobToken, result: Result<FileJobOutcome, String>) {
+        if !self.file_jobs.finish(token) {
+            return;
+        }
+        match result {
+            Ok(FileJobOutcome::Cancelled) => {}
+            Ok(FileJobOutcome::Imported { name, saved }) => {
+                self.refresh_snapshot();
+                match saved {
+                    Ok(true) => {
+                        self.notify_sync_local_change();
+                        self.set_notice(NoticeLevel::Success, format!("Attached '{name}'"));
+                    }
+                    Ok(false) => {
+                        self.set_notice(NoticeLevel::Info, format!("Attached '{name}' (unsaved)"));
+                    }
+                    Err(error) => self.set_notice(
+                        NoticeLevel::Error,
+                        format!("Attachment added; changes remain unsaved: {error}"),
+                    ),
+                }
+            }
+            Ok(FileJobOutcome::Exported { name, path }) => self.set_notice(
+                NoticeLevel::Success,
+                format!("Exported '{name}' to {}", path.display()),
+            ),
+            Ok(FileJobOutcome::KeyfileGenerated(path)) => {
+                self.unlock.keyfile_path_input = path.display().to_string();
+                self.set_notice(
+                    NoticeLevel::Success,
+                    format!("Generated XML v2.0 keyfile at {}", path.display()),
+                );
+            }
+            Err(error) if token.kind == FileJobKind::Keyfile => {
+                self.unlock.error = Some(format!("Failed to write keyfile: {error}"));
+            }
+            Err(error) => self.set_notice(
+                NoticeLevel::Error,
+                format!("File operation failed: {error}"),
+            ),
         }
     }
 
@@ -2387,7 +2573,15 @@ impl MyKeePassApp {
                     self.save_requested = false;
                 }
                 self.notify_sync_local_change();
-                if !self.save_requested {
+                // An attachment worker can have committed a newer revision
+                // whose save failed while this completion was awaiting delivery.
+                // Do not replace its error with success for an older write.
+                if !self.save_requested
+                    && self
+                        .snapshot
+                        .as_ref()
+                        .is_some_and(|snapshot| !snapshot.dirty)
+                {
                     self.set_notice(NoticeLevel::Success, self.save_notice.clone());
                 }
             }

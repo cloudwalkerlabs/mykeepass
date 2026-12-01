@@ -51,6 +51,7 @@ impl Gui {
             secret_store: Arc::new(MemorySecretStore::default()),
             biometric_gate: Arc::new(UnavailableBiometricGate),
             clipboard_backend: Arc::new(MemoryClipboard::default()),
+            file_access: Arc::new(mykeepass_platform_desktop::LocalFiles),
             tray: None,
             system_dark_mode: true,
             use_fast_test_kdf: true,
@@ -97,6 +98,15 @@ impl Gui {
     fn send(&mut self, message: Message) {
         let task = self.app.update(message);
         self.finish(task);
+    }
+
+    fn begin_file_dialog(&mut self, message: Message) -> TestResult<mykeepass_app::FileJobToken> {
+        // Reserve the captured target, then emulate the native picker callback
+        // without polling the task that would open a real OS dialog.
+        let _picker = self.app.update(message);
+        self.app
+            .file_job_token()
+            .ok_or_else(|| "file dialog did not start".into())
     }
 
     fn finish(&mut self, task: iced::Task<Message>) {
@@ -286,9 +296,12 @@ fn manage_groups_entries_history_and_attachments() -> TestResult {
     let attachment = gui.path("example.txt");
     let export = gui.path("export.txt");
     fs::write(&attachment, b"example attachment")?;
-    gui.send(Message::AttachFileSelected(Some(attachment)));
+    let token = gui.begin_file_dialog(Message::AttachFilePrompt)?;
+    gui.send(Message::AttachFileSelected(token, Some(attachment)));
     gui.visible("example.txt")?;
+    let token = gui.begin_file_dialog(Message::ExportAttachmentPrompt("example.txt".into()))?;
     gui.send(Message::ExportAttachmentSelected(
+        token,
         "example.txt".into(),
         Some(export.clone()),
     ));
@@ -1223,5 +1236,440 @@ fn biometric_status_failure_is_cached_and_can_retry_then_refresh_after_toggle() 
     assert!(!gui.app.is_current_vault_quick_unlock_enrolled());
     gui.contains("Enable Quick-Unlock")?;
     assert_eq!(backend.verification_calls.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+struct ControlledFiles {
+    block_reads: bool,
+    entered: tokio::sync::mpsc::UnboundedSender<(PathBuf, std::thread::ThreadId)>,
+    release: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    reads: std::sync::atomic::AtomicUsize,
+    writes: std::sync::atomic::AtomicUsize,
+    fail_reads: std::sync::atomic::AtomicBool,
+    fail_writes: std::sync::atomic::AtomicBool,
+}
+
+impl ControlledFiles {
+    fn wait_once(&self, path: &Path) -> Result<(), mykeepass_core::PlatformError> {
+        use mykeepass_core::PlatformError;
+        if let Some(wait) = self
+            .release
+            .lock()
+            .map_err(|e| PlatformError::Backend(e.to_string()))?
+            .take()
+        {
+            self.entered
+                .send((path.to_owned(), std::thread::current().id()))
+                .map_err(|e| PlatformError::Backend(e.to_string()))?;
+            wait.recv_timeout(Duration::from_secs(5))
+                .map_err(|e| PlatformError::Backend(e.to_string()))?;
+        }
+        Ok(())
+    }
+}
+
+impl mykeepass_platform_desktop::FileAccess for ControlledFiles {
+    fn read(
+        &self,
+        path: &Path,
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>, mykeepass_core::PlatformError> {
+        use std::sync::atomic::Ordering;
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        if self.fail_reads.load(Ordering::SeqCst) {
+            return Err(mykeepass_core::PlatformError::Backend(
+                "controlled read failure".into(),
+            ));
+        }
+        let bytes = mykeepass_platform_desktop::LocalFiles.read(path)?;
+        if self.block_reads {
+            self.wait_once(path)?;
+        }
+        Ok(bytes)
+    }
+    fn write_atomic(&self, path: &Path, bytes: &[u8]) -> Result<(), mykeepass_core::PlatformError> {
+        use std::sync::atomic::Ordering;
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        if self.fail_writes.load(Ordering::SeqCst) {
+            return Err(mykeepass_core::PlatformError::Backend(
+                "controlled write failure".into(),
+            ));
+        }
+        if !self.block_reads {
+            self.wait_once(path)?;
+        }
+        mykeepass_platform_desktop::LocalFiles.write_atomic(path, bytes)
+    }
+}
+
+struct FileControl {
+    backend: Arc<ControlledFiles>,
+    started: tokio::sync::mpsc::UnboundedReceiver<(PathBuf, std::thread::ThreadId)>,
+    release: std::sync::mpsc::Sender<()>,
+}
+
+impl FileControl {
+    fn new(gui: &mut Gui, block_reads: bool) -> Self {
+        let (entered, started) = tokio::sync::mpsc::unbounded_channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let backend = Arc::new(ControlledFiles {
+            block_reads,
+            entered,
+            release: std::sync::Mutex::new(Some(wait)),
+            reads: 0.into(),
+            writes: 0.into(),
+            fail_reads: false.into(),
+            fail_writes: false.into(),
+        });
+        gui.app.files = mykeepass_platform_desktop::FileService::new(backend.clone());
+        Self {
+            backend,
+            started,
+            release,
+        }
+    }
+    async fn wait(&mut self) -> TestResult<PathBuf> {
+        let (path, thread) = tokio::time::timeout(Duration::from_secs(5), self.started.recv())
+            .await?
+            .ok_or("file worker did not start")?;
+        assert_ne!(thread, std::thread::current().id());
+        Ok(path)
+    }
+}
+
+#[tokio::test]
+async fn attachment_import_captures_picker_entry_and_keeps_executor_responsive() -> TestResult {
+    use std::sync::atomic::Ordering;
+    let mut gui = Gui::new()?;
+    gui.create("Import target")?;
+    gui.add_entry("Original entry", "first")?;
+    let original = gui
+        .app
+        .selected_entry_uuid
+        .ok_or("missing original entry")?;
+    gui.add_entry("Other entry", "second")?;
+    let other = gui.app.selected_entry_uuid.ok_or("missing other entry")?;
+    gui.send(Message::SelectEntry(original));
+    let token = gui.begin_file_dialog(Message::AttachFilePrompt)?;
+    gui.send(Message::SelectEntry(other));
+    let path = gui.path("captured.txt");
+    fs::write(&path, b"attachment for original entry")?;
+    let mut control = FileControl::new(&mut gui, true);
+    let import = gui
+        .app
+        .update(Message::AttachFileSelected(token, Some(path.clone())));
+    let running = tokio::spawn(async move { next_output(import).await.map_err(|e| e.to_string()) });
+    assert_eq!(control.wait().await?, path);
+    let now = gui.app.now + Duration::from_secs(1);
+    gui.send(Message::Tick(now));
+    assert_eq!(gui.app.now, now);
+    assert!(task::into_stream(gui.app.update(Message::AttachFilePrompt)).is_none());
+    assert!(
+        task::into_stream(
+            gui.app
+                .update(Message::AttachFileSelected(token, Some(path)))
+        )
+        .is_none()
+    );
+    assert_eq!(control.backend.reads.load(Ordering::SeqCst), 1);
+    control.release.send(())?;
+    gui.send(running.await??);
+    assert_eq!(gui.app.selected_entry_uuid, Some(other));
+    assert!(gui.app.snapshot.as_ref().is_some_and(|s| !s.dirty));
+    let vault = gui.app.vault.try_lock()?;
+    assert_eq!(
+        vault
+            .read_attachment(original, "captured.txt")?
+            .data
+            .as_slice(),
+        b"attachment for original entry"
+    );
+    assert!(vault.read_attachment(other, "captured.txt").is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn attachment_read_and_picker_from_an_old_session_cannot_mutate_reopened_vault() -> TestResult
+{
+    use std::sync::atomic::Ordering;
+    let mut gui = Gui::new()?;
+    gui.create("Import cancellation")?;
+    gui.add_entry("Entry", "owner")?;
+    let entry = gui.app.selected_entry_uuid.ok_or("missing entry")?;
+    let path = gui.path("late.txt");
+    fs::write(&path, b"discard on lock")?;
+    let mut control = FileControl::new(&mut gui, true);
+    // A picker result arriving after re-unlock must not even start a read.
+    let stale_picker = gui.begin_file_dialog(Message::AttachFilePrompt)?;
+    gui.send(Message::LockVault);
+    gui.unlock(PASSWORD)?;
+    let notice = gui.app.notice.as_ref().map(|n| n.text.clone());
+    gui.send(Message::AttachFileSelected(
+        stale_picker,
+        Some(path.clone()),
+    ));
+    assert_eq!(control.backend.reads.load(Ordering::SeqCst), 0);
+    assert_eq!(gui.app.notice.as_ref().map(|n| n.text.clone()), notice);
+    let token = gui.begin_file_dialog(Message::AttachFilePrompt)?;
+    let import = gui
+        .app
+        .update(Message::AttachFileSelected(token, Some(path)));
+    let running = tokio::spawn(async move { next_output(import).await.map_err(|e| e.to_string()) });
+    control.wait().await?;
+    // Reading an external file does not retain access to decrypted vault state.
+    gui.send(Message::LockVault);
+    assert!(!gui.app.vault.try_lock()?.is_unlocked());
+    gui.unlock(PASSWORD)?;
+    let notice = gui.app.notice.as_ref().map(|n| n.text.clone());
+    control.release.send(())?;
+    gui.send(running.await??);
+    assert!(
+        gui.app
+            .vault
+            .try_lock()?
+            .read_attachment(entry, "late.txt")
+            .is_err()
+    );
+    assert!(gui.app.file_job_token().is_none());
+    assert_eq!(gui.app.notice.as_ref().map(|n| n.text.clone()), notice);
+    Ok(())
+}
+
+#[tokio::test]
+async fn attachment_commit_finishes_its_save_before_lock_drops_the_vault() -> TestResult {
+    let mut gui = Gui::new()?;
+    gui.create("Import save ordering")?;
+    gui.add_entry("Entry", "owner")?;
+    let entry = gui.app.selected_entry_uuid.ok_or("missing entry")?;
+    let path = gui.path("committed.txt");
+    fs::write(&path, b"saved before lock")?;
+    let (entered, mut started) = tokio::sync::mpsc::unbounded_channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    install_backup(
+        &mut gui,
+        Arc::new(ControlledBackup {
+            entered,
+            release: std::sync::Mutex::new(Some(wait)),
+            fail: false.into(),
+            calls: 0.into(),
+        }),
+    )?;
+    let token = gui.begin_file_dialog(Message::AttachFilePrompt)?;
+    let import = gui
+        .app
+        .update(Message::AttachFileSelected(token, Some(path)));
+    let running = tokio::spawn(async move { next_output(import).await.map_err(|e| e.to_string()) });
+    tokio::time::timeout(Duration::from_secs(5), started.recv())
+        .await?
+        .ok_or("attachment save did not start")?;
+    let lock = gui.app.update(Message::LockVault);
+    assert!(!gui.app.is_unlocked());
+    let locking = tokio::spawn(async move { next_output(lock).await.map_err(|e| e.to_string()) });
+    tokio::task::yield_now().await;
+    assert!(!locking.is_finished());
+    release.send(())?;
+    gui.send(running.await??);
+    gui.send(locking.await??);
+    gui.unlock(PASSWORD)?;
+    assert_eq!(
+        gui.app
+            .vault
+            .try_lock()?
+            .read_attachment(entry, "committed.txt")?
+            .data
+            .as_slice(),
+        b"saved before lock"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn attachment_export_captures_entry_and_quit_waits_for_started_atomic_write() -> TestResult {
+    let mut gui = Gui::new()?;
+    gui.create("Export target")?;
+    gui.add_entry("Original", "first")?;
+    let original = gui.app.selected_entry_uuid.ok_or("missing original")?;
+    let path = gui.path("source.txt");
+    fs::write(&path, b"original contents")?;
+    let token = gui.begin_file_dialog(Message::AttachFilePrompt)?;
+    gui.send(Message::AttachFileSelected(token, Some(path)));
+    let token = gui.begin_file_dialog(Message::ExportAttachmentPrompt("source.txt".into()))?;
+    gui.add_entry("Other", "second")?;
+    assert_ne!(gui.app.selected_entry_uuid, Some(original));
+    let export = gui.path("exported.txt");
+    let mut control = FileControl::new(&mut gui, false);
+    let job = gui.app.update(Message::ExportAttachmentSelected(
+        token,
+        "source.txt".into(),
+        Some(export.clone()),
+    ));
+    let running = tokio::spawn(async move { next_output(job).await.map_err(|e| e.to_string()) });
+    assert_eq!(control.wait().await?, export);
+    let now = gui.app.now + Duration::from_secs(1);
+    gui.send(Message::Tick(now));
+    assert_eq!(gui.app.now, now);
+    let quit = gui.app.update(Message::Quit);
+    let quitting = tokio::spawn(async move { next_output(quit).await.map_err(|e| e.to_string()) });
+    tokio::task::yield_now().await;
+    assert!(!quitting.is_finished());
+    control.release.send(())?;
+    gui.send(running.await??);
+    let mut exit = task::into_stream(gui.app.update(quitting.await??)).ok_or("missing exit")?;
+    assert!(matches!(exit.next().await, Some(Action::Exit)));
+    assert_eq!(fs::read(export)?, b"original contents");
+    Ok(())
+}
+
+#[tokio::test]
+async fn keyfile_generation_keeps_ui_responsive_and_does_not_replace_newer_form_input() -> TestResult
+{
+    use std::sync::atomic::Ordering;
+    let mut gui = Gui::new()?;
+    gui.send(Message::SetUnlockMode(mykeepass_app::UnlockMode::Create));
+    gui.send(Message::UnlockVaultPathChanged(
+        gui.path("pending.kdbx").display().to_string(),
+    ));
+    gui.send(Message::MasterPasswordChanged(PASSWORD.into()));
+    gui.send(Message::ConfirmPasswordChanged(PASSWORD.into()));
+    let token = gui.begin_file_dialog(Message::GenerateKeyfilePrompt)?;
+    let path = gui.path("generated.keyx");
+    let mut control = FileControl::new(&mut gui, false);
+    let job = gui
+        .app
+        .update(Message::GenerateKeyfileAt(token, Some(path.clone())));
+    let running = tokio::spawn(async move { next_output(job).await.map_err(|e| e.to_string()) });
+    assert_eq!(control.wait().await?, path);
+    gui.contains("Preparing keyfile…")?;
+    gui.send(Message::SetUnlockMode(mykeepass_app::UnlockMode::Create));
+    assert!(gui.app.keyfile_pending());
+    assert!(task::into_stream(gui.app.update(Message::SubmitUnlockOrCreate)).is_none());
+    assert!(!gui.app.unlock_pending());
+    assert!(gui.app.unlock.error.is_none());
+    assert!(!gui.path("pending.kdbx").exists());
+    let now = gui.app.now + Duration::from_secs(1);
+    gui.send(Message::Tick(now));
+    assert_eq!(gui.app.now, now);
+    gui.send(Message::KeyfilePathChanged("newer-input.keyx".into()));
+    assert!(task::into_stream(gui.app.update(Message::GenerateKeyfilePrompt)).is_none());
+    assert_eq!(control.backend.writes.load(Ordering::SeqCst), 1);
+    control.release.send(())?;
+    gui.send(running.await??);
+    assert_eq!(gui.app.unlock.keyfile_path_input, "newer-input.keyx");
+    assert!(gui.app.file_job_token().is_none());
+    assert_eq!(
+        mykeepass_kdbx::KeyFile::from_file(&path)?.format(),
+        mykeepass_kdbx::KeyFileFormat::XmlV2
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn attachment_and_keyfile_failures_allow_retry_without_losing_dirty_changes() -> TestResult {
+    use std::sync::atomic::Ordering;
+    let mut gui = Gui::new()?;
+    gui.create("File recovery")?;
+    gui.add_entry("Entry", "owner")?;
+    let path = gui.path("retry.txt");
+    fs::write(&path, b"retry contents")?;
+    let control = FileControl::new(&mut gui, true);
+    control.release.send(())?;
+    control.backend.fail_reads.store(true, Ordering::SeqCst);
+    let token = gui.begin_file_dialog(Message::AttachFilePrompt)?;
+    gui.send(Message::AttachFileSelected(token, Some(path.clone())));
+    assert!(
+        gui.app
+            .notice
+            .as_ref()
+            .is_some_and(|n| n.text.contains("controlled read failure"))
+    );
+    assert!(gui.app.file_job_token().is_none());
+    control.backend.fail_reads.store(false, Ordering::SeqCst);
+    let previous_save = gui.app.update(Message::SaveVault);
+    let previous_save_completion = next_output(previous_save).await?;
+    let (entered, _) = tokio::sync::mpsc::unbounded_channel();
+    let backup = Arc::new(ControlledBackup {
+        entered,
+        release: std::sync::Mutex::new(None),
+        fail: true.into(),
+        calls: 0.into(),
+    });
+    install_backup(&mut gui, backup.clone())?;
+    let token = gui.begin_file_dialog(Message::AttachFilePrompt)?;
+    gui.send(Message::AttachFileSelected(token, Some(path)));
+    assert!(gui.app.snapshot.as_ref().is_some_and(|s| s.dirty));
+    assert!(
+        gui.app
+            .notice
+            .as_ref()
+            .is_some_and(|n| n.text.contains("changes remain unsaved"))
+    );
+    gui.send(previous_save_completion);
+    assert!(gui.app.snapshot.as_ref().is_some_and(|s| s.dirty));
+    assert!(
+        gui.app
+            .notice
+            .as_ref()
+            .is_some_and(|n| n.text.contains("changes remain unsaved"))
+    );
+    backup.fail.store(false, Ordering::SeqCst);
+    gui.send(Message::SaveVault);
+    assert!(gui.app.snapshot.as_ref().is_some_and(|s| !s.dirty));
+    control.backend.fail_writes.store(true, Ordering::SeqCst);
+    let export = gui.path("retry-export.txt");
+    let token = gui.begin_file_dialog(Message::ExportAttachmentPrompt("retry.txt".into()))?;
+    gui.send(Message::ExportAttachmentSelected(
+        token,
+        "retry.txt".into(),
+        Some(export),
+    ));
+    assert!(
+        gui.app
+            .notice
+            .as_ref()
+            .is_some_and(|n| n.text.contains("controlled write failure"))
+    );
+    assert!(gui.app.file_job_token().is_none());
+    gui.send(Message::LockVault);
+    let keyfile = gui.path("retry.keyx");
+    let token = gui.begin_file_dialog(Message::GenerateKeyfilePrompt)?;
+    gui.send(Message::GenerateKeyfileAt(token, Some(keyfile.clone())));
+    assert!(
+        gui.app
+            .unlock
+            .error
+            .as_ref()
+            .is_some_and(|e| e.contains("controlled write failure"))
+    );
+    assert!(gui.app.file_job_token().is_none());
+    control.backend.fail_writes.store(false, Ordering::SeqCst);
+    let token = gui.begin_file_dialog(Message::GenerateKeyfilePrompt)?;
+    gui.send(Message::GenerateKeyfileAt(token, Some(keyfile.clone())));
+    assert_eq!(
+        gui.app.unlock.keyfile_path_input,
+        keyfile.display().to_string()
+    );
+    assert!(keyfile.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_keyfile_picker_and_unpolled_generation_do_not_write_after_lock() -> TestResult {
+    let mut gui = Gui::new()?;
+    let path = gui.path("cancelled.keyx");
+    let token = gui.begin_file_dialog(Message::GenerateKeyfilePrompt)?;
+    gui.send(Message::KeyfilePathChanged("manual.keyx".into()));
+    gui.send(Message::GenerateKeyfileAt(token, Some(path.clone())));
+    assert!(!path.exists());
+    assert!(gui.app.file_job_token().is_none());
+    let token = gui.begin_file_dialog(Message::GenerateKeyfilePrompt)?;
+    let generation = gui
+        .app
+        .update(Message::GenerateKeyfileAt(token, Some(path.clone())));
+    let lock = gui.app.update(Message::LockVault);
+    let (generated, locked) = tokio::try_join!(next_output(generation), next_output(lock))?;
+    gui.send(generated);
+    gui.send(locked);
+    assert!(!path.exists());
+    assert_eq!(gui.app.unlock.keyfile_path_input, "manual.keyx");
+    assert!(gui.app.file_job_token().is_none());
     Ok(())
 }

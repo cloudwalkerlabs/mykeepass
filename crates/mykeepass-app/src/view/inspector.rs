@@ -358,7 +358,11 @@ fn detail_view<'a>(
             )
             .padding([5, 10])
             .style(theme::secondary_button)
-            .on_press(Message::AttachFilePrompt),
+            .on_press_maybe(
+                app.file_job_token()
+                    .is_none()
+                    .then_some(Message::AttachFilePrompt)
+            ),
         ]
         .spacing(6)
         .align_y(Alignment::Center),
@@ -391,7 +395,11 @@ fn detail_view<'a>(
                         )
                         .padding([4, 9])
                         .style(theme::secondary_button)
-                        .on_press(Message::ExportAttachmentPrompt(att.name.clone())),
+                        .on_press_maybe(
+                            app.file_job_token()
+                                .is_none()
+                                .then_some(Message::ExportAttachmentPrompt(att.name.clone()))
+                        ),
                         button(lucide::trash().size(12))
                             .padding([5, 8])
                             .style(theme::danger_button)

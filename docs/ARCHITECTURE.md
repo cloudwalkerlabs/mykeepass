@@ -48,11 +48,29 @@ generations reject responses from earlier paths or vault sessions. Settings
 opening, explicit retry and enrollment toggles refresh the cache. Enrollment
 and revocation themselves remain synchronous until the UI-06 migration.
 
+The desktop's async `FileService` wraps injectable synchronous file adapters
+on blocking workers. Attachment dialogs capture the entry and vault session
+before picking, and only one file operation is active at a time. Import reads
+hold no vault lock; bytes remain zeroized in the worker pipeline. A cancelled
+import is discarded before mutation. Attachment mutation and save execute
+under the shared vault mutex, so a commit already running finishes before
+lock can drop the database. Exports copy attachment bytes on the vault worker
+and perform atomic output writes on the file worker. Keyfiles are generated
+and written on the file worker; only metadata reaches the UI. Unlock/create
+submission waits for a keyfile requested by the current form so it cannot
+silently proceed without that credential.
+
+Lock/quit cancel uncommitted file work and wait for exports/keyfile writes
+already dispatched. A started atomic write completes at its selected path,
+even if its form/session is later invalidated; stale completion cannot replace
+newer form input. Async native pickers are retained, with directory metadata
+checks moved onto workers. See UI-05 in the blocking-work audit.
+
 UI surfaces use borders without blurred shadows for tiny-skia redraws.
 The [desktop blocking-work audit](UI_BLOCKING_AUDIT.md) records unresolved
 mutation, platform, projection and sync executor paths. Sync still invokes
 synchronous core primitives directly; its adoption of the async service and
-migration of UI mutations are subsequent steps.
+migration of remaining UI mutations are subsequent steps.
 
 To allow future native iOS (SwiftUI + AutoFill/Passkey Credential Provider) and
 Android (Jetpack Compose + AutofillService + Credential Manager) apps to reuse

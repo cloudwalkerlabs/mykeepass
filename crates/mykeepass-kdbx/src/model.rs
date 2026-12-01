@@ -1058,12 +1058,13 @@ impl BinaryPool {
     /// If an identical blob already exists in the pool, returns its existing ID
     /// (upgrading `protected` if either copy requests memory protection).
     pub fn add(&mut self, data: Vec<u8>, protected: bool) -> usize {
+        let data = Zeroizing::new(data);
         let digest = sha256(&data);
         if let Some((idx, existing)) = self
             .items
             .iter_mut()
             .enumerate()
-            .find(|(_, item)| item.sha256 == digest && *item.data == data)
+            .find(|(_, item)| item.sha256 == digest && *item.data == *data)
         {
             existing.protected |= protected;
             return idx;
@@ -1071,7 +1072,7 @@ impl BinaryPool {
         let id = self.items.len();
         self.items.push(BinaryAttachment {
             protected,
-            data: Zeroizing::new(data),
+            data,
             sha256: digest,
         });
         id

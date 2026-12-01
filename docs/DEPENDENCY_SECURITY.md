@@ -52,6 +52,10 @@ enabled (matching `cloudwalkerlabs/ferryapp`):
 - Wrap master keys, passwords, protected KDBX XML values, passkey private key
   PEMs, WebDAV passwords, and NaCl private keys in `secrecy::SecretBox` /
   `SecretString` (`ZeroizeOnDrop`).
+- Attachment read buffers and generated keyfile XML stay in `Zeroizing`
+  containers on workers; only completion metadata reaches the UI. Attachment
+  ingress also zeroizes buffers on invalid-entry errors and binary-pool
+  deduplication.
 - Never log secret values via `tracing`; `Secret*` types format as `[REDACTED]`.
 - Drop and zeroize the decrypted vault immediately upon lock.
 - Clipboard auto-clear must verify that the clipboard still holds our copied

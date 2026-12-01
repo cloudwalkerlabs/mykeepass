@@ -8,6 +8,7 @@ pub mod biometrics;
 pub mod clipboard;
 pub mod config;
 pub mod dialogs;
+pub mod files;
 pub mod keychain;
 pub mod tray;
 
@@ -23,6 +24,7 @@ pub use crate::config::{
     MAX_RECENT_VAULTS, ThemePreference, WebDavAuthKind, WebDavSyncSettings, WebDavUploadMode,
 };
 pub use crate::dialogs::DesktopFileDialog;
+pub use crate::files::{FileAccess, FileService, LocalFiles};
 pub use crate::keychain::{
     FileSecretStore, MemorySecretStore, OsKeychainSecretStore, build_secret_store,
 };

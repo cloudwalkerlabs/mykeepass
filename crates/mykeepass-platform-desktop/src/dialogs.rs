@@ -15,7 +15,7 @@ impl DesktopFileDialog {
         let mut dialog = AsyncFileDialog::new()
             .set_title("Open KeePass Vault")
             .add_filter("KeePass Database (*.kdbx)", &["kdbx"]);
-        if let Some(dir) = start_dir.filter(|p| p.exists()) {
+        if let Some(dir) = existing_directory(start_dir).await {
             dialog = dialog.set_directory(dir);
         }
         dialog.pick_file().await.map(|h| h.path().to_path_buf())
@@ -27,7 +27,7 @@ impl DesktopFileDialog {
             .set_title("Create KeePass Vault")
             .set_file_name(default_name)
             .add_filter("KeePass Database (*.kdbx)", &["kdbx"]);
-        if let Some(dir) = start_dir.filter(|p| p.exists()) {
+        if let Some(dir) = existing_directory(start_dir).await {
             dialog = dialog.set_directory(dir);
         }
         dialog.save_file().await.map(|h| h.path().to_path_buf())
@@ -39,7 +39,7 @@ impl DesktopFileDialog {
             .set_title("Select Keyfile")
             .add_filter("Keyfiles (*.keyx, *.key)", &["keyx", "key"])
             .add_filter("All Files", &["*"]);
-        if let Some(dir) = start_dir.filter(|p| p.exists()) {
+        if let Some(dir) = existing_directory(start_dir).await {
             dialog = dialog.set_directory(dir);
         }
         dialog.pick_file().await.map(|h| h.path().to_path_buf())
@@ -54,7 +54,7 @@ impl DesktopFileDialog {
             .set_title("Save Generated Keyfile")
             .set_file_name(default_name)
             .add_filter("KeePass Keyfile (*.keyx)", &["keyx"]);
-        if let Some(dir) = start_dir.filter(|p| p.exists()) {
+        if let Some(dir) = existing_directory(start_dir).await {
             dialog = dialog.set_directory(dir);
         }
         dialog.save_file().await.map(|h| h.path().to_path_buf())
@@ -63,7 +63,7 @@ impl DesktopFileDialog {
     /// Opens a file picker for attaching an arbitrary binary file to an entry.
     pub async fn pick_attachment_open(start_dir: Option<&Path>) -> Option<PathBuf> {
         let mut dialog = AsyncFileDialog::new().set_title("Attach File to Entry");
-        if let Some(dir) = start_dir.filter(|p| p.exists()) {
+        if let Some(dir) = existing_directory(start_dir).await {
             dialog = dialog.set_directory(dir);
         }
         dialog.pick_file().await.map(|h| h.path().to_path_buf())
@@ -77,7 +77,7 @@ impl DesktopFileDialog {
         let mut dialog = AsyncFileDialog::new()
             .set_title("Export Attachment")
             .set_file_name(default_name);
-        if let Some(dir) = start_dir.filter(|p| p.exists()) {
+        if let Some(dir) = existing_directory(start_dir).await {
             dialog = dialog.set_directory(dir);
         }
         dialog.save_file().await.map(|h| h.path().to_path_buf())
@@ -92,9 +92,18 @@ impl DesktopFileDialog {
                 &["pem", "crt", "cer"],
             )
             .add_filter("All Files", &["*"]);
-        if let Some(dir) = start_dir.filter(|p| p.exists()) {
+        if let Some(dir) = existing_directory(start_dir).await {
             dialog = dialog.set_directory(dir);
         }
         dialog.pick_file().await.map(|h| h.path().to_path_buf())
     }
+}
+
+// Metadata checks belong on workers too, even when the picker itself is async.
+async fn existing_directory(start_dir: Option<&Path>) -> Option<PathBuf> {
+    let path = start_dir?.to_path_buf();
+    tokio::task::spawn_blocking(move || path.exists().then_some(path))
+        .await
+        .ok()
+        .flatten()
 }

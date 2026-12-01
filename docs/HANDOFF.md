@@ -82,12 +82,16 @@ wait for accepted saves; late completions are invalidated. CRUD contention
 preserves form input and reports that retry is needed. Biometric availability
 and enrollment reads now use an async platform service with one in-flight
 query, cached view state and path/session generation checks. Settings supports
-status retry; enrollment/revocation refreshes the cache. **The remaining desktop
-is not yet fully nonblocking:** queued mutation commands, attachments, settings
-load/save, biometric enrollment/revocation, clipboard, projections and sync
-CPU/disk work remain open findings. Prioritize UI-05 through UI-08 and migrating
-CRUD/sync onto the async service next. Do not treat the earlier
-Phase 3 functional completion as responsiveness acceptance. See
+status retry; enrollment/revocation refreshes the cache. Attachment import/export
+and keyfile generation now use async file workers with captured dialog targets,
+session cancellation, one active operation and zeroized buffers. Attachment
+commits/save serialize with sync; lock/quit order in-progress writes and reject
+stale completions. Directory checks around pickers also run on workers.
+**The remaining desktop is not yet fully nonblocking:** queued mutation
+commands, settings load/save, biometric enrollment/revocation, clipboard,
+projections and sync CPU/disk work remain open findings. Prioritize UI-06
+through UI-08 and migrating CRUD/sync onto the async service next. Do not treat
+the earlier Phase 3 functional completion as responsiveness acceptance. See
 [ADR 0006](adr/0006-async-vault-service-and-worker-scheduling.md).
 
 1. **Follow `cloudwalkerlabs/ferryapp` conventions** for GitHub Actions CI
