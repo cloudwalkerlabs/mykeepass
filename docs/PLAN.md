@@ -5,6 +5,17 @@ Detailed phased roadmap for `cloudwalkerlabs/mykeepass`. See
 [`docs/HANDOFF.md`](HANDOFF.md) for current progress and the "done means"
 checklist.
 
+## Active migration track
+
+[ADR 0007](adr/0007-compose-multiplatform-and-embedded-json-rpc.md) selects Compose
+Multiplatform over an embedded Rust JSON-RPC service. Follow
+[COMPOSE_MIGRATION.md](COMPOSE_MIGRATION.md) phases M0–M7 for the active work,
+agent task boundaries, prerequisites and gates. Historical phases 0–3 remain
+completed; Iced remains available until desktop parity and release qualification.
+Phase 4 engine/protocol work may proceed alongside migration; its new approval UI
+targets Compose after M3. Phase 5 must qualify the selected desktop UI. Mobile
+release has separate M5/M6 gates.
+
 ---
 
 ## Phase 0 — Workspace Scaffolding, CI & Packaging Skeleton
@@ -103,8 +114,9 @@ packaging skeleton so every subsequent phase ships with green CI from day one.
   `mykeepass-browser` (`interprocess` IPC + pure-Rust NaCl `crypto_box`
   protocol supporting pairing, `get-logins`, `set-login`, `generate-password`,
   `lock-database`, `passkeys-register`, `passkeys-get`).
-- Add Iced approval modals (pairing, login access, passkey create/sign-in) and
-  Settings Native Messaging manifest installer (Linux/macOS/Windows) with
+- Add Compose approval screens after migration M3 (pairing, login access,
+  passkey create/sign-in) and a Settings Native Messaging manifest installer
+  (Linux/macOS/Windows) with
   KeePassXC coexistence detection and backup/restore.
 - **Acceptance criteria:** Protocol integration tests cover full NaCl
   handshake, credential autofill, and WebAuthn passkey registration/assertion;
@@ -126,9 +138,11 @@ packaging skeleton so every subsequent phase ships with green CI from day one.
 
 ## Phase 6+ — Post-v0.1 Expansion
 
-- **Native Mobile Apps:** Add `crates/mykeepass-ffi` (`UniFFI`) + SwiftUI iOS
-  app (AutoFill & Passkey Credential Provider) and Jetpack Compose Android app
-  (AutofillService & Credential Manager).
+- **Mobile Apps:** The previous separate SwiftUI/Android shell plan is replaced
+  by [migration M0–M7](COMPOSE_MIGRATION.md): shared Compose UI, a minimal embedded
+  message bridge, iOS AutoFill/Passkey extension and Android Autofill/Credential
+  Provider integration. Implementation starts on the active migration track;
+  mobile distribution remains subject to its own qualification gates.
 - **Additional Features:** TOTP 2FA codes & browser TOTP autofill, Fluent
   `i18n-embed` localization, standalone `mykeepass-cli`, and additional
   `RemoteStorage` providers (S3, SFTP, OpenDAL cloud backends).

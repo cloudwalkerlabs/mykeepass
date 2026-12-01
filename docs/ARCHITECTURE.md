@@ -1,9 +1,11 @@
 # Architecture
 
-`mykeepass` is a cross-platform desktop KeePassXC alternative written in pure
-Rust (`edition = "2024"`, `#![forbid(unsafe_code)]`) for Linux, macOS, and
-Windows, designed with a **portable headless core** so native iOS (SwiftUI) and
-Android (Jetpack Compose) apps can share the core later via `UniFFI`.
+`mykeepass` is a cross-platform KeePassXC alternative with a pure-Rust portable
+engine (`edition = "2024"`, `#![forbid(unsafe_code)]`). The current desktop UI
+uses Iced on Linux, macOS and Windows. [ADR 0007](adr/0007-compose-multiplatform-and-embedded-json-rpc.md)
+selects shared Compose Multiplatform screens for desktop, Android and iOS over
+an embedded Rust JSON-RPC service. This migration is planned, not implemented;
+see [phases M0–M7](COMPOSE_MIGRATION.md).
 
 ---
 
@@ -12,14 +14,15 @@ Android (Jetpack Compose) apps can share the core later via `UniFFI`.
 | Area | Decision |
 | --- | --- |
 | **GitHub Repo & IDs** | `cloudwalkerlabs/mykeepass`, App ID `dev.fanchao.MyKeePass`, Homebrew `cloudwalkerlabs/tap/mykeepass`, AUR `mykeepass-bin`, APT `mykeepass` |
-| **Desktop GUI** | `iced` 0.14 with **`tiny-skia` CPU renderer** (no `wgpu`), `iced_fonts` (`lucide`), `ksni`+`zbus` tray on Linux, `tray-icon`+`mundy` on macOS/Windows |
+| **Current Desktop GUI** | `iced` 0.14 with **`tiny-skia` CPU renderer** (no `wgpu`), `iced_fonts` (`lucide`), `ksni`+`zbus` tray on Linux, `tray-icon`+`mundy` on macOS/Windows |
+| **Target UI & Bridge** | Compose Multiplatform shared screens; typed Kotlin client over in-process JSON-RPC and a minimal native bridge. Iced remains until parity/qualification; ADR 0007 replaces the separate SwiftUI/domain-object UniFFI plan. |
 | **Shipped Binaries (v0.1)** | Desktop GUI (`mykeepass`) + Native Messaging proxy (`mykeepass-proxy`). Core remains modular so `mykeepass-cli` can be added anytime. |
 | **KDBX Engine** | Lossless pure-Rust KDBX 4.0/4.1 read/write (+ KDBX 3.1 read) built on RustCrypto + `quick-xml` |
 | **Browser Integration** | Direct hook into `keepassxc-browser` via `mykeepass-proxy` + `interprocess` IPC + pure-Rust NaCl `crypto_box`, including **Passkeys/WebAuthn** (`KPEX_PASSKEY_*`) |
 | **Remote Sync** | Modular `RemoteStorage` async trait + day-one WebDAV (`reqwest` + `rustls`), automatic entry-level background merge **while unlocked**, sync credentials in **OS Keychain** |
 | **v0.1 Feature Set** | Core CRUD & search, password/passphrase generator, Keyfiles, File attachments (`<Binaries>`), Browser login autofill + Passkeys/WebAuthn, System tray + auto-lock + timed clipboard auto-clear, OS Biometric quick-unlock |
 | **Localization & Signing** | English-only for v0.1 (Fluent `i18n-embed` post-v0.1); macOS signed with org `MACOS_CERT_P12` + `LAContext` Touch ID quick-unlock |
-| **Deferred (Post-v0.1)** | TOTP 2FA, additional `RemoteStorage` providers (S3/SFTP/OpenDAL), native iOS & Android apps (`mykeepass-ffi` via `UniFFI`) |
+| **Deferred (Post-v0.1)** | TOTP 2FA, additional `RemoteStorage` providers (S3/SFTP/OpenDAL), mobile release (shared Compose/embedded Rust migration starts now; independent qualification gates) |
 | **Distribution Channels** | Full `cloudwalkerlabs/ferryapp` parity: GitHub Releases (GPG-signed `SHA256SUMS.asc`), GitHub Pages + signed APT repo (`debian:12`/`13`), Homebrew tap, Arch AUR (`mykeepass-bin`), Windows NSIS installer |
 
 ---
@@ -144,26 +147,24 @@ command includes its autosave, cancels before admission on lock, and completes b
 once admitted. UI generations preserve newer drafts and reject stale receipts;
 further edits to a newly inserted entry retain its UUID.
 
-To allow future native iOS (SwiftUI + AutoFill/Passkey Credential Provider) and
-Android (Jetpack Compose + AutofillService + Credential Manager) apps to reuse
-nearly all Rust business logic without refactoring, the workspace enforces a
-strict two-tier boundary:
+The current and target shells share a strict two-tier boundary:
 
-1. **Portable Headless Core Tier (Zero desktop deps, Zero C FFI):**
-   - Compiles cleanly for Linux, macOS, Windows, `aarch64-apple-ios`, and
-     `aarch64-linux-android`.
-   - Pure-Rust cryptography (`RustCrypto`) and pure-Rust TLS (`rustls`) remove
-     OpenSSL/libsodium/libusb cross-compilation dependencies.
-   - All OS capabilities are injected via small, UniFFI-friendly traits in
-     `mykeepass-core`.
-2. **Platform Shell Tier (Desktop today, Native Mobile later):**
-   - **Desktop (`mykeepass-app`, `mykeepass-platform-desktop`,
-     `mykeepass-browser`, `mykeepass-proxy`):** Implements core traits using
-     desktop crates and renders the UI with `iced` (`tiny-skia`).
-   - **Future Mobile (`mykeepass-ffi` via `UniFFI`):** Thin facade exposing
-     `VaultController`, `SyncController`, and `PasskeyController` to Swift and
-     Kotlin, with native platform callbacks for Keychain/Keystore and biometrics.
-     Optional hardware-token callbacks are deferred.
+1. **Portable Headless Core Tier (Zero desktop deps, Zero C FFI):** existing
+   Rust KDBX, passkey, merge, sync and core crates retain their boundaries and
+   RustCrypto/rustls dependencies. A planned portable service dispatcher adds
+   typed JSON-RPC commands without native exports or desktop dependencies.
+2. **Platform Shell Tier:** the working Iced desktop and native adapters remain
+   during migration. Planned Compose desktop/Android/iOS shells use a typed
+   Kotlin client and minimal engine lifecycle/message bridge. Native exports
+   stay in a separate shell-tier bridge crate, subject to the zero-unsafe gate.
+   Native OS services use asynchronous platform request/reply messages.
+
+The target protocol is in-process, with bounded queues and worker dispatch;
+there is no localhost listener or mandatory subprocess. Session/revision checks,
+lock barriers and secret delivery rules apply across the transport. The iOS app
+and credential extension embed independent engines and require cross-process
+storage coordination. See ADR 0007 for the contract and security decisions;
+proposed service/bridge modules are not part of the current workspace yet.
 
 ```mermaid
 flowchart TB
@@ -175,10 +176,11 @@ flowchart TB
         Ext["keepassxc-browser Extension"]
     end
 
-    subgraph Mobile["Future Native Mobile Tier (iOS / Android)"]
-        FFI["mykeepass-ffi (UniFFI Swift / Kotlin Bridge)"]
-        iOS["SwiftUI App + iOS AutoFill & Passkey Extension"]
-        Android["Jetpack Compose App + Android Credential Manager"]
+    subgraph Mobile["Planned Compose Shells (ADR 0007)"]
+        FFI["Minimal native message bridge + JSON-RPC service"]
+        ComposeDesktop["Compose Desktop"]
+        iOS["Compose iOS + independent credential extension engine"]
+        Android["Compose Android + native credential providers"]
     end
 
     subgraph PortableCore["Portable Headless Core Tier (100% Pure Rust, Zero C FFI, Mobile-Ready)"]
@@ -198,6 +200,7 @@ flowchart TB
     UI <--> Sync
     DesktopOS -.->|"implements core traits"| Core
 
+    ComposeDesktop -.-> FFI
     iOS -.-> FFI
     Android -.-> FFI
     FFI -.-> Core

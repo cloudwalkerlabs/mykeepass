@@ -6,6 +6,12 @@ hard invariants.
 
 ## Current status
 
+- **Accepted direction, implementation pending:** [ADR 0007](adr/0007-compose-multiplatform-and-embedded-json-rpc.md)
+  adopts shared Compose Multiplatform screens over an embedded Rust JSON-RPC
+  service. Retain the Rust engine and working Iced app through migration gates.
+  [Migration phases M0–M7](COMPOSE_MIGRATION.md) define agent-sized tasks,
+  dependencies and acceptance criteria; start with M0 contracts and budgets.
+
 - **Completed:**
   - GitHub repository setup (`cloudwalkerlabs/mykeepass`, default branch
     `main`, squash-only merges), architectural specification, CI & OS
@@ -130,8 +136,9 @@ future desktop features. See
 3. **Protect the two-tier boundary.** Portable Core crates
    (`mykeepass-kdbx`, `mykeepass-passkey`, `mykeepass-merge`,
    `mykeepass-sync`, `mykeepass-sync-webdav`, `mykeepass-core`) must stay pure
-   Rust with zero C FFI and zero desktop-only crates so future native iOS and
-   Android apps can embed them via `UniFFI`.
+   Rust with zero C FFI and zero desktop-only crates so desktop, iOS and Android
+   Compose shells can embed the Rust engine through a small message bridge.
+   Native exports stay outside Portable Core.
 4. **Update docs alongside code.** When you finish a phase, update this file's
    status section; when you introduce a security exception or new architectural
    decision, update [`docs/DEPENDENCY_SECURITY.md`](DEPENDENCY_SECURITY.md) or
@@ -155,6 +162,10 @@ Every PR must pass all of the following before merge:
 
 ## What to build next
 
-[Phase 4 — Browser Integration & Passkeys](PLAN.md#phase-4--browser-integration--passkeys)
-covers the browser protocol and Native Messaging bridge, WebAuthn
-credential handling, and the desktop browser pairing and approval flows.
+Start [migration M0 — contracts, ownership and budgets](COMPOSE_MIGRATION.md#m0--freeze-contracts-ownership-and-budgets).
+Do not replace the working Iced app or expand Compose screens before M2/M3 prove
+the bridge and shared vertical slice on desktop, Android and iOS.
+
+[Product Phase 4 — Browser Integration & Passkeys](PLAN.md#phase-4--browser-integration--passkeys)
+can continue for portable protocol/engine work. Coordinate its approval UI with
+the Compose migration; see the sequencing rules in the migration plan.

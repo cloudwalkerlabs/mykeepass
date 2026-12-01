@@ -12,6 +12,10 @@ them instead.
 | [0004](0004-keepassxc-browser-native-messaging-and-passkeys.md) | Hook into keepassxc-browser via Native Messaging, NaCl crypto_box, and KPEX_PASSKEY_* | Accepted |
 | [0005](0005-defer-desktop-hardware-token-support.md) | Defer desktop hardware-token support while retaining portable interfaces | Accepted |
 | [0006](0006-async-vault-service-and-worker-scheduling.md) | Expose async vault services and serialize blocking persistence on workers | Accepted |
+| [0007](0007-compose-multiplatform-and-embedded-json-rpc.md) | Share a Compose Multiplatform UI over an embedded Rust JSON-RPC service | Accepted |
+
+ADR 0007 supersedes the long-term UI/mobile shell choices in ADRs 0001 and
+0002; the original records remain unchanged as historical decisions.
 
 Template for new records:
 

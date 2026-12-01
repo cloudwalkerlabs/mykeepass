@@ -9,6 +9,7 @@ ground rules, the "done means" checklist, and what to build next.
 | --- | --- |
 | [`docs/HANDOFF.md`](docs/HANDOFF.md) | Current milestone, ground rules, verification checklist, and next tasks |
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | System architecture, two-tier mobile-ready boundary, module map, sync/merge, browser protocol, CI & OS packaging |
+| [`docs/COMPOSE_MIGRATION.md`](docs/COMPOSE_MIGRATION.md) | Active Compose/Rust JSON-RPC migration phases, agent tasks and acceptance gates |
 | [`docs/PLAN.md`](docs/PLAN.md) | Phased implementation roadmap (Phase 0 through Phase 6+) and acceptance criteria |
 | [`docs/DEPENDENCY_SECURITY.md`](docs/DEPENDENCY_SECURITY.md) | Zero-`unsafe` policy, dependency audit rules (`cargo-audit`, `cargo-about`), and renderer/TLS guardrails |
 | [`docs/adr/README.md`](docs/adr/README.md) | Architecture Decision Records explaining why foundational choices were made |
@@ -31,8 +32,10 @@ new ADRs under `docs/adr/`.
    or USB crates). Inject OS capabilities through traits in `mykeepass-core`.
 3. **Pure-Rust crypto & TLS.** Use RustCrypto crates and `rustls` — do not
    introduce OpenSSL or libsodium C FFI.
-4. **Iced uses `tiny-skia` (never `wgpu`).** Keep tray-resident memory small
-   and avoid pulling `lru` (`RUSTSEC-2026-0253`).
+4. **Existing Iced uses `tiny-skia` (never `wgpu`).** Keep tray-resident memory
+   small and avoid pulling `lru` (`RUSTSEC-2026-0253`). Planned Compose shells
+   follow ADR 0007 and migration resource/dependency gates; this does not waive
+   current Cargo guardrails.
 5. **Lossless KDBX 4.0/4.1 round-tripping.** Never silently drop unrecognized
    XML fields, `CustomData` (including `KeePassXC-Browser Settings`),
    `KPEX_PASSKEY_*` attributes, `History`, `DeletedObjects`, or `<Binaries>`.
