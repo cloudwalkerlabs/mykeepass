@@ -34,10 +34,13 @@ compose.desktop {
     application {
         mainClass = "com.cloudwalkerlabs.mykeepass.desktop.MainKt"
 
+        // Authoritative vault data and Argon2id live in Rust; cap JVM heap cleanly.
+        jvmArgs += listOf("-Xmx256m")
+
         nativeDistributions {
             targetFormats(TargetFormat.Dmg, TargetFormat.Deb, TargetFormat.Msi)
             packageName = "MyKeePassCompose"
-            packageVersion = "0.1.0"
+            packageVersion = "1.0.0"
             description = "MyKeePass Compose Multiplatform vertical slice (M3 preview)"
             vendor = "Cloudwalker Labs"
 
