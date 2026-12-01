@@ -55,8 +55,10 @@ impl Gui {
             system_dark_mode: true,
             use_fast_test_kdf: true,
         };
-        let (app, _) = MyKeePassApp::boot(&launch, deps);
-        Ok(Self { app, dir })
+        let (app, task) = MyKeePassApp::boot(&launch, deps);
+        let mut gui = Self { app, dir };
+        gui.finish(task);
+        Ok(gui)
     }
 
     fn path(&self, name: &str) -> PathBuf {
@@ -169,6 +171,12 @@ impl Gui {
     fn visible(&self, label: &str) -> TestResult {
         let mut sim = self.simulator((1240.0, 1000.0));
         assert!(sim.find(label)?.visible_bounds().is_some(), "{label}");
+        Ok(())
+    }
+
+    fn contains(&self, label: &str) -> TestResult {
+        let mut sim = self.simulator((1240.0, 1000.0));
+        let _ = sim.find(label)?;
         Ok(())
     }
 
@@ -990,5 +998,230 @@ async fn quit_flushes_coalesced_newer_edits_before_exit() -> TestResult {
             .iter()
             .any(|g| g.name == "Saved before exit")
     );
+    Ok(())
+}
+
+/// Blocks one availability or enrollment read; all state is isolated in memory.
+struct StatusBackend {
+    inner: MemorySecretStore,
+    block_availability: bool,
+    entered: tokio::sync::mpsc::UnboundedSender<(String, std::thread::ThreadId)>,
+    release: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    availability_calls: std::sync::atomic::AtomicUsize,
+    enrollment_reads: std::sync::atomic::AtomicUsize,
+    verification_calls: std::sync::atomic::AtomicUsize,
+    fail_reads: std::sync::atomic::AtomicBool,
+}
+
+impl StatusBackend {
+    fn wait_once(&self, key: &str) -> Result<(), mykeepass_core::PlatformError> {
+        use mykeepass_core::PlatformError;
+        if let Some(release) = self
+            .release
+            .lock()
+            .map_err(|e| PlatformError::Backend(e.to_string()))?
+            .take()
+        {
+            self.entered
+                .send((key.to_owned(), std::thread::current().id()))
+                .map_err(|e| PlatformError::Backend(e.to_string()))?;
+            release
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(|e| PlatformError::Backend(e.to_string()))?;
+        }
+        Ok(())
+    }
+}
+
+impl mykeepass_core::BiometricGate for StatusBackend {
+    fn is_available(&self) -> bool {
+        self.availability_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        !self.block_availability || self.wait_once("availability").is_ok()
+    }
+    fn verify(&self, _: &str) -> Result<(), mykeepass_core::PlatformError> {
+        self.verification_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+impl mykeepass_core::SecretStore for StatusBackend {
+    fn get_secret(
+        &self,
+        key: &str,
+    ) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>, mykeepass_core::PlatformError> {
+        if !key.starts_with("quick_unlock:v1:") {
+            return self.inner.get_secret(key);
+        }
+        self.enrollment_reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // Capture the value before waiting, so the test can change enrollment
+        // and prove that a late result is rejected even for the same path.
+        let result = if self.fail_reads.load(std::sync::atomic::Ordering::SeqCst) {
+            Err(mykeepass_core::PlatformError::Backend(
+                "controlled status failure".into(),
+            ))
+        } else {
+            self.inner.get_secret(key)
+        };
+        if !self.block_availability {
+            self.wait_once(key)?;
+        }
+        result
+    }
+    fn set_secret(&self, key: &str, value: &[u8]) -> Result<(), mykeepass_core::PlatformError> {
+        self.inner.set_secret(key, value)
+    }
+    fn delete_secret(&self, key: &str) -> Result<(), mykeepass_core::PlatformError> {
+        self.inner.delete_secret(key)
+    }
+}
+
+#[tokio::test]
+async fn biometric_status_keeps_views_and_executor_responsive_and_coalesces_paths() -> TestResult {
+    use mykeepass_core::SecretStore as _;
+    use std::sync::atomic::Ordering;
+    let mut gui = Gui::new()?;
+    let (entered, mut started) = tokio::sync::mpsc::unbounded_channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let backend = Arc::new(StatusBackend {
+        inner: MemorySecretStore::default(),
+        block_availability: true,
+        entered,
+        release: std::sync::Mutex::new(Some(wait)),
+        availability_calls: 0.into(),
+        enrollment_reads: 0.into(),
+        verification_calls: 0.into(),
+        fail_reads: false.into(),
+    });
+    backend.set_secret("quick_unlock:v1:latest.kdbx", &[0])?;
+    gui.app.biometric_gate = backend.clone();
+    gui.app.secret_store = backend.clone();
+    let job = gui
+        .app
+        .update(Message::UnlockVaultPathChanged("first.kdbx".into()));
+    let running = tokio::spawn(async move { next_output(job).await.map_err(|e| e.to_string()) });
+    let (_, worker_thread) = tokio::time::timeout(Duration::from_secs(5), started.recv())
+        .await?
+        .ok_or("status worker did not start")?;
+    assert_ne!(worker_thread, std::thread::current().id());
+    for path in ["middle.kdbx", "latest.kdbx"] {
+        gui.send(Message::UnlockVaultPathChanged(path.into()));
+        gui.send(Message::MasterPasswordChanged("typing continues".into()));
+        let _ = gui.simulator((1240.0, 1000.0));
+        assert!(!gui.app.can_biometric_quick_unlock_current_path());
+    }
+    let now = gui.app.now + Duration::from_secs(1);
+    gui.send(Message::Tick(now));
+    assert_eq!(gui.app.now, now);
+    assert_eq!(backend.availability_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(backend.enrollment_reads.load(Ordering::SeqCst), 0);
+    release.send(())?;
+    let latest = gui.app.update(running.await??);
+    assert!(gui.app.quick_unlock_status().is_none());
+    let completion = next_output(latest).await?;
+    gui.send(completion);
+    assert!(gui.app.can_biometric_quick_unlock_current_path());
+    // The intermediate path never got a worker, and views/password typing reuse
+    // the accepted cache instead of re-entering the platform APIs.
+    for _ in 0..3 {
+        let _ = gui.simulator((1240.0, 1000.0));
+        gui.send(Message::MasterPasswordChanged("still typing".into()));
+    }
+    assert_eq!(backend.availability_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(backend.enrollment_reads.load(Ordering::SeqCst), 2);
+    assert_eq!(backend.verification_calls.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn keychain_status_result_from_an_old_session_cannot_populate_settings() -> TestResult {
+    use mykeepass_core::SecretStore as _;
+    use std::sync::atomic::Ordering;
+    let mut gui = Gui::new()?;
+    gui.create("Status session")?;
+    let (entered, mut started) = tokio::sync::mpsc::unbounded_channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let backend = Arc::new(StatusBackend {
+        inner: MemorySecretStore::default(),
+        block_availability: false,
+        entered,
+        release: std::sync::Mutex::new(Some(wait)),
+        availability_calls: 0.into(),
+        enrollment_reads: 0.into(),
+        verification_calls: 0.into(),
+        fail_reads: false.into(),
+    });
+    let key = format!("quick_unlock:v1:{}", gui.path("vault.kdbx").display());
+    backend.set_secret(&key, &[0])?;
+    gui.app.biometric_gate = backend.clone();
+    gui.app.secret_store = backend.clone();
+    let job = gui.app.update(Message::OpenSettings);
+    let running = tokio::spawn(async move { next_output(job).await.map_err(|e| e.to_string()) });
+    let (queried_key, worker_thread) = tokio::time::timeout(Duration::from_secs(5), started.recv())
+        .await?
+        .ok_or("status worker did not start")?;
+    assert_eq!(queried_key, key);
+    assert_ne!(worker_thread, std::thread::current().id());
+    gui.contains("Checking Biometric Quick-Unlock…")?;
+    gui.send(Message::SettingsAutoLockMinutesChanged("12".into()));
+    gui.contains("Checking Biometric Quick-Unlock…")?;
+    backend.delete_secret(&key)?;
+    gui.send(Message::LockVault);
+    gui.unlock(PASSWORD)?;
+    gui.send(Message::OpenSettings);
+    assert_eq!(backend.enrollment_reads.load(Ordering::SeqCst), 1);
+    release.send(())?;
+    let fresh = gui.app.update(running.await??);
+    assert!(gui.app.quick_unlock_status().is_none());
+    let completion = next_output(fresh).await?;
+    gui.send(completion);
+    assert!(!gui.app.is_current_vault_quick_unlock_enrolled());
+    gui.contains("Enable Quick-Unlock")?;
+    for _ in 0..3 {
+        let _ = gui.simulator((1240.0, 1000.0));
+    }
+    assert_eq!(backend.enrollment_reads.load(Ordering::SeqCst), 2);
+    assert_eq!(backend.verification_calls.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+#[test]
+fn biometric_status_failure_is_cached_and_can_retry_then_refresh_after_toggle() -> TestResult {
+    use std::sync::atomic::Ordering;
+    let mut gui = Gui::new()?;
+    gui.create("Status retry")?;
+    let (entered, _) = tokio::sync::mpsc::unbounded_channel();
+    let backend = Arc::new(StatusBackend {
+        inner: MemorySecretStore::default(),
+        block_availability: false,
+        entered,
+        release: std::sync::Mutex::new(None),
+        availability_calls: 0.into(),
+        enrollment_reads: 0.into(),
+        verification_calls: 0.into(),
+        fail_reads: true.into(),
+    });
+    gui.app.biometric_gate = backend.clone();
+    gui.app.secret_store = backend.clone();
+    gui.send(Message::OpenSettings);
+    gui.contains("Could not check Biometric Quick-Unlock")?;
+    for _ in 0..3 {
+        let _ = gui.simulator((1240.0, 1000.0));
+    }
+    assert_eq!(backend.enrollment_reads.load(Ordering::SeqCst), 1);
+    backend.fail_reads.store(false, Ordering::SeqCst);
+    gui.contains("Retry")?;
+    gui.send(Message::RefreshQuickUnlockStatus);
+    gui.contains("Enable Quick-Unlock")?;
+    assert_eq!(backend.verification_calls.load(Ordering::SeqCst), 0);
+    gui.send(Message::SettingsToggleQuickUnlock);
+    assert!(gui.app.is_current_vault_quick_unlock_enrolled());
+    gui.contains("Disable Quick-Unlock")?;
+    gui.send(Message::SettingsToggleQuickUnlock);
+    assert!(!gui.app.is_current_vault_quick_unlock_enrolled());
+    gui.contains("Enable Quick-Unlock")?;
+    assert_eq!(backend.verification_calls.load(Ordering::SeqCst), 1);
     Ok(())
 }

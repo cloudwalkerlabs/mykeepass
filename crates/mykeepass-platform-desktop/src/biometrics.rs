@@ -291,9 +291,20 @@ struct SealedPayload {
 /// random 256-bit `ChaCha20Poly1305` key + 96-bit nonce and stores the envelope
 /// in the platform keychain (`SecretStore`). Unsealing ALWAYS requires
 /// [`BiometricGate::verify`] to succeed first.
+#[derive(Clone)]
 pub struct QuickUnlockManager {
     secret_store: Arc<dyn SecretStore>,
     biometric_gate: Arc<dyn BiometricGate>,
+}
+
+/// Cached host availability and enrollment for one vault key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuickUnlockStatus {
+    /// Whether the host supports biometric verification.
+    pub available: bool,
+    /// Whether a sealed credential was found. False when availability is false,
+    /// in which case the keychain lookup is skipped.
+    pub enrolled: bool,
 }
 
 impl QuickUnlockManager {
@@ -304,6 +315,35 @@ impl QuickUnlockManager {
             secret_store,
             biometric_gate,
         }
+    }
+
+    /// Queries native availability and keychain enrollment on a blocking worker.
+    ///
+    /// The async interface lets callers handle deferred completion without
+    /// depending on how the underlying native APIs wait. It does not prompt
+    /// for biometric verification or unseal credentials.
+    ///
+    /// # Errors
+    /// Returns a keychain error or worker failure. Requires a Tokio runtime.
+    pub async fn query_status(
+        &self,
+        vault_key: String,
+    ) -> Result<QuickUnlockStatus, PlatformError> {
+        let manager = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let available = manager.is_biometric_available();
+            let enrolled = available
+                && manager
+                    .secret_store
+                    .get_secret(&storage_key(&vault_key))?
+                    .is_some();
+            Ok(QuickUnlockStatus {
+                available,
+                enrolled,
+            })
+        })
+        .await
+        .map_err(|_| PlatformError::Backend("quick-unlock status worker failed".into()))?
     }
 
     /// Returns `true` if the host supports biometric quick-unlock.

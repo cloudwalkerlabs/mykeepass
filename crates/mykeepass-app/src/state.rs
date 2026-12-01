@@ -18,9 +18,9 @@ use mykeepass_kdbx::{
 };
 use mykeepass_platform_desktop::{
     AppConfig, AppPaths, ClipboardBackend, ClipboardManager, ClipboardTickOutcome,
-    DesktopBiometricGate, DesktopFileDialog, IdleTracker, QuickUnlockManager, ThemePreference,
-    TrayAction, TrayController, TrayStatus, WebDavAuthKind, WebDavUploadMode, build_secret_store,
-    detect_system_dark_mode,
+    DesktopBiometricGate, DesktopFileDialog, IdleTracker, QuickUnlockManager, QuickUnlockStatus,
+    ThemePreference, TrayAction, TrayController, TrayStatus, WebDavAuthKind, WebDavUploadMode,
+    build_secret_store, detect_system_dark_mode,
 };
 use mykeepass_sync::{RemoteStorage, SyncConfig, SyncHandle, SyncOrchestrator, SyncSnapshot};
 use mykeepass_sync_webdav::{UploadStrategy, WebDavAuth, WebDavClient, WebDavConfig};
@@ -564,6 +564,10 @@ pub enum Message {
     SubmitUnlockOrCreate,
     /// Trigger Biometric Quick-Unlock for the selected vault path.
     BiometricQuickUnlock,
+    /// Refresh the cached biometric availability and enrollment status.
+    RefreshQuickUnlockStatus,
+    /// Platform status worker finished for one path/session generation.
+    QuickUnlockStatusCompleted(u64, Result<QuickUnlockStatus, String>),
     /// Blocking vault worker finished; stale operation IDs are discarded.
     UnlockCompleted(u64, Result<crate::vault_job::UnlockedVault, String>),
     /// Recent-vault configuration was persisted on a worker.
@@ -863,6 +867,7 @@ pub struct MyKeePassApp {
     save_notice: String,
     save_finished: Option<tokio::sync::watch::Receiver<Option<Result<(), String>>>>,
     quit_requested: bool,
+    quick_unlock_status: crate::quick_unlock_status::QuickUnlockStatusCache,
 }
 
 impl MyKeePassApp {
@@ -887,7 +892,7 @@ impl MyKeePassApp {
         let settings_modal = SettingsModalState::from_config(&config, deps.secret_store.as_ref());
         let system_dark_mode = deps.system_dark_mode;
 
-        let app = Self {
+        let mut app = Self {
             paths: deps.paths,
             config,
             secret_store: deps.secret_store,
@@ -939,9 +944,11 @@ impl MyKeePassApp {
             save_notice: String::new(),
             save_finished: None,
             quit_requested: false,
+            quick_unlock_status: crate::quick_unlock_status::QuickUnlockStatusCache::default(),
         };
 
-        (app, Task::none())
+        let task = app.refresh_quick_unlock_status().unwrap_or_else(Task::none);
+        (app, task)
     }
 
     /// Returns the dynamic window title.
@@ -995,21 +1002,47 @@ impl MyKeePassApp {
     /// vault path currently typed on the Unlock screen.
     #[must_use]
     pub fn can_biometric_quick_unlock_current_path(&self) -> bool {
-        let trimmed = self.unlock.vault_path_input.trim();
-        if trimmed.is_empty() {
-            return false;
-        }
-        let mgr = self.quick_unlock_manager();
-        mgr.is_biometric_available() && mgr.is_enrolled(trimmed)
+        !self.is_unlocked()
+            && self.quick_unlock_status().is_some_and(|result| {
+                result.is_ok_and(|status| status.available && status.enrolled)
+            })
     }
 
     /// Returns `true` if the currently unlocked vault is enrolled for Biometric Quick-Unlock.
     #[must_use]
     pub fn is_current_vault_quick_unlock_enrolled(&self) -> bool {
-        let Some(key) = self.current_vault_quick_unlock_key() else {
-            return false;
-        };
-        self.quick_unlock_manager().is_enrolled(&key)
+        self.is_unlocked()
+            && self
+                .quick_unlock_status()
+                .is_some_and(|result| result.is_ok_and(|status| status.enrolled))
+    }
+
+    /// Reads cached platform status only; `None` means pending or not applicable
+    /// to the current screen.
+    #[must_use]
+    pub fn quick_unlock_status(&self) -> Option<Result<QuickUnlockStatus, &str>> {
+        let key = self.quick_unlock_status_key()?;
+        self.quick_unlock_status.result_for(&key)
+    }
+
+    fn quick_unlock_status_key(&self) -> Option<String> {
+        if self.vault_lock_pending || self.unlock_pending() || self.quit_requested {
+            return None;
+        }
+        if self.is_unlocked() {
+            (self.active_modal == Some(ActiveModal::Settings))
+                .then(|| self.current_vault_quick_unlock_key())
+                .flatten()
+        } else {
+            let path = self.unlock.vault_path_input.trim();
+            (self.unlock.mode == UnlockMode::Unlock && !path.is_empty()).then(|| path.to_owned())
+        }
+    }
+
+    fn refresh_quick_unlock_status(&mut self) -> Option<Task<Message>> {
+        let key = self.quick_unlock_status_key();
+        let manager = self.quick_unlock_manager();
+        self.quick_unlock_status.refresh(key, manager)
     }
 
     fn current_vault_quick_unlock_key(&self) -> Option<String> {
@@ -1028,16 +1061,18 @@ impl MyKeePassApp {
 
     /// Main Iced state transition handler.
     pub fn update(&mut self, message: Message) -> Task<Message> {
-        let task = self.update_inner(message);
+        let mut task = self.update_inner(message);
         if self.save_requested
             && self.save_operation.is_none()
             && self.is_unlocked()
             && !self.vault_lock_pending
         {
-            Task::batch([task, self.start_pending_save()])
-        } else {
-            task
+            task = Task::batch([task, self.start_pending_save()]);
         }
+        if let Some(status) = self.refresh_quick_unlock_status() {
+            task = Task::batch([task, status]);
+        }
+        task
     }
 
     #[allow(clippy::too_many_lines, clippy::match_same_arms)]
@@ -1074,6 +1109,7 @@ impl MyKeePassApp {
                 | Message::SyncNowCompleted(_)
                 | Message::VaultLockCompleted(_)
                 | Message::VaultSaveCompleted(_, _)
+                | Message::QuickUnlockStatusCompleted(_, _)
         ) {
             self.now = Instant::now();
             self.idle_tracker.record_activity(self.now);
@@ -1194,6 +1230,14 @@ impl MyKeePassApp {
             Message::GenerateKeyfileAt(None) => Task::none(),
             Message::SubmitUnlockOrCreate => self.start_unlock(false),
             Message::BiometricQuickUnlock => self.start_unlock(true),
+            Message::RefreshQuickUnlockStatus => {
+                self.quick_unlock_status.invalidate();
+                Task::none()
+            }
+            Message::QuickUnlockStatusCompleted(id, result) => {
+                self.quick_unlock_status.complete(id, result);
+                Task::none()
+            }
             Message::UnlockCompleted(id, result) => self.complete_unlock(id, result),
             Message::RecentVaultSaved(result) => {
                 if let Err(err) = result {
@@ -1644,6 +1688,7 @@ impl MyKeePassApp {
 
             // --- WebDAV Sync & Settings Modal ---
             Message::OpenSettings => {
+                self.quick_unlock_status.invalidate();
                 self.settings_modal =
                     SettingsModalState::from_config(&self.config, self.secret_store.as_ref());
                 self.active_modal = Some(ActiveModal::Settings);
@@ -1733,6 +1778,7 @@ impl MyKeePassApp {
             }
             Message::SettingsToggleQuickUnlock => {
                 self.handle_toggle_quick_unlock();
+                self.quick_unlock_status.invalidate();
                 Task::none()
             }
             Message::SyncNow => self.handle_sync_now(),
@@ -1863,6 +1909,7 @@ impl MyKeePassApp {
             }
         };
         self.vault = opened.vault;
+        self.quick_unlock_status.invalidate();
         self.active_password_for_enroll = opened.password;
         self.active_keyfile_for_enroll = opened.keyfile;
         self.unlock.clear_secrets();
@@ -1910,6 +1957,7 @@ impl MyKeePassApp {
         // Hide the workspace immediately, but finish accepted saves before
         // dropping secrets. A save future may not have been polled yet.
         self.unlock_operation = None;
+        self.quick_unlock_status.invalidate();
         if self.vault_lock_pending {
             return Task::none();
         }

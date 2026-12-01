@@ -4,6 +4,7 @@
 //! so headless `iced_test` E2E tests can drive the real UI directly.
 
 pub mod cli;
+mod quick_unlock_status;
 pub mod state;
 pub mod theme;
 mod vault_job;

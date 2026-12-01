@@ -40,6 +40,14 @@ requests by revision and invalidates stale completions. Lock and quit wait for
 accepted saves before dropping secrets. See
 [ADR 0006](adr/0006-async-vault-service-and-worker-scheduling.md).
 
+Biometric availability/enrollment reads use the desktop platform's async
+`QuickUnlockManager::query_status` service, which schedules synchronous native
+and keychain calls on a blocking worker. Views read a UI-owned status cache.
+Only one query is in flight; path changes coalesce to the latest key, while
+generations reject responses from earlier paths or vault sessions. Settings
+opening, explicit retry and enrollment toggles refresh the cache. Enrollment
+and revocation themselves remain synchronous until the UI-06 migration.
+
 UI surfaces use borders without blurred shadows for tiny-skia redraws.
 The [desktop blocking-work audit](UI_BLOCKING_AUDIT.md) records unresolved
 mutation, platform, projection and sync executor paths. Sync still invokes
