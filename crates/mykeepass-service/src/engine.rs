@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, VecDeque},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, Condvar, Mutex, MutexGuard},
     thread::JoinHandle,
     time::Duration,
 };
@@ -180,6 +180,7 @@ struct Shared {
     state: Mutex<State>,
     work: Notify,
     ready: Notify,
+    ready_cv: Condvar,
     vault: VaultWorker,
     config: EngineConfig,
     salt: Zeroizing<[u8; 32]>,
@@ -193,6 +194,10 @@ impl Shared {
     }
     fn now(&self) -> Duration {
         self.config.clock.now()
+    }
+    fn wake_ready(&self) {
+        self.ready.notify_one();
+        self.ready_cv.notify_all();
     }
 }
 /// One embedded engine, runtime and authoritative writer. Construct and drop on
@@ -232,6 +237,7 @@ impl Engine {
                 state: Mutex::new(State::default()),
                 work: Notify::new(),
                 ready: Notify::new(),
+                ready_cv: Condvar::new(),
                 vault: VaultWorker::new(Arc::new(tokio::sync::Mutex::new(VaultService::new()))),
                 config,
                 salt: Zeroizing::new(salt),
@@ -385,38 +391,75 @@ impl Engine {
             let notified = self.shared.ready.notified();
             {
                 let mut s = self.shared.state();
-                if let Some(mut reply) = s.replies.pop_front() {
-                    if reply.generation.is_some_and(|g| g != s.generation) {
-                        reply.message = message(
-                            reply.slot.id.as_ref().map(|id| id.0.as_str()),
-                            &Body::failure(-32_006, "cancelled"),
-                        );
-                    }
-                    let lane = usize::from(reply.slot.control);
-                    s.counts[lane] -= 1;
-                    s.bytes[lane] -= reply.slot.reserved;
-                    if let Some(id) = reply.slot.id {
-                        s.ids.remove(&id);
-                    }
-                    return Some(reply.message);
-                }
-                while let Some(event) = s.events.pop_front() {
-                    if event.generation.is_none_or(|g| g == s.generation) {
-                        return Some(event.message);
-                    }
-                }
-                if s.stopped && s.counts == [0, 0] {
-                    return None;
+                match pop_ready(&mut s) {
+                    Ready::Message(msg) => return Some(msg),
+                    Ready::Closed => return None,
+                    Ready::Pending => {}
                 }
             }
             notified.await;
         }
     }
+    /// Blocking receive for native host adapters running on a dedicated I/O
+    /// thread (never call on a UI/main thread). Wakes without polling when a
+    /// reply/event arrives, after clean shutdown drains, or on emergency destroy.
+    pub fn receive_blocking(&self) -> Option<Message> {
+        let mut s = self.shared.state();
+        loop {
+            match pop_ready(&mut s) {
+                Ready::Message(msg) => return Some(msg),
+                Ready::Closed => return None,
+                Ready::Pending => {}
+            }
+            s = self
+                .shared
+                .ready_cv
+                .wait(s)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+    /// Signal emergency teardown and wake any blocked receiver immediately.
+    /// Dropping the `Engine` still joins the owned runtime thread.
+    pub fn begin_destroy(&self) {
+        self.shared.state().destroyed = true;
+        self.shared.work.notify_one();
+        self.shared.wake_ready();
+    }
+}
+enum Ready {
+    Message(Message),
+    Closed,
+    Pending,
+}
+fn pop_ready(s: &mut State) -> Ready {
+    if let Some(mut reply) = s.replies.pop_front() {
+        if reply.generation.is_some_and(|g| g != s.generation) {
+            reply.message = message(
+                reply.slot.id.as_ref().map(|id| id.0.as_str()),
+                &Body::failure(-32_006, "cancelled"),
+            );
+        }
+        let lane = usize::from(reply.slot.control);
+        s.counts[lane] -= 1;
+        s.bytes[lane] -= reply.slot.reserved;
+        if let Some(id) = reply.slot.id {
+            s.ids.remove(&id);
+        }
+        return Ready::Message(reply.message);
+    }
+    while let Some(event) = s.events.pop_front() {
+        if event.generation.is_none_or(|g| g == s.generation) {
+            return Ready::Message(event.message);
+        }
+    }
+    if (s.stopped && s.counts == [0, 0]) || s.destroyed {
+        return Ready::Closed;
+    }
+    Ready::Pending
 }
 impl Drop for Engine {
     fn drop(&mut self) {
-        self.shared.state().destroyed = true;
-        self.shared.work.notify_one();
+        self.begin_destroy();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -494,7 +537,7 @@ async fn run(shared: Arc<Shared>) {
                     task = start_domain(&shared, &mut s, queued);
                 }
             }
-            shared.ready.notify_one();
+            shared.wake_ready();
             if s.destroyed && task.is_none() && !s.barrier_needed {
                 return;
             }
@@ -512,7 +555,7 @@ async fn run(shared: Arc<Shared>) {
                 task=None;
                 let mut s=shared.state();
                 complete(&mut s,result.unwrap_or(Completion::Failed),shared.now());
-                shared.ready.notify_one();
+                shared.wake_ready();
             },
             ()=async {match deadline{Some(delay)=>tokio::time::sleep(delay).await,None=>std::future::pending().await}}=>{},
         }
@@ -1582,7 +1625,7 @@ async fn commit_sync(
                 Some(generation),
                 None,
             );
-            owner.ready.notify_one();
+            owner.wake_ready();
             Ok(Ok(revision))
         })
         .await
