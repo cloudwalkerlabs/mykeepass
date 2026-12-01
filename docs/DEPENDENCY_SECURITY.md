@@ -83,3 +83,27 @@ enabled (matching `cloudwalkerlabs/ferryapp`):
 ## 5. Active Audit Exceptions
 
 *None yet.*
+
+## 6. Planned Compose and JSON-RPC Boundary
+
+[ADR 0007](adr/0007-compose-multiplatform-and-embedded-json-rpc.md) retains the
+Rust engine and changes the target application shell. No implementation or
+security exception is introduced by that decision. Existing Iced tiny-skia and
+Cargo dependency guardrails remain active during migration; Compose renderer,
+JVM and native dependencies need their own license/vulnerability inventory and
+measured resource budgets before release qualification.
+
+Native exports belong to the shell-tier bridge, never existing Portable Core
+crates. Generated scaffolding must pass `unsafe_code = "forbid"`; an incompatible
+generator requires a specific policy ADR, not a lint override. Engine crypto/TLS
+remains RustCrypto/rustls.
+
+Secret-bearing JSON adds plaintext copies. Redact all protocol diagnostics;
+zeroize Rust-owned buffers/parsed secrets where feasible, including error paths.
+Never claim deterministic erasure for Kotlin strings or parser/OS copies. Keep
+keys/full vault state in Rust, return list metadata by default and make secret
+reveal/edit/fill explicit. Enforce session invalidation on queued output, bounded
+messages/transfers and platform capabilities. JSON-RPC is not an isolation or
+authentication boundary. Native platform buffers also need an explicit lifetime
+review. See migration M0–M6 for verification gates, including iOS cross-process
+writer coordination and mobile credential-provider entry points.

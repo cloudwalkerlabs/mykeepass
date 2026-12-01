@@ -1,0 +1,214 @@
+# Compose and embedded Rust service migration
+
+Status: Planned; no migration implementation is included in the documentation PR.
+Decision: [ADR 0007](adr/0007-compose-multiplatform-and-embedded-json-rpc.md).
+
+## Scope and sequencing
+
+Share application UI across desktop, Android and iOS while retaining the Rust
+engine. Keep the current Iced application working until replacement gates pass.
+Phases M0–M7 are a separate migration track from the historical product phases
+in [PLAN.md](PLAN.md); completed phases 0–3 are not reopened.
+
+Start with M0. M1 follows its contract; M2 follows the portable dispatcher. M3
+is the first real three-platform feasibility gate, before extensive screen work.
+M4 delivers desktop parity and M5 mobile system integration; M6 qualifies releases
+before M7 changes defaults. Browser/passkey engine work from product Phase 4 can
+continue independently, but new approval UI targets Compose once M3 passes.
+Product Phase 5 release verification must use the selected, qualified desktop UI.
+Mobile release is separately gated and does not block desktop solely for parity.
+
+## Rules for agent-sized implementation work
+
+- Each task below is a separate reviewable PR by default. Record its phase,
+  prerequisites, changed contracts, evidence and remaining limitations. Do not
+  interpret this document as an instruction to spawn agents automatically.
+- Read HANDOFF, this plan and the relevant ADR before starting. Use isolated
+  worktrees when multiple agents work concurrently; assign file ownership and
+  merge the contract owner first. Do not independently invent wire formats.
+- Freeze method/schema changes in the contract task before downstream client
+  work. Keep shared cross-language fixtures in the contract-owned directory.
+  Proposed paths below are planning names, not existing modules.
+- Apply AGENTS.md isolation rules to Rust, JVM, simulator and device tests.
+  Inject native services in automation; use disposable vault/config locations,
+  private GUI sessions and ephemeral loopback WebDAV. Never use real keychain,
+  clipboard, browser manifests or personal vaults for automated verification.
+- At each phase completion update HANDOFF and this plan with evidence and next
+  ready tasks. A blocked gate leaves Iced as the working default; document the
+  concrete issue instead of weakening safety or compatibility requirements.
+
+## M0 — Freeze contracts, ownership and budgets
+
+**Prerequisite:** ADR 0007 accepted. **Owner:** service-contract task.
+
+**Tasks:**
+
+1. Inventory current desktop features and regression requirements into a parity
+   checklist, including settings, sync, attachments, history, biometrics,
+   clipboard, tray, lock/quit and pending product Phase 4 browser approvals.
+2. Specify JSON-RPC methods, DTO schemas, errors, protocol/capability negotiation,
+   session/revision fields and request/event/platform-operation envelopes under
+   `protocol/`. Define cancellation admission, mutation retry/idempotency,
+   event sequencing, bounded queues and overflow reconciliation. Do not use
+   notifications for mutations needing an acknowledgement.
+3. Specify engine/runtime ownership, transport buffer ownership, platform reply
+   routing, shutdown barriers and the bounded binary transfer contract.
+4. Measure the existing isolated Iced baseline. Set numerical acceptance budgets
+   for command latency, 10,000-entry search, startup, package size, peak unlock
+   memory and open-window/tray-only memory, with host/build methodology. Agree
+   regression thresholds before interpreting Compose measurements.
+
+**Acceptance:** schema examples include errors, stale sessions, failed saves,
+lock races and platform cancellation; Rust/Kotlin generation strategy identified;
+parity checklist and numerical budgets are committed. Unresolved native policy
+questions are explicit inputs to M2, not assumptions.
+
+## M1 — Build the portable Rust dispatcher
+
+**Prerequisite:** M0 contract merged. **Owner:** Rust-service task.
+
+**Scope:** proposed `crates/mykeepass-service`, existing core worker adapters,
+contract fixtures. No native exports or UI dependencies in portable crates.
+
+**Tasks:** implement typed parsing/validation, dispatch, opaque sessions, bounded
+request/result/event routing and explicit worker/runtime integration. Start with
+create/unlock, search, details, update/save and lock; extend commands incrementally.
+Route sync and mutations through the same authoritative writer. Implement platform
+request/reply abstractions, protocol errors and shutdown/cancellation semantics.
+
+**Acceptance:** transport-free tests prove malformed/oversized input rejection,
+unknown versions/methods, stale-request rejection, lock during unlock/save/search,
+no post-lock secret delivery, failed-save recovery, safe duplicate mutation handling
+and queue saturation without deadlocking lock/shutdown. Existing lossless and merge
+tests pass. A shared fixture corpus describes observable protocol behavior.
+
+## M2 — Prove the minimal native transport and typed Kotlin client
+
+**Prerequisite:** M1 minimal dispatcher. **Owners:** bridge task, then client task.
+
+**Scope:** proposed shell-tier `crates/mykeepass-bridge`, KMP client module and
+native artifact build integration. Keep transport details out of Compose screens.
+
+**Tasks:**
+
+1. Bridge task compares a minimal generated binding surface with alternatives,
+   demonstrates engine create/submit/receive/shutdown on desktop JVM, Android
+   and iOS device/simulator targets, and documents byte ownership and thread use.
+   Prove generated code respects workspace unsafe policy. Stop for a narrowly
+   scoped ADR if no candidate can; do not bypass the lint.
+2. Client task supplies typed suspend functions, event streams and platform
+   handlers from M0 schemas. Map cancellation/errors explicitly. Decode messages
+   off the UI thread and redact diagnostic output. Implement bounded binary
+   transfers with interrupted-transfer cleanup.
+3. Wire Cargo artifacts into Gradle/Xcode with pinned tool versions and a target
+   matrix. Prove native loading from packaged artifacts, not only IDE runs.
+
+**Acceptance:** the same protocol fixtures pass in Rust and Kotlin; actual Rust
+operations run on all three platforms; repeated lifecycle/cancellation tests show
+no leaked handles or stranded waits. Capture bridge/serialization overhead and
+secret-copy limitations. This phase does not require a rich UI.
+
+## M3 — Deliver the shared vertical slice and feasibility decision
+
+**Prerequisite:** M2. **Owner:** shared-UI task; platform smoke tasks may run
+separately after the shared client contract is stable.
+
+**Scope:** proposed `apps/compose/` with shared screens and small platform launchers.
+
+**Tasks:** create/unlock a disposable vault, search/select, edit/save and lock;
+responsive phone/tablet/desktop navigation, keyboard input and basic accessibility.
+Keep authoritative vault state in Rust and clear presentation secrets on lock.
+Use native scoped file access rather than assuming all selected files have paths.
+
+**Acceptance:** desktop, Android and iOS run the same slice against real Rust;
+10,000-entry search stays responsive; lock during in-flight work cannot restore
+secrets; saved files reopen in the existing engine and KeePassXC fixtures remain
+lossless. Report measurements against M0 budgets, including memory and package
+size. A recorded gate decision identifies the bridge choice and any failed target
+or budget before expanding screens. Iced remains the default.
+
+## M4 — Reach desktop feature parity
+
+**Prerequisite:** M3 gate passed. **Owners:** UI-feature task and desktop-adapter
+task, with distinct shared-screen/platform-adapter files.
+
+**Tasks:**
+
+1. Port groups/entries, generators, keyfiles, attachments, history restore,
+   WebDAV settings/status, upgrades and error/retry flows from the parity list.
+2. Integrate tray/window lifecycle, biometric quick-unlock, secure storage,
+   dialogs and ownership-checked timed clipboard clearing. Reuse existing Rust
+   adapters where viable; ensure only one owner for each native resource.
+3. Preserve responsiveness and lock/quit guarantees from the blocking-work audit.
+   Add browser pairing/approval and manifest UI when product Phase 4 is ready;
+   leave its wire protocol/proxy compatible.
+
+**Acceptance:** parity checklist passes on Linux, macOS and Windows with recorded
+native smoke evidence; fault/race regressions cover queued commands, sync commits,
+clipboard expiry and shutdown. Accessibility/keyboard navigation reviewed.
+Memory/startup budgets pass or an explicit architecture revision is required.
+No unsupported hardware-token feature is accidentally reintroduced.
+
+## M5 — Integrate mobile credential providers and lifecycle
+
+**Prerequisite:** M3; can overlap M4 once shared interfaces are stable.
+**Owners:** Android-provider task; iOS-extension task. Shared protocol changes
+return through the contract owner.
+
+**Tasks:**
+
+- Android: autofill and Credential Provider entry points, biometric/Keystore
+  integration, scoped files, cold-start unlock/fill, process death and background
+  sync scheduling. Validate supported OS/API levels and caller/origin checks.
+- iOS: credential-provider extension and independent engine, App Group files,
+  secure-storage access groups, biometric policy and app suspension behavior.
+  Implement and test cross-process write exclusion/conflict handling before
+  allowing app and extension to mutate the same vault. Reuse Rust merge semantics.
+- Both: bound KDF/memory use on representative devices; minimize metadata leakage,
+  secure secret input/reveal and app-switcher handling. Implement passkey provider
+  operations only after product Phase 4's Rust engine support is available.
+
+**Acceptance:** actual OS credential flows succeed on disposable test vaults;
+locked/cold-start and cancelled requests fail safely; process termination cannot
+corrupt accepted saves; concurrent app/extension writers cannot lose changes.
+Passkey tests verify relying-party/caller validation and user approval. Record
+physical-device and simulator/emulator evidence separately; unavailable device
+coverage stays an open release gate. No dependence on a running main app/server.
+
+## M6 — Qualify CI, security and distribution
+
+**Prerequisites:** M4 for desktop qualification, M5 for mobile qualification.
+Build skeleton and dependency inventory can begin after M2.
+**Owners:** release/CI task; security/performance review task.
+
+**Tasks:** extend CI for Kotlin/schema drift, Rust/Kotlin contract fixtures,
+portable boundaries and per-platform native artifacts. Extend vulnerability and
+license inventory to Gradle, bundled JVM and Compose native libraries. Package
+Compose with Rust libraries and the desktop Native Messaging proxy; validate
+architecture selection, signing/notarization and clean installs. Qualify mobile
+signing, extension entitlements and lifecycle within available test environments.
+Review secret buffers, diagnostic redaction, binary limits and capability checks.
+
+**Acceptance:** desktop artifact matrix from the current release plan passes;
+mobile artifacts build and applicable device gates pass before mobile release.
+Record benchmark results against M0 thresholds, compatibility corpus, race tests,
+license output and security findings/remediation. No signing credentials or user
+state enter source/fixtures. Repository "done means" checks still apply; document
+new required Kotlin/native checks and platform-specific verification commands.
+
+## M7 — Cut over and retire duplicated UI code
+
+**Prerequisite:** M6 desktop gates passed and M4 parity signed off in review.
+**Owner:** cutover task.
+
+**Tasks:** switch desktop package entry points to Compose, preserve application ID,
+configuration and vault compatibility, and validate upgrades using disposable
+copies. Keep a documented rollback release path. Update README, screenshots,
+architecture/module map, AGENTS and HANDOFF. Remove Iced-specific code/dependencies
+only after the replacement is qualified; retain reusable native adapters and
+engine/browser modules. Update renderer/dependency guardrails to their final scope.
+
+**Acceptance:** clean install and upgrade scenarios pass on supported desktop
+OSes; release contents include required native libraries/proxy/licenses; no dual
+writers or duplicate tray/clipboard workers. Mobile publishes only after its own
+M5/M6 gates; no publication is authorized by this plan itself.
