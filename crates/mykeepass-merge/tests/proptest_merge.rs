@@ -632,3 +632,97 @@ fn duplicate_uuid_in_input_returns_incompatible_error() {
     let err = merge_databases(&a, &b);
     assert!(matches!(err, Err(MergeError::Incompatible(_))));
 }
+
+#[test]
+fn repeated_merge_after_deleted_parent_fallback_is_idempotent() -> Result<(), MergeError> {
+    let group = |uuid_idx, parent_slot, mtime| GenGroup {
+        uuid_idx,
+        parent_slot,
+        name: "Work".into(),
+        mtime,
+        loc_time: 1,
+    };
+    let entry = |password: &str| GenEntry {
+        uuid_idx: 12,
+        parent_group_slot: 2,
+        title: "GitHub".into(),
+        username: "alice".into(),
+        password: password.into(),
+        notes: String::new(),
+        mtime: 1,
+        loc_time: 17,
+        attachments: Vec::new(),
+        history_passwords: Vec::new(),
+    };
+    let a = GenDbSpec {
+        db_name: "Vault-A".into(),
+        db_name_time: 1,
+        groups: vec![group(2, 0, 1)],
+        entries: vec![entry("AaA0")],
+        tombstones: Vec::new(),
+        orphan_prefix_blob: None,
+    };
+    let b = GenDbSpec {
+        groups: vec![group(2, 1, 1), group(1, 0, 28)],
+        entries: vec![entry("aAAA")],
+        tombstones: vec![GenTombstone {
+            uuid_idx: 2,
+            del_time: 2,
+        }],
+        ..a.clone()
+    };
+    let a = build_database(&a, true);
+    let b = build_database(&b, true);
+    let ab = merge_databases(&a, &b)?;
+    let ba = merge_databases(&b, &a)?;
+    assert_eq!(ba.database.root, ab.database.root);
+    assert_eq!(
+        ab.database
+            .find_entry(fixed_uuid(12))
+            .map(|entry| entry.history.len()),
+        Some(1)
+    );
+    let abb = merge_databases(&ab.database, &b)?;
+    assert_eq!(abb.report, MergeReport::default());
+    assert_eq!(abb.database.root, ab.database.root);
+    let aba = merge_databases(&ab.database, &a)?;
+    assert_eq!(aba.report, MergeReport::default());
+    assert_eq!(aba.database.root, ab.database.root);
+    Ok(())
+}
+
+#[test]
+fn shared_group_with_deleted_parent_keeps_the_same_surviving_ancestor() -> Result<(), MergeError> {
+    let group = |uuid_idx, parent_slot| GenGroup {
+        uuid_idx,
+        parent_slot,
+        name: "Work".into(),
+        mtime: 1,
+        loc_time: 17,
+    };
+    let a = GenDbSpec {
+        db_name: "Vault-A".into(),
+        db_name_time: 1,
+        groups: vec![group(2, 0), group(3, 2)],
+        entries: Vec::new(),
+        tombstones: Vec::new(),
+        orphan_prefix_blob: None,
+    };
+    let b = GenDbSpec {
+        groups: vec![group(1, 0), group(2, 1), group(3, 2)],
+        tombstones: vec![GenTombstone {
+            uuid_idx: 2,
+            del_time: 2,
+        }],
+        ..a.clone()
+    };
+    let a = build_database(&a, true);
+    let b = build_database(&b, true);
+    let ab = merge_databases(&a, &b)?;
+    let ba = merge_databases(&b, &a)?;
+    let abb = merge_databases(&ab.database, &b)?;
+    assert_eq!(ab.database.root, ba.database.root);
+    assert_eq!(abb.report, MergeReport::default());
+    assert_eq!(abb.database.root, ab.database.root);
+    Ok(())
+}

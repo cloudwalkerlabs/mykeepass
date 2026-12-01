@@ -429,6 +429,54 @@ impl VaultService {
         self.save_as(path)
     }
 
+    /// Persists through a host-owned scoped storage capability without assuming
+    /// it has a filesystem path. The callback must atomically replace/create the
+    /// encrypted file and implement its required backup policy. Invoke this on
+    /// the shared [`crate::VaultWorker`], just like local saves and sync commits.
+    /// Dirty state clears only after the callback succeeds; failure retains the
+    /// exact in-memory revision for an explicit retry.
+    ///
+    /// # Errors
+    /// Returns a codec, locked, or callback storage error.
+    pub fn persist_with<F>(&mut self, persist: F) -> Result<u64, VaultError>
+    where
+        F: FnOnce(&[u8]) -> Result<(), VaultError>,
+    {
+        let bytes = Zeroizing::new(self.export_bytes()?);
+        persist(&bytes)?;
+        let unlocked = self.state.as_mut().ok_or(VaultError::Locked)?;
+        unlocked.dirty = false;
+        Ok(unlocked.revision)
+    }
+
+    /// Commits a merged database through scoped storage on the authoritative
+    /// writer. A failed atomic write leaves the original local database and
+    /// revision intact. The capability implements pre-merge backup policy.
+    ///
+    /// # Errors
+    /// Returns a codec/storage error, or `WorkerFailed` at counter exhaustion.
+    pub fn commit_merged_with<F>(
+        &mut self,
+        mut database: Database,
+        persist: F,
+    ) -> Result<u64, VaultError>
+    where
+        F: FnOnce(&[u8]) -> Result<(), VaultError>,
+    {
+        let revision = self
+            .revision()
+            .ok_or(VaultError::Locked)?
+            .checked_add(1)
+            .ok_or(VaultError::WorkerFailed)?;
+        let bytes = Zeroizing::new(self.encrypt_with_active_credentials(&mut database)?);
+        persist(&bytes)?;
+        let unlocked = self.state.as_mut().ok_or(VaultError::Locked)?;
+        unlocked.database = database;
+        unlocked.revision = revision;
+        unlocked.dirty = false;
+        Ok(revision)
+    }
+
     /// Atomically saves the vault to `path` and associates `path` with the vault.
     ///
     /// # Errors

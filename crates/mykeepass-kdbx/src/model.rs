@@ -663,8 +663,10 @@ impl Group {
 /// Plaintext or memory-protected string field value inside an `<Entry>`.
 #[derive(Clone)]
 pub enum EntryValue {
-    /// Unprotected plaintext string.
-    Plain(String),
+    /// XML-unprotected string, still wiped in memory. Imported password or
+    /// private-key fields may lack the XML protection flag; memory hygiene must
+    /// not depend on that flag. Serialization preserves its original value.
+    Plain(Zeroizing<String>),
     /// Protected secret string (encrypted with inner stream cipher in KDBX,
     /// zeroized on drop and redacted in `Debug`).
     Protected(SecretString),
@@ -673,7 +675,7 @@ pub enum EntryValue {
 impl std::fmt::Debug for EntryValue {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Plain(s) => f.debug_tuple("Plain").field(s).finish(),
+            Self::Plain(_) => f.write_str("Plain([REDACTED])"),
             Self::Protected(_) => f.write_str("Protected([REDACTED])"),
         }
     }
@@ -879,7 +881,7 @@ impl Entry {
 
     /// Convenience helper for setting a plaintext field.
     pub fn set_plain_field(&mut self, key: impl Into<String>, value: impl Into<String>) {
-        self.set_field(key, EntryValue::Plain(value.into()));
+        self.set_field(key, EntryValue::Plain(Zeroizing::new(value.into())));
     }
 
     /// Convenience helper for setting a protected (`Protected="True"`) field.

@@ -26,7 +26,8 @@ new ADRs under `docs/adr/`.
    `expect_used`, `panic`, `dbg_macro` denied in workspace crates).
 2. **Two-tier mobile-ready boundary.** Portable Core crates
    (`mykeepass-kdbx`, `mykeepass-passkey`, `mykeepass-merge`,
-   `mykeepass-sync`, `mykeepass-sync-webdav`, `mykeepass-core`) must stay
+   `mykeepass-sync`, `mykeepass-sync-webdav`, `mykeepass-core`,
+   `mykeepass-service`) must stay
    100% pure Rust with **zero C FFI** and **zero desktop dependencies** (no
    `iced`, `ksni`, `tray-icon`, `rfd`, `arboard`, `interprocess`, `keyring`,
    or USB crates). Inject OS capabilities through traits in `mykeepass-core`.

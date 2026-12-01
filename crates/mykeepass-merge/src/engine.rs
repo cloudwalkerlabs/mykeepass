@@ -185,7 +185,7 @@ pub fn execute_merge(
     // 3. Ensure every surviving group parent is alive and acyclic.
     normalize_group_parents(
         root_uuid,
-        &surviving_groups,
+        &mut surviving_groups,
         &mut group_parents,
         &surviving_group_set,
         &local_tree,
@@ -453,15 +453,41 @@ fn merge_group_shells(local: &Group, remote: &Group) -> Group {
 /// parent cycles caused by concurrent opposite moves (e.g. A->B on local and B->A on remote).
 fn normalize_group_parents(
     root_uuid: Uuid,
-    surviving_groups: &BTreeMap<Uuid, Group>,
+    surviving_groups: &mut BTreeMap<Uuid, Group>,
     group_parents: &mut BTreeMap<Uuid, PreferredParent>,
     surviving_set: &BTreeSet<Uuid>,
     local: &FlattenedTree,
     remote: &FlattenedTree,
 ) {
-    // Pass 1: if preferred parent was deleted, fall back to nearest surviving ancestor.
-    for pref in group_parents.values_mut() {
-        if !surviving_set.contains(&pref.parent_uuid) {
+    // Pass 1: compare surviving ancestors, rather than choosing between
+    // deleted parent UUIDs whose ancestry may differ between the input trees.
+    for (&uuid, pref) in group_parents.iter_mut() {
+        if let (Some((lg, Some(lp))), Some((rg, Some(rp)))) =
+            (local.groups.get(&uuid), remote.groups.get(&uuid))
+        {
+            let lp = local.nearest_surviving_ancestor(*lp, surviving_set);
+            let rp = remote.nearest_surviving_ancestor(*rp, surviving_set);
+            let (parent_uuid, source, location_changed, previous_parent_group) =
+                resolve_parent_move(
+                    lp,
+                    lg.times.location_changed,
+                    lg.times.last_modification_time,
+                    lg.previous_parent_group,
+                    rp,
+                    rg.times.location_changed,
+                    rg.times.last_modification_time,
+                    rg.previous_parent_group,
+                );
+            *pref = PreferredParent {
+                parent_uuid,
+                source,
+                location_changed,
+            };
+            if let Some(group) = surviving_groups.get_mut(&uuid) {
+                group.times.location_changed = location_changed;
+                group.previous_parent_group = previous_parent_group;
+            }
+        } else if !surviving_set.contains(&pref.parent_uuid) {
             let tree = match pref.source {
                 ParentSource::Local => local,
                 ParentSource::Remote => remote,
@@ -591,22 +617,22 @@ fn resolve_entries(
             (Some((le, lp)), Some((re, rp))) => {
                 let (mut merged_entry, had_conflict) =
                     merge_two_entries(le, re, unified_pool, history_max_items, history_max_size);
-                let (preferred_parent, source, chosen_loc_time, chosen_prev) = resolve_parent_move(
-                    *lp,
+                // Resolve deleted ancestry on both sides before comparing move
+                // candidates. Choosing a side for an identical deleted UUID
+                // first can pick different surviving ancestors on the next sync,
+                // breaking both commutativity and repeated-merge idempotency.
+                let local_parent = local.nearest_surviving_ancestor(*lp, surviving_groups);
+                let remote_parent = remote.nearest_surviving_ancestor(*rp, surviving_groups);
+                let (parent_uuid, _, chosen_loc_time, chosen_prev) = resolve_parent_move(
+                    local_parent,
                     le.times.location_changed,
                     le.times.last_modification_time,
                     le.previous_parent_group,
-                    *rp,
+                    remote_parent,
                     re.times.location_changed,
                     re.times.last_modification_time,
                     re.previous_parent_group,
                 );
-                let tree = match source {
-                    ParentSource::Local => local,
-                    ParentSource::Remote => remote,
-                };
-                let parent_uuid =
-                    tree.nearest_surviving_ancestor(preferred_parent, surviving_groups);
                 merged_entry.times.location_changed = chosen_loc_time;
                 merged_entry.previous_parent_group = chosen_prev;
 

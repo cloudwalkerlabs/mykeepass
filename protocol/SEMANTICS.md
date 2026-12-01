@@ -131,7 +131,12 @@ to blindly retry. `vault.unlock` is not a retryable mutation.
 Search returns at most 200 metadata rows, never passwords/protected custom values.
 Details include only unprotected notes and unprotected fields; protected fields
 (including protected notes) omit value entirely.
-Only negotiated entry.reveal exposes a requested protected field. Treat **all**
+Passwords are always sensitive even if imported XML omitted its protection flag.
+V1 details treats all `KPEX_PASSKEY_*` fields as protected descriptors, and
+`entry.reveal` rejects that namespace with capabilityMissing: passkey private key
+material never leaves Rust. Protected/password/private-key values cannot influence
+ordinary search results. Only negotiated entry.reveal exposes other requested
+protected fields. Treat **all**
 vault-scoped results as sensitive. Cursor binds session/revision/query/filter/
 group, expires after 30s or mutation/lock, at most 8 live cursors per engine. Reject
 invalid cursors with invalidParams; restart search to obtain consistent results.

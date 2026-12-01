@@ -6,16 +6,28 @@ hard invariants.
 
 ## Current status
 
-- **Compose migration M0 in progress:** [ADR 0007](adr/0007-compose-multiplatform-and-embedded-json-rpc.md)
-  adopts shared Compose Multiplatform screens over an embedded Rust JSON-RPC
-  service. Retain the Rust engine and working Iced app through migration gates.
-  [Migration phases M0–M7](COMPOSE_MIGRATION.md) define agent-sized tasks,
-  dependencies and acceptance criteria. [The initial v1 contract](../protocol/README.md)
-  now freezes the M1 slice, lifecycle/queue/transfer semantics, shared schema
-  fixtures and desktop parity ledger. [Budgets and measured headless Iced
-  diagnostics](../protocol/BUDGETS.md) are committed. Native packaged startup,
-  window/tray memory and package baselines remain open; M0 is not fully accepted.
-  No dispatcher, native bridge or Compose screens are implemented yet.
+- **Compose migration M1 implemented; M0 native baseline still open:**
+  [ADR 0007](adr/0007-compose-multiplatform-and-embedded-json-rpc.md) adopts
+  shared Compose screens over an embedded Rust JSON-RPC service. The portable
+  `mykeepass-service` now implements the frozen M1 slice: strict v1 request DTOs,
+  owned runtime, bounded request/result/event routing, opaque sessions, scoped
+  file grants, keyfile transfers, create/unlock, search/details/reveal,
+  update/autosave/save recovery, idempotency, lock and shutdown barriers.
+  Native cleanup and file access are injected; no desktop dependencies or exports
+  enter the service. Rust-internal sync commits share its authoritative writer.
+  Twenty-five focused tests execute all 23 shared scenarios and cover queue/byte
+  saturation, cancellation, lifecycle races, failed persistence/cleanup recovery,
+  pagination, mutation retention, keyfile use and secret export guards.
+  Merge validation also covers deterministic surviving-ancestor fallback for both
+  entries and groups, with two fixed regressions and 4,096 cases per property.
+  [Implementation and integration notes](../crates/mykeepass-service/README.md)
+  document bounds, host contracts and zeroization limits.
+
+  Iced remains the working application. M2's actual native bridge/Kotlin client
+  and M3's Compose slice are next; no native feasibility/performance gate is
+  claimed. M0's [headless evidence and budgets](../protocol/BUDGETS.md) remain
+  committed, but packaged startup, window/tray memory and package baselines
+  remain open and must finish before M3's performance decision.
 
 - **Completed:**
   - GitHub repository setup (`cloudwalkerlabs/mykeepass`, default branch
@@ -140,7 +152,8 @@ future desktop features. See
 2. **Never bypass `#![forbid(unsafe_code)]`** in workspace crates.
 3. **Protect the two-tier boundary.** Portable Core crates
    (`mykeepass-kdbx`, `mykeepass-passkey`, `mykeepass-merge`,
-   `mykeepass-sync`, `mykeepass-sync-webdav`, `mykeepass-core`) must stay pure
+   `mykeepass-sync`, `mykeepass-sync-webdav`, `mykeepass-core`,
+   `mykeepass-service`) must stay pure
    Rust with zero C FFI and zero desktop-only crates so desktop, iOS and Android
    Compose shells can embed the Rust engine through a small message bridge.
    Native exports stay outside Portable Core.
@@ -168,11 +181,15 @@ Every PR must pass all of the following before merge:
 
 ## What to build next
 
-Review the [M0 contract](../protocol/README.md), then implement
-[M1's transport-free dispatcher](COMPOSE_MIGRATION.md#m1--build-the-portable-rust-dispatcher)
-against the shared fixtures. Also finish the [isolated native Iced baseline](../protocol/BUDGETS.md#open-native-baseline-gate)
-before the M3 performance decision. This explicitly allows M1 after contract merge
-while M0's native measurement gate stays open.
+Start [M2's minimal native transport and typed Kotlin client](COMPOSE_MIGRATION.md#m2--prove-the-minimal-native-transport-and-typed-kotlin-client)
+against `mykeepass-service` and the shared fixtures. Prove lifecycle/JSON/binary
+buffer ownership, main-thread native selection, scoped storage/cleanup and repeated
+cancellation on desktop JVM, Android and iOS. Generated native exports must obey
+`forbid(unsafe_code)`; return through a specific ADR if no candidate can, rather
+than weakening the policy. Do not advertise native clipboard/biometrics or new
+parity methods without extending the frozen contract and testing their owners.
+Also finish the [isolated native Iced baseline](../protocol/BUDGETS.md#open-native-baseline-gate)
+before the M3 performance decision. M1 completion does not close that M0 gate.
 Do not replace the working Iced app or expand Compose screens before M2/M3 prove
 the bridge and shared vertical slice on desktop, Android and iOS.
 

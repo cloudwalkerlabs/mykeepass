@@ -849,6 +849,34 @@
         }
       ],
       "expectation": "Injected FileAccess resolver validates adapter-owned capability; no raw paths enter JSON."
+    },
+    {
+      "name": "private-key-export-denied",
+      "messages": [
+        {
+          "jsonrpc": "2.0",
+          "id": "pk",
+          "method": "entry.reveal",
+          "params": {
+            "session": "synthetic_session_000001",
+            "entryId": "00000000-0000-4000-8000-000000000001",
+            "field": "KPEX_PASSKEY_PRIVATE_KEY_PEM"
+          }
+        },
+        {
+          "jsonrpc": "2.0",
+          "id": "pk",
+          "error": {
+            "code": -32010,
+            "message": "capabilityMissing",
+            "data": {
+              "kind": "capabilityMissing",
+              "retryable": false
+            }
+          }
+        }
+      ],
+      "expectation": "V1 entry.reveal never exports passkey key material; private keys stay Rust-owned even if imported XML omitted the protection flag."
     }
   ],
   "invalidMessages": [

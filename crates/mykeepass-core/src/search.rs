@@ -1,7 +1,9 @@
 //! Fast, relevance-ranked vault search honoring KDBX `EnableSearching` inheritance.
 
 use chrono::Utc;
-use mykeepass_kdbx::{Database, Entry, FIELD_NOTES, FIELD_TITLE, FIELD_URL, FIELD_USERNAME, Group};
+use mykeepass_kdbx::{
+    Database, Entry, FIELD_NOTES, FIELD_PASSWORD, FIELD_TITLE, FIELD_URL, FIELD_USERNAME, Group,
+};
 use uuid::Uuid;
 
 /// Filtering options for [`search_database`].
@@ -218,10 +220,16 @@ fn score_entry(
         return Some(1);
     }
 
-    let title = entry.title().unwrap_or_default().to_lowercase();
-    let username = entry.username().unwrap_or_default().to_lowercase();
-    let url = entry.url().unwrap_or_default().to_lowercase();
-    let notes = entry.notes().unwrap_or_default().to_lowercase();
+    let searchable = |key| {
+        entry
+            .get_field(key)
+            .filter(|value| options.search_protected_fields || !value.is_protected())
+            .map_or_else(String::new, |value| value.expose().to_lowercase())
+    };
+    let title = searchable(FIELD_TITLE);
+    let username = searchable(FIELD_USERNAME);
+    let url = searchable(FIELD_URL);
+    let notes = searchable(FIELD_NOTES);
     let tags = entry.tags.to_lowercase();
 
     let mut total_score = 0u32;
@@ -262,7 +270,13 @@ fn score_entry(
                 ) {
                     continue;
                 }
-                if field.value.is_protected() && !options.search_protected_fields {
+                // Password/private-key values remain sensitive even if an
+                // imported vault did not mark their XML value protected.
+                if !options.search_protected_fields
+                    && (field.value.is_protected()
+                        || field.key == FIELD_PASSWORD
+                        || field.key.starts_with("KPEX_PASSKEY_PRIVATE_"))
+                {
                     continue;
                 }
                 if field.key.to_lowercase().contains(token.as_str())

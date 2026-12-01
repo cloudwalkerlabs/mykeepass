@@ -62,7 +62,8 @@ jobs:
             mykeepass-merge \
             mykeepass-sync \
             mykeepass-sync-webdav \
-            mykeepass-core; do
+            mykeepass-core \
+            mykeepass-service; do
             deps=$(cargo tree -p "$crate" --target all --locked -e normal --prefix none)
             if printf '%s\n' "$deps" | grep -Eq "$forbidden"; then
               echo "Portable Core crate $crate pulled in a forbidden desktop or C FFI dependency:"
