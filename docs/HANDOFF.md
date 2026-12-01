@@ -6,28 +6,48 @@ hard invariants.
 
 ## Current status
 
-- **Compose migration M1 implemented; M0 native baseline still open:**
+- **Compose migration M2 implemented; M0 native baseline still open:**
   [ADR 0007](adr/0007-compose-multiplatform-and-embedded-json-rpc.md) adopts
-  shared Compose screens over an embedded Rust JSON-RPC service. The portable
-  `mykeepass-service` now implements the frozen M1 slice: strict v1 request DTOs,
-  owned runtime, bounded request/result/event routing, opaque sessions, scoped
-  file grants, keyfile transfers, create/unlock, search/details/reveal,
-  update/autosave/save recovery, idempotency, lock and shutdown barriers.
-  Native cleanup and file access are injected; no desktop dependencies or exports
-  enter the service. Rust-internal sync commits share its authoritative writer.
-  Twenty-five focused tests execute all 23 shared scenarios and cover queue/byte
-  saturation, cancellation, lifecycle races, failed persistence/cleanup recovery,
-  pagination, mutation retention, keyfile use and secret export guards.
-  Merge validation also covers deterministic surviving-ancestor fallback for both
-  entries and groups, with two fixed regressions and 4,096 cases per property.
-  [Implementation and integration notes](../crates/mykeepass-service/README.md)
-  document bounds, host contracts and zeroization limits.
+  shared Compose screens over an embedded Rust JSON-RPC service, and
+  [ADR 0008](adr/0008-minimal-audited-ffi-bridge.md) adopts a minimal audited C
+  ABI (`cinterop` for iOS) + JNI (Desktop JVM & Android) bridge in shell-tier
+  `crates/mykeepass-bridge` with a narrowly scoped `unsafe` exception confined
+  to `src/c_abi.rs` and `src/jni_abi.rs` (all Portable Core and existing desktop
+  crates stay strictly `unsafe_code = "forbid"`).
 
-  Iced remains the working application. M2's actual native bridge/Kotlin client
-  and M3's Compose slice are next; no native feasibility/performance gate is
-  claimed. M0's [headless evidence and budgets](../protocol/BUDGETS.md) remain
-  committed, but packaged startup, window/tray memory and package baselines
-  remain open and must finish before M3's performance decision.
+  `mykeepass-service` (M1) now also exposes pure-Rust `receive_blocking()` and
+  `begin_destroy()` wakeups without polling. `crates/mykeepass-bridge` exposes
+  the fixed ~10-function transport behind opaque handle tables with `catch_unwind`
+  guards, deterministic Rust `Zeroizing<Vec<u8>>` buffer erasure on release, and
+  live handle diagnostics (`live_counts`). `kmp/client` supplies the strict
+  Kotlin v1 DTOs, redaction, schema/fixture drift verification, suspending
+  `MyKeePassClient`, event/reconciliation streams, main-thread `PlatformFileHandler`,
+  bounded binary keyfile uploads with automatic `transfer.abort` cleanup, and
+  platform scoped-file adapters (`DesktopScopedFile`, `AndroidScopedFile`,
+  `IosScopedFile`).
+
+  Real-Rust verification passed across all three platforms:
+  - **Desktop JVM (`aarch64-apple-darwin`, release bridge):** 14/14 tests passed,
+    including real KeePassXC v4.1 + XML v2.0 keyfile conformance scenarios,
+    private-key export denial, packaged JAR loading in a fresh child JVM
+    (`client-jvm.jar` 1.3 MiB; `libmykeepass_bridge.dylib` 2.2 MiB), 60-cycle
+    lifecycle/cancellation stress tests with zero leaked handles, and
+    `engine.status` round-trip latency of **0.109 ms median / 0.165 ms p95**
+    (n=200, well below the 10 ms M0 budget).
+  - **Android (`aarch64-linux-android`, `Pixel_8` AVD Android 17):** 5/5
+    connected instrumentation tests passed (`AndroidBridgeSmokeTest` +
+    `ProtocolCodecTest`) over packaged release `libmykeepass_bridge.so` (2.5 MiB;
+    `client.aar` 1.4 MiB) with zero leaked handles.
+  - **iOS (`aarch64-apple-ios` + `aarch64-apple-ios-sim`):** Debug and Release
+    `MyKeePassClient.xcframework` built for Xcode with device and simulator
+    slices, and 5/5 real-Rust `iosSimulatorArm64Test` tests passed over
+    `cinterop` (`IosBridgeSmokeTest` + `ProtocolCodecTest`) with zero leaked
+    handles.
+
+  Iced remains the working default application. M3's shared Compose vertical
+  slice is next, alongside finishing M0's [open isolated native Iced baseline](../protocol/BUDGETS.md#open-native-baseline-gate)
+  before M3's performance gate decision. Physical Android/iOS device coverage
+  remains an open M5/M6 release gate.
 
 - **Completed:**
   - GitHub repository setup (`cloudwalkerlabs/mykeepass`, default branch
@@ -177,21 +197,19 @@ Every PR must pass all of the following before merge:
     `mykeepass-proxy`
 - [ ] `cargo about generate --locked --fail about.hbs -o THIRD_PARTY_LICENSES.html`
 - [ ] `python3 tools/check_protocol.py` (install `protocol/requirements.txt` in a virtual environment)
+- [ ] `./kmp/gradlew -p kmp :client:jvmTest --no-daemon` (Kotlin v1 schema drift, packaged JAR, conformance and stress tests)
 - [ ] Relevant docs (`docs/HANDOFF.md`, `docs/ARCHITECTURE.md`, ADRs) updated
 
 ## What to build next
 
-Start [M2's minimal native transport and typed Kotlin client](COMPOSE_MIGRATION.md#m2--prove-the-minimal-native-transport-and-typed-kotlin-client)
-against `mykeepass-service` and the shared fixtures. Prove lifecycle/JSON/binary
-buffer ownership, main-thread native selection, scoped storage/cleanup and repeated
-cancellation on desktop JVM, Android and iOS. Generated native exports must obey
-`forbid(unsafe_code)`; return through a specific ADR if no candidate can, rather
-than weakening the policy. Do not advertise native clipboard/biometrics or new
-parity methods without extending the frozen contract and testing their owners.
-Also finish the [isolated native Iced baseline](../protocol/BUDGETS.md#open-native-baseline-gate)
-before the M3 performance decision. M1 completion does not close that M0 gate.
-Do not replace the working Iced app or expand Compose screens before M2/M3 prove
-the bridge and shared vertical slice on desktop, Android and iOS.
+Start [M3's shared Compose vertical slice](COMPOSE_MIGRATION.md#m3--deliver-the-shared-vertical-slice-and-feasibility-decision)
+over `kmp/client` (`MyKeePassClient`), and finish the
+[isolated native Iced baseline](../protocol/BUDGETS.md#open-native-baseline-gate)
+before making M3's performance gate decision. M2 completion does not close that
+M0 native baseline gate. Keep Iced as the working default application until M3,
+M4 and M6 qualification gates pass. Do not advertise native clipboard/biometrics
+or new parity methods without extending the frozen v1 contract and testing their
+owners.
 
 [Product Phase 4 — Browser Integration & Passkeys](PLAN.md#phase-4--browser-integration--passkeys)
 can continue for portable protocol/engine work. Coordinate its approval UI with

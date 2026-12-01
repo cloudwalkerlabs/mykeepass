@@ -1,9 +1,11 @@
 # Compose and embedded Rust service migration
 
-Status: M0 contract/parity/budgets committed with measured headless evidence;
-native Iced baseline still open. M1 portable dispatcher implemented and covered by executable fixtures; native
-bridge/Kotlin client and Compose screens remain outstanding.
-Decision: [ADR 0007](adr/0007-compose-multiplatform-and-embedded-json-rpc.md).
+Status: M0 contract/parity/budgets committed with measured headless evidence
+(native Iced baseline still open); M1 portable dispatcher and M2 minimal native
+bridge + typed Kotlin Multiplatform client implemented and verified on Desktop
+JVM, Android emulator and iOS Simulator; M3 Compose vertical slice is next.
+Decisions: [ADR 0007](adr/0007-compose-multiplatform-and-embedded-json-rpc.md),
+[ADR 0008](adr/0008-minimal-audited-ffi-bridge.md).
 
 ## Scope and sequencing
 
@@ -122,8 +124,39 @@ tests pass. A shared fixture corpus describes observable protocol behavior.
 
 **Prerequisite:** M1 minimal dispatcher. **Owners:** bridge task, then client task.
 
-**Scope:** proposed shell-tier `crates/mykeepass-bridge`, KMP client module and
-native artifact build integration. Keep transport details out of Compose screens.
+**Scope:** shell-tier `crates/mykeepass-bridge`, KMP `kmp/client` module and
+Cargo/Gradle/XCFramework build integration. Keep transport details out of Compose screens.
+
+**Progress:** M2 is implemented and verified across Desktop JVM, Android and iOS.
+Empirical testing on Rust 1.100.0 (`edition = "2024"`) confirmed that exporting
+any unmangled native symbol fails under `unsafe_code = "forbid"`; [ADR 0008](adr/0008-minimal-audited-ffi-bridge.md)
+records the bridge comparison and grants a narrowly scoped, CI-enforced
+exception solely for `crates/mykeepass-bridge/src/{c_abi,jni_abi}.rs`, choosing
+a minimal audited C ABI (`cinterop` for iOS) + JNI (JVM/Android) transport with
+opaque handle tables, `catch_unwind` guards and deterministic Rust buffer
+zeroization over UniFFI + Gobley.
+
+- **Desktop JVM (`aarch64-apple-darwin`):** 14/14 tests pass, including build-time
+  `SchemaDriftTest` against `protocol/v1/`, strict positive/negative fixture
+  validation, real KeePassXC v4.1 and XML v2.0 keyfile conformance scenarios,
+  main-thread `PlatformFileHandler`, interrupted binary transfer cleanup,
+  `PackagedArtifactTest` (fresh child JVM loading `META-INF/native/` from
+  `client-jvm.jar`, 1.3 MiB release), 60-cycle lifecycle/cancellation stress
+  tests (`LiveBridgeCounts(0, 0, 0)`), and measured release `engine.status`
+  round-trip latency of **0.109 ms median / 0.165 ms p95** (n=200).
+- **Android (`aarch64-linux-android`):** `client.aar` (1.4 MiB release) packages
+  `jni/arm64-v8a/libmykeepass_bridge.so` (2.5 MiB); 5/5 connected
+  instrumentation tests pass on `Pixel_8` AVD (Android 17) with real KDBX 4.1
+  create/unlock/lock/shutdown and zero leaked handles.
+- **iOS (`aarch64-apple-ios` + `aarch64-apple-ios-sim`):** Debug and Release
+  `MyKeePassClient.xcframework` assemble cleanly for Xcode; 5/5 real-Rust
+  `iosSimulatorArm64Test` tests pass on iOS Simulator over `cinterop` with zero
+  leaked handles.
+- **Remaining caveats:** managed JVM/Kotlin/Native `String`/`ByteArray` copies
+  retain ADR 0007 zeroization limits (temporary Kotlin `ByteArray` buffers are
+  wiped where feasible); physical Android/iOS device verification remains an
+  open M5/M6 release gate; M0's isolated native Iced baseline remains an open
+  prerequisite for M3's performance gate decision.
 
 **Tasks:**
 
