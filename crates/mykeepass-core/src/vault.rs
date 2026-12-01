@@ -449,6 +449,34 @@ impl VaultService {
         Ok(unlocked.revision)
     }
 
+    /// Commits a merged database through scoped storage on the authoritative
+    /// writer. A failed atomic write leaves the original local database and
+    /// revision intact. The capability implements pre-merge backup policy.
+    ///
+    /// # Errors
+    /// Returns a codec/storage error, or `WorkerFailed` at counter exhaustion.
+    pub fn commit_merged_with<F>(
+        &mut self,
+        mut database: Database,
+        persist: F,
+    ) -> Result<u64, VaultError>
+    where
+        F: FnOnce(&[u8]) -> Result<(), VaultError>,
+    {
+        let revision = self
+            .revision()
+            .ok_or(VaultError::Locked)?
+            .checked_add(1)
+            .ok_or(VaultError::WorkerFailed)?;
+        let bytes = Zeroizing::new(self.encrypt_with_active_credentials(&mut database)?);
+        persist(&bytes)?;
+        let unlocked = self.state.as_mut().ok_or(VaultError::Locked)?;
+        unlocked.database = database;
+        unlocked.revision = revision;
+        unlocked.dirty = false;
+        Ok(revision)
+    }
+
     /// Atomically saves the vault to `path` and associates `path` with the vault.
     ///
     /// # Errors

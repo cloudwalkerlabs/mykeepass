@@ -18,7 +18,7 @@ pub enum WriteMode {
 
 /// A retained scoped vault file, implemented by the platform host.
 ///
-/// Calls run on the serialized blocking vault worker. CreateNew MUST fail if a
+/// Calls run on the serialized blocking vault worker. `CreateNew` MUST fail if a
 /// file exists, including races; Replace MUST atomically persist the complete
 /// encrypted file and apply the host's backup policy. Read and write permission
 /// must be authorized by the native selection. Drop must release scoped access

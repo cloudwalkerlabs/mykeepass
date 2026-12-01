@@ -275,6 +275,13 @@ pub(crate) fn is_control(bytes: &[u8]) -> bool {
     })
 }
 
+/// Header identity is reserved at synchronous submission, so duplicate active
+/// IDs cannot race an earlier response's reception before full worker decoding.
+pub(crate) fn header(bytes: &[u8]) -> Option<Text<1, 128>> {
+    let envelope: Envelope<'_> = serde_json::from_slice(bytes).ok()?;
+    (envelope.jsonrpc.0 == "2.0").then_some(envelope.id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -401,11 +408,4 @@ mod tests {
         assert!(serde_json::from_value::<Text<0, 1>>(json!("é")).is_ok());
         Ok(())
     }
-}
-
-/// Header identity is reserved at synchronous submission, so duplicate active
-/// IDs cannot race an earlier response's reception before full worker decoding.
-pub(crate) fn header(bytes: &[u8]) -> Option<Text<1, 128>> {
-    let envelope: Envelope<'_> = serde_json::from_slice(bytes).ok()?;
-    (envelope.jsonrpc.0 == "2.0").then_some(envelope.id)
 }

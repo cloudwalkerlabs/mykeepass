@@ -10,7 +10,7 @@ pub mod model;
 pub mod wire;
 
 mod engine;
-pub use engine::{Engine, Message, Submit};
+pub use engine::{Engine, Message, Submit, SyncCommitError};
 
 mod binary;
 mod domain;

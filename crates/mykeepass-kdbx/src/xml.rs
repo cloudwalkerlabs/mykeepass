@@ -851,7 +851,7 @@ fn decode_entry(el: XmlElement) -> Result<Entry, KdbxError> {
 
 fn decode_entry_string(el: XmlElement) -> EntryString {
     let mut key = String::new();
-    let mut value = EntryValue::Plain(String::new());
+    let mut value = EntryValue::Plain(Zeroizing::new(String::new()));
     let mut extra_attributes = Vec::new();
 
     for node in el.children {
@@ -869,7 +869,7 @@ fn decode_entry_string(el: XmlElement) -> EntryString {
                 if let Some(secret) = child.protected_value {
                     value = EntryValue::Protected(secret);
                 } else {
-                    value = EntryValue::Plain(collect_text(&child));
+                    value = EntryValue::Plain(Zeroizing::new(collect_text(&child)));
                 }
             }
             _ => {}

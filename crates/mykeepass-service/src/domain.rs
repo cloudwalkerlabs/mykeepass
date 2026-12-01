@@ -1,7 +1,10 @@
 //! Serialized vault jobs. KDFs, codecs, persistence and projections only run on
-//! VaultWorker. Controls and native replies never wait inside this module.
+//! `VaultWorker`. Controls and native replies never wait inside this module.
 use crate::{
-    model::*,
+    model::{
+        Command, Credentials, EngineStatus, EntriesSearch, EntriesSearchFilter, EntryDetails,
+        EntryReveal,
+    },
     platform::{ScopedFile, WriteMode},
     response::{Body, Json},
 };
@@ -163,103 +166,135 @@ impl Work {
                 Ok(self.saved(vault, WriteMode::Replace))
             }
             Command::VaultSnapshot(_) => Ok(Body::result(json!({}))),
-            Command::EntriesSearch(p) => {
-                if self
-                    .search_revision
-                    .is_some_and(|r| Some(r) != vault.revision())
-                {
-                    return Ok(Body::failure(-32602, "invalidParams"));
-                }
-                let options = SearchOptions {
-                    scope_group: if p.filter == EntriesSearchFilter::RecycleBin {
-                        Some(vault.database()?.meta.recycle_bin_uuid)
-                    } else {
-                        p.group_id
-                            .as_ref()
-                            .and_then(|g| uuid::Uuid::parse_str(&g.0.0).ok())
-                    },
-                    include_recycle_bin: p.filter == EntriesSearchFilter::RecycleBin,
-                    only_passkeys: p.filter == EntriesSearchFilter::Passkeys,
-                    only_with_attachments: p.filter == EntriesSearchFilter::Attachments,
-                    ..SearchOptions::default()
-                };
-                if let Some(group) = options.scope_group
-                    && vault.database()?.find_group(group).is_none()
-                {
-                    return Ok(Body::failure(-32602, "invalidParams"));
-                }
-                let hits = vault.search(&p.query.0, &options)?;
-                if self.offset > hits.len() {
-                    return Ok(Body::failure(-32602, "invalidParams"));
-                }
-                let end = (self.offset + p.limit.0 as usize).min(hits.len());
-                let mut rows = Vec::new();
-                for hit in &hits[self.offset..end] {
-                    let entry = vault
-                        .database()?
-                        .find_entry(hit.entry_uuid)
-                        .ok_or(VaultError::WorkerFailed)?;
-                    rows.push(summary(entry, hit.group_uuid)?);
-                }
-                if end < hits.len() {
-                    *next_offset = Some(end);
-                }
-                Ok(Body::result(
-                    json!({"context":context(&self.session,vault.revision().unwrap_or_default()),"entries":rows,"nextCursor":null}),
-                ))
-            }
-            Command::EntryDetails(p) => {
-                let id =
-                    uuid::Uuid::parse_str(&p.entry_id.0.0).map_err(|_| VaultError::WorkerFailed)?;
-                let db = vault.database()?;
-                let Some((entry, group)) = find_entry(&db.root, id) else {
-                    return Ok(Body::failure(-32602, "invalidParams"));
-                };
-                let mut detail = Json(json!({"summary":summary(entry,group)?,"fields":[]}));
-                if let Some(notes) = plain(entry, FIELD_NOTES) {
-                    check(notes, 65_536)?;
-                    detail.0["notes"] = json!(notes);
-                }
-                if entry.strings.len() > 200 {
-                    return Ok(Body::failure(-32603, "internal"));
-                }
-                let mut fields = Vec::new();
-                for field in &entry.strings {
-                    if field.key == FIELD_NOTES && !field.value.is_protected() {
-                        continue;
-                    }
-                    check(&field.key, 128)?;
-                    let mut item = json!({"name":field.key,"protected":field.value.is_protected()});
-                    if !field.value.is_protected() {
-                        check(field.value.expose(), 4096)?;
-                        item["value"] = json!(field.value.expose());
-                    }
-                    fields.push(item);
-                }
-                detail.0["fields"] = Value::Array(fields);
-                let mut result = Json(
-                    json!({"context":context(&self.session,vault.revision().unwrap_or_default())}),
-                );
-                result.0["entry"] = std::mem::take(&mut detail.0);
-                Ok(Body::result(std::mem::take(&mut result.0)))
-            }
-            Command::EntryReveal(p) => {
-                let id =
-                    uuid::Uuid::parse_str(&p.entry_id.0.0).map_err(|_| VaultError::WorkerFailed)?;
-                let Some(value) = vault
-                    .database()?
-                    .find_entry(id)
-                    .and_then(|e| e.get_field(&p.field.0))
-                else {
-                    return Ok(Body::failure(-32602, "invalidParams"));
-                };
-                check(value.expose(), 65_536)?;
-                Ok(Body::result(
-                    json!({"context":context(&self.session,vault.revision().unwrap_or_default()),"value":value.expose()}),
-                ))
-            }
+            Command::EntriesSearch(p) => self.search(vault, &p, next_offset),
+            Command::EntryDetails(p) => self.details(vault, &p),
+            Command::EntryReveal(p) => self.reveal(vault, &p),
             _ => Ok(Body::failure(-32601, "unknownMethod")),
         }
+    }
+    fn search(
+        &self,
+        vault: &VaultService,
+        p: &EntriesSearch,
+        next_offset: &mut Option<usize>,
+    ) -> Result<Body, VaultError> {
+        if self
+            .search_revision
+            .is_some_and(|r| Some(r) != vault.revision())
+        {
+            return Ok(Body::failure(-32602, "invalidParams"));
+        }
+        let options = SearchOptions {
+            scope_group: if p.filter == EntriesSearchFilter::RecycleBin {
+                Some(vault.database()?.meta.recycle_bin_uuid)
+            } else {
+                p.group_id
+                    .as_ref()
+                    .and_then(|g| uuid::Uuid::parse_str(&g.0.0).ok())
+            },
+            include_recycle_bin: p.filter == EntriesSearchFilter::RecycleBin,
+            only_passkeys: p.filter == EntriesSearchFilter::Passkeys,
+            only_with_attachments: p.filter == EntriesSearchFilter::Attachments,
+            ..SearchOptions::default()
+        };
+        if let Some(group) = options.scope_group
+            && vault.database()?.find_group(group).is_none()
+        {
+            return Ok(Body::failure(-32602, "invalidParams"));
+        }
+        let hits = Hits(vault.search(&p.query.0, &options)?);
+        if self.offset > hits.0.len() {
+            return Ok(Body::failure(-32602, "invalidParams"));
+        }
+        let end = (self.offset + usize::try_from(p.limit.0).unwrap_or_default()).min(hits.0.len());
+        let mut rows = Json(json!([]));
+        let mut bytes = 0;
+        for hit in &hits.0[self.offset..end] {
+            let entry = vault
+                .database()?
+                .find_entry(hit.entry_uuid)
+                .ok_or(VaultError::WorkerFailed)?;
+            let mut row = Json(summary(entry, hit.group_uuid)?);
+            let size = crate::response::encoded_len(&row.0) + 1;
+            if bytes + size > 262_144 - 4096 {
+                break;
+            }
+            bytes += size;
+            if let Some(rows) = rows.0.as_array_mut() {
+                rows.push(std::mem::take(&mut row.0));
+            }
+        }
+        let end = self.offset + rows.0.as_array().map_or(0, Vec::len);
+        if end < hits.0.len() {
+            *next_offset = Some(end);
+        }
+        let mut result = Json(
+            json!({"context":context(&self.session,vault.revision().unwrap_or_default()),"nextCursor":null}),
+        );
+        result.0["entries"] = std::mem::take(&mut rows.0);
+        Ok(Body::result(std::mem::take(&mut result.0)))
+    }
+
+    fn details(&self, vault: &VaultService, p: &EntryDetails) -> Result<Body, VaultError> {
+        let id = uuid::Uuid::parse_str(&p.entry_id.0.0).map_err(|_| VaultError::WorkerFailed)?;
+        let db = vault.database()?;
+        let Some((entry, group)) = find_entry(&db.root, id) else {
+            return Ok(Body::failure(-32602, "invalidParams"));
+        };
+        let mut detail = Json(json!({"summary":summary(entry,group)?,"fields":[]}));
+        if let Some(notes) = plain(entry, FIELD_NOTES) {
+            check(notes, 65_536)?;
+            detail.0["notes"] = json!(notes);
+        }
+        if entry.strings.len() > 200 {
+            return Ok(Body::failure(-32603, "internal"));
+        }
+        let mut fields = Json(json!([]));
+        for field in &entry.strings {
+            if [FIELD_TITLE, FIELD_USERNAME, FIELD_URL, FIELD_NOTES].contains(&field.key.as_str())
+                && !field.value.is_protected()
+            {
+                continue;
+            }
+            check(&field.key, 128)?;
+            if field.key.is_empty() {
+                return Err(VaultError::WorkerFailed);
+            }
+            let protected = field.value.is_protected()
+                || field.key == FIELD_PASSWORD
+                || field.key.starts_with("KPEX_PASSKEY_");
+            let mut item = json!({"name":field.key,"protected":protected});
+            if !protected {
+                check(field.value.expose(), 4096)?;
+                item["value"] = json!(field.value.expose());
+            }
+            if let Some(fields) = fields.0.as_array_mut() {
+                fields.push(item);
+            }
+        }
+        detail.0["fields"] = std::mem::take(&mut fields.0);
+        let mut result =
+            Json(json!({"context":context(&self.session,vault.revision().unwrap_or_default())}));
+        result.0["entry"] = std::mem::take(&mut detail.0);
+        Ok(Body::result(std::mem::take(&mut result.0)))
+    }
+
+    fn reveal(&self, vault: &VaultService, p: &EntryReveal) -> Result<Body, VaultError> {
+        if p.field.0.starts_with("KPEX_PASSKEY_") {
+            return Ok(Body::failure(-32010, "capabilityMissing"));
+        }
+        let id = uuid::Uuid::parse_str(&p.entry_id.0.0).map_err(|_| VaultError::WorkerFailed)?;
+        let Some(value) = vault
+            .database()?
+            .find_entry(id)
+            .and_then(|e| e.get_field(&p.field.0))
+        else {
+            return Ok(Body::failure(-32602, "invalidParams"));
+        };
+        check(value.expose(), 65_536)?;
+        Ok(Body::result(
+            json!({"context":context(&self.session,vault.revision().unwrap_or_default()),"value":value.expose()}),
+        ))
     }
 }
 fn check(value: &str, max: usize) -> Result<(), VaultError> {
@@ -303,6 +338,19 @@ fn patch_field<const MIN: usize, const MAX: usize>(
             entry.set_protected_field(field, value.0.clone());
         } else {
             entry.set_plain_field(field, value.0.clone());
+        }
+    }
+}
+
+struct Hits(Vec<mykeepass_core::SearchHit>);
+impl Drop for Hits {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        for hit in &mut self.0 {
+            hit.title.zeroize();
+            hit.username.zeroize();
+            hit.url.zeroize();
+            hit.group_path.zeroize();
         }
     }
 }

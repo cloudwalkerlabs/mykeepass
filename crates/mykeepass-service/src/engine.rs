@@ -1,7 +1,10 @@
 use crate::{
     binary::{BinaryError, Transfers},
     domain::{self, Done, Work},
-    model::*,
+    model::{
+        Command, EngineNegotiate, FilesSelectMode, FilesSelectPurpose, PlatformReply,
+        PlatformReplyOutcome, TransferBeginDirection, TransferBeginPurpose,
+    },
     platform::{EngineConfig, ScopedFile},
     response::{Body, Json, envelope},
     wire::{self, Request, Text},
@@ -15,7 +18,7 @@ use std::{
     thread::JoinHandle,
     time::Duration,
 };
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore};
 use zeroize::Zeroizing;
 
 const JSON_BYTES: usize = 262_144;
@@ -126,6 +129,9 @@ impl Lifecycle {
         }
     }
 }
+// Transport negotiation, destruction and barrier scheduling are independent
+// axes of the explicit vault lifecycle enum.
+#[expect(clippy::struct_excessive_bools)]
 #[derive(Default)]
 struct State {
     normal: VecDeque<Job>,
@@ -164,11 +170,10 @@ struct Active {
     slot: Option<Slot>,
     generation: u64,
     mutation: Option<String>,
-    opening: bool,
     write: bool,
     search: Option<[u8; 32]>,
     snapshot: bool,
-    candidate: String,
+    candidate: Option<String>,
     cancelled: bool,
 }
 struct Shared {
@@ -178,6 +183,7 @@ struct Shared {
     vault: VaultWorker,
     config: EngineConfig,
     salt: Zeroizing<[u8; 32]>,
+    sync_gate: Arc<Semaphore>,
 }
 impl Shared {
     fn state(&self) -> MutexGuard<'_, State> {
@@ -206,6 +212,7 @@ impl Engine {
     pub fn with_config(config: EngineConfig) -> std::io::Result<Self> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
+            .max_blocking_threads(2)
             .build()?;
         let mut engine = Self::unstarted(config);
         let shared = Arc::clone(&engine.shared);
@@ -228,6 +235,7 @@ impl Engine {
                 vault: VaultWorker::new(Arc::new(tokio::sync::Mutex::new(VaultService::new()))),
                 config,
                 salt: Zeroizing::new(salt),
+                sync_gate: Arc::new(Semaphore::new(1)),
             }),
             worker: None,
         }
@@ -287,7 +295,7 @@ impl Engine {
     /// operation. The engine mints the token; arbitrary JSON never grants access.
     /// No file I/O or callback is performed here.
     /// # Errors
-    /// Returns FileError for expired/revoked operations or exhausted grant slots.
+    /// Returns `FileError` for expired/revoked operations or exhausted grant slots.
     pub fn register_file(
         &self,
         operation_id: &str,
@@ -327,6 +335,28 @@ impl Engine {
         );
         Ok(id)
     }
+    /// Rust-internal sync commit adapter. Network waits and off-lock merging
+    /// happen before this call; only the final revision-checked atomic commit
+    /// enters the same authoritative writer as edits and lifecycle barriers.
+    /// This is not a new JSON-RPC method or a negotiated sync capability.
+    /// # Errors
+    /// Rejects stale sessions/revisions, concurrent sync commits and failed saves.
+    /// Cancellation before writer admission has no effects; an admitted write
+    /// completes even when its caller is dropped. Reconcile before retrying.
+    pub async fn commit_sync(
+        &self,
+        session: &str,
+        expected_revision: u64,
+        database: mykeepass_kdbx::Database,
+    ) -> Result<u64, SyncCommitError> {
+        commit_sync(
+            Arc::clone(&self.shared),
+            session,
+            expected_revision,
+            database,
+        )
+        .await
+    }
     /// Sequential bounded binary upload. Host bridges call this off the UI
     /// thread; caller retains its bytes and the engine copies into wiping storage.
     /// # Errors
@@ -359,7 +389,7 @@ impl Engine {
                     if reply.generation.is_some_and(|g| g != s.generation) {
                         reply.message = message(
                             reply.slot.id.as_ref().map(|id| id.0.as_str()),
-                            &Body::failure(-32006, "cancelled"),
+                            &Body::failure(-32_006, "cancelled"),
                         );
                     }
                     let lane = usize::from(reply.slot.control);
@@ -393,12 +423,17 @@ impl Drop for Engine {
     }
 }
 pub(crate) fn token(role: &str) -> String {
-    format!("{role}_{}", uuid::Uuid::new_v4().simple())
+    // Two v4 UUIDs provide 244 random bits (one alone has only 122).
+    format!(
+        "{role}_{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    )
 }
 fn message(id: Option<&str>, body: &Body) -> Message {
     let bytes = envelope(id, body);
     if bytes.len() > JSON_BYTES {
-        return Message(envelope(id, &Body::failure(-32603, "internal")));
+        return Message(envelope(id, &Body::failure(-32_603, "internal")));
     }
     Message(bytes)
 }
@@ -434,13 +469,14 @@ fn fingerprint(shared: &Shared, command: &Command) -> [u8; 32] {
 
 async fn run(shared: Arc<Shared>) {
     let mut task: Option<tokio::task::JoinHandle<Completion>> = None;
-    let mut timer = tokio::time::interval(Duration::from_millis(20));
     loop {
         let notified = shared.work.notified();
-        {
+        let deadline = {
             let mut s = shared.state();
             expire(&mut s, shared.now());
-            if s.destroyed && !s.shutdown {
+            // Leave enough sequence space for every accepted control/native
+            // cancellation and the final lock event before exhausting u64.
+            if (s.destroyed || s.sequence >= u64::MAX - 64) && !s.shutdown {
                 revoke(&mut s, true);
             }
             // Control traffic always precedes ordinary admission, even while a
@@ -462,7 +498,8 @@ async fn run(shared: Arc<Shared>) {
             if s.destroyed && task.is_none() && !s.barrier_needed {
                 return;
             }
-        }
+            next_deadline(&s).map(|time| time.saturating_sub(shared.now()))
+        };
         // A rejected queued job may leave another ready to admit; never wait
         // for a notification after already consuming that work notification.
         if task.is_none() && !shared.state().pending.is_empty() {
@@ -470,14 +507,14 @@ async fn run(shared: Arc<Shared>) {
         }
         tokio::select! {
             biased;
-            _=notified=>{},
+            ()=notified=>{},
             result=async {match task.as_mut(){Some(t)=>t.await,None=>std::future::pending().await}}=>{
                 task=None;
                 let mut s=shared.state();
                 complete(&mut s,result.unwrap_or(Completion::Failed),shared.now());
                 shared.ready.notify_one();
             },
-            _=timer.tick()=>{},
+            ()=async {match deadline{Some(delay)=>tokio::time::sleep(delay).await,None=>std::future::pending().await}}=>{},
         }
     }
 }
@@ -490,7 +527,7 @@ fn ingest(shared: &Shared, s: &mut State, job: Job) {
         generation,
     } = job;
     if duplicate {
-        fail(s, slot, -32600, "invalidRequest");
+        fail(s, slot, -32_600, "invalidRequest");
         return;
     }
     let request = match wire::parse(&bytes) {
@@ -498,10 +535,10 @@ fn ingest(shared: &Shared, s: &mut State, job: Job) {
         Err(failure) => {
             // IDs are trustworthy only after complete envelope validation.
             let mut slot = slot;
-            if failure.id.is_none() {
-                if let Some(id) = slot.id.take() {
-                    s.ids.remove(&id);
-                }
+            if failure.id.is_none()
+                && let Some(id) = slot.id.take()
+            {
+                s.ids.remove(&id);
             }
             fail(s, slot, failure.code, failure.kind);
             return;
@@ -517,58 +554,21 @@ fn ingest(shared: &Shared, s: &mut State, job: Job) {
                     | Command::VaultLock(_)
             ))
     {
-        fail(s, slot, -32006, "cancelled");
+        fail(s, slot, -32_006, "cancelled");
         return;
     }
     if let Some(id) = &slot.id {
         s.ids.insert(id.clone(), Phase::Admitted);
     }
     match request.command {
-        Command::EngineNegotiate(p) => {
-            if s.negotiated {
-                fail(s, slot, -32600, "invalidRequest");
-                return;
-            }
-            if !p.versions.0.iter().any(|v| v.0 == 1) {
-                fail(s, slot, -32001, "unsupportedVersion");
-                return;
-            }
-            s.negotiated = true;
-            s.capabilities = p
-                .capabilities
-                .0
-                .iter()
-                .map(|c| c.0.as_str())
-                .filter(|c| {
-                    [
-                        "engine",
-                        "vault.basic",
-                        "entry.reveal",
-                        "platform.files",
-                        "transfer.binary",
-                    ]
-                    .contains(c)
-                })
-                .map(str::to_owned)
-                .collect();
-            s.capabilities.sort();
-            s.capabilities.dedup();
-            finish(
-                s,
-                slot,
-                &Body::result(
-                    json!({"version":1,"capabilities":s.capabilities,"limits":{"jsonBytes":262144,"normalRequests":32,"controlRequests":8,"events":128,"chunkBytes":65536,"transferBytes":33554432}}),
-                ),
-                None,
-            );
-        }
+        Command::EngineNegotiate(p) => negotiate(s, slot, &p),
         Command::EngineStatus(_) => finish(
             s,
             slot,
             &Body::result(
                 json!({"state":s.lifecycle.name(),"session":s.session,"revision":s.revision.map(|r|r.to_string()),"sequence":s.sequence.to_string()}),
             ),
-            None,
+            s.session.as_ref().map(|_| s.generation),
         ),
         Command::EngineCancel(p) => {
             let outcome = cancel(s, &p.request_id);
@@ -584,23 +584,16 @@ fn ingest(shared: &Shared, s: &mut State, job: Job) {
         }
         command => {
             if !s.negotiated {
-                fail(s, slot, -32002, "notNegotiated");
+                fail(s, slot, -32_002, "notNegotiated");
                 return;
             }
-            let capability = match &command {
-                Command::FilesSelect(_) | Command::PlatformReply(_) => "platform.files",
-                Command::TransferBegin(_)
-                | Command::TransferFinish(_)
-                | Command::TransferAbort(_) => "transfer.binary",
-                Command::EntryReveal(_) => "entry.reveal",
-                _ => "vault.basic",
-            };
+            let capability = capability(&command);
             if !s.capabilities.iter().any(|c| c == capability) {
-                fail(s, slot, -32010, "capabilityMissing");
+                fail(s, slot, -32_010, "capabilityMissing");
                 return;
             }
             if generation != s.generation {
-                fail(s, slot, -32006, "cancelled");
+                fail(s, slot, -32_006, "cancelled");
                 return;
             }
             if !matches!(
@@ -610,7 +603,7 @@ fn ingest(shared: &Shared, s: &mut State, job: Job) {
                 s.lifecycle,
                 Lifecycle::Locking | Lifecycle::ShuttingDown | Lifecycle::CleanupFailed
             ) {
-                fail(s, slot, -32003, "staleSession");
+                fail(s, slot, -32_003, "staleSession");
                 return;
             }
             immediate_or_queue(
@@ -654,17 +647,17 @@ fn immediate_or_queue(shared: &Shared, s: &mut State, queued: Queued) {
     if let Some(session) = session_of(&request.command)
         && !valid_session(s, session)
     {
-        fail(s, slot, -32003, "staleSession");
+        fail(s, slot, -32_003, "staleSession");
         return;
     }
     match request.command {
         Command::FilesSelect(p) => {
             if s.operations.len() >= 8 || s.grants.len() + usize::from(s.file.is_some()) >= 8 {
-                fail(s, slot, -32005, "busy");
+                fail(s, slot, -32_005, "busy");
                 return;
             }
             let operation = token("o");
-            let body = json!({"operationId":operation,"session":s.session,"operation":if p.mode==FilesSelectMode::Open{"file.open"}else{"file.create"},"purpose":if p.purpose==FilesSelectPurpose::Vault{"vault"}else{"keyfile"},"deadlineMs":30000});
+            let body = json!({"operationId":operation,"session":s.session,"operation":if p.mode==FilesSelectMode::Open{"file.open"}else{"file.create"},"purpose":if p.purpose==FilesSelectPurpose::Vault{"vault"}else{"keyfile"},"deadlineMs":30_000});
             s.operations.insert(
                 operation.clone(),
                 Operation {
@@ -683,25 +676,26 @@ fn immediate_or_queue(shared: &Shared, s: &mut State, queued: Queued) {
                 Some(operation),
             );
         }
-        Command::PlatformReply(p) => platform_reply(s, slot, p, shared.now()),
+        Command::PlatformReply(p) => platform_reply(s, slot, &p, shared.now()),
         Command::TransferBegin(p) => {
             if p.purpose != TransferBeginPurpose::Keyfile
                 || p.direction != TransferBeginDirection::Upload
             {
-                fail(s, slot, -32010, "capabilityMissing");
+                fail(s, slot, -32_010, "capabilityMissing");
                 return;
             }
-            match s
-                .transfers
-                .begin(generation, p.bytes.0 as usize, shared.now())
-            {
+            match s.transfers.begin(
+                generation,
+                usize::try_from(p.bytes.0).unwrap_or_default(),
+                shared.now(),
+            ) {
                 Ok(id) => finish(
                     s,
                     slot,
-                    &Body::result(json!({"transferId":id,"chunkBytes":65536})),
+                    &Body::result(json!({"transferId":id,"chunkBytes":65_536})),
                     Some(generation),
                 ),
-                Err(_) => fail(s, slot, -32005, "busy"),
+                Err(_) => fail(s, slot, -32_005, "busy"),
             }
         }
         Command::TransferFinish(p) => {
@@ -715,40 +709,20 @@ fn immediate_or_queue(shared: &Shared, s: &mut State, queued: Queued) {
                     &Body::result(json!({"transferId":p.transfer_id.0.0,"bytes":bytes})),
                     Some(generation),
                 ),
-                Err(_) => fail(s, slot, -32013, "transferInvalid"),
+                Err(_) => fail(s, slot, -32_013, "transferInvalid"),
             }
         }
         Command::TransferAbort(p) => {
             s.transfers.0.remove(&p.transfer_id.0.0);
             finish(s, slot, &Body::result(json!({"aborted":true})), None);
         }
-        Command::MutationStatus(p) => {
-            let mut result = Json(json!({"state":"unknown"}));
-            if let Some(record) = s.mutations.get(&p.mutation_id.0.0) {
-                result.0["state"] = json!(if record.body.is_some() {
-                    "completed"
-                } else {
-                    "pending"
-                });
-                if let Some(body) = &record.body {
-                    if let Ok(value) = serde_json::from_slice(&body.bytes) {
-                        result.0[if body.error { "error" } else { "receipt" }] = value;
-                    }
-                }
-            }
-            finish(
-                s,
-                slot,
-                &Body::result(std::mem::take(&mut result.0)),
-                Some(generation),
-            );
-        }
+        Command::MutationStatus(p) => mutation_status(s, slot, &p, generation),
         command => {
             if let Some(id) = &slot.id {
                 s.ids.insert(id.clone(), Phase::Queued);
             }
             if s.pending.len() >= 16 {
-                fail(s, slot, -32005, "busy");
+                fail(s, slot, -32_005, "busy");
                 return;
             }
             s.pending.push_back(Queued {
@@ -762,7 +736,7 @@ fn immediate_or_queue(shared: &Shared, s: &mut State, queued: Queued) {
         }
     }
 }
-fn platform_reply(s: &mut State, slot: Slot, p: PlatformReply, now: Duration) {
+fn platform_reply(s: &mut State, slot: Slot, p: &PlatformReply, now: Duration) {
     let id = &p.operation_id.0.0;
     let valid = s
         .operations
@@ -777,7 +751,7 @@ fn platform_reply(s: &mut State, slot: Slot, p: PlatformReply, now: Duration) {
         return;
     }
     let Some(op) = s.operations.remove(id) else {
-        fail(s, slot, -32603, "internal");
+        fail(s, slot, -32_603, "internal");
         return;
     };
     let grant = p
@@ -806,9 +780,9 @@ fn platform_reply(s: &mut State, slot: Slot, p: PlatformReply, now: Duration) {
             s,
             op.parent,
             if p.outcome == PlatformReplyOutcome::Cancelled {
-                -32011
+                -32_011
             } else {
-                -32603
+                -32_603
             },
             if p.outcome == PlatformReplyOutcome::Cancelled {
                 "platformCancelled"
@@ -825,7 +799,7 @@ fn cancel(s: &mut State, target: &Text<1, 128>) -> &'static str {
         .position(|q| q.slot.id.as_ref() == Some(target))
         && let Some(q) = s.pending.remove(index)
     {
-        fail(s, q.slot, -32006, "cancelled");
+        fail(s, q.slot, -32_006, "cancelled");
         return "cancelled";
     }
     for index in 0..2 {
@@ -839,7 +813,7 @@ fn cancel(s: &mut State, target: &Text<1, 128>) -> &'static str {
             .position(|q| q.slot.id.as_ref() == Some(target))
             && let Some(job) = queue.remove(index)
         {
-            fail(s, job.slot, -32006, "cancelled");
+            fail(s, job.slot, -32_006, "cancelled");
             return "cancelled";
         }
     }
@@ -849,7 +823,7 @@ fn cancel(s: &mut State, target: &Text<1, 128>) -> &'static str {
         .find(|(_, op)| op.parent.id.as_ref() == Some(target))
         .map(|(id, _)| id.clone())
     {
-        cancel_operation(s, &id, -32006, "cancelled");
+        cancel_operation(s, &id, -32_006, "cancelled");
         return "admitted";
     }
     if let Some(active) = &mut s.active
@@ -857,7 +831,7 @@ fn cancel(s: &mut State, target: &Text<1, 128>) -> &'static str {
     {
         if !active.write {
             active.cancelled = true;
-            if active.opening {
+            if active.candidate.is_some() {
                 revoke(s, false);
             }
         }
@@ -884,7 +858,7 @@ fn expire(s: &mut State, now: Duration) {
         .map(|(id, _)| id.clone())
         .collect();
     for id in expired {
-        cancel_operation(s, &id, -32006, "cancelled");
+        cancel_operation(s, &id, -32_006, "cancelled");
     }
     s.grants.retain(|_, g| g.expires > now);
     s.cursors.retain(|_, c| c.expires > now);
@@ -892,11 +866,16 @@ fn expire(s: &mut State, now: Duration) {
 }
 fn revoke(s: &mut State, shutdown: bool) {
     if !matches!(s.lifecycle, Lifecycle::Locking | Lifecycle::ShuttingDown) {
-        let Some(generation) = s.generation.checked_add(1) else {
-            s.stopped = true;
-            return;
-        };
-        s.generation = generation;
+        if let Some(generation) = s.generation.checked_add(1) {
+            s.generation = generation;
+        } else {
+            // No wrap or new session at generation exhaustion. Explicitly
+            // revoke the admitted completion, then finish normal shutdown.
+            s.shutdown = true;
+            if let Some(active) = &mut s.active {
+                active.cancelled = true;
+            }
+        }
         if let Some(session) = s.session.take() {
             s.revoked = Some(session);
         }
@@ -914,14 +893,14 @@ fn revoke(s: &mut State, shutdown: bool) {
         });
         s.events.retain(|e| e.generation.is_none());
         while let Some(q) = s.pending.pop_front() {
-            fail(s, q.slot, -32006, "cancelled");
+            fail(s, q.slot, -32_006, "cancelled");
         }
         while let Some(job) = s.normal.pop_front() {
-            fail(s, job.slot, -32006, "cancelled");
+            fail(s, job.slot, -32_006, "cancelled");
         }
         let ops: Vec<_> = s.operations.keys().cloned().collect();
         for id in ops {
-            cancel_operation(s, &id, -32006, "cancelled");
+            cancel_operation(s, &id, -32_006, "cancelled");
         }
         // Revoke undelivered secret buffers immediately; receive also checks the
         // generation under this same mutex at the actual delivery boundary.
@@ -929,7 +908,7 @@ fn revoke(s: &mut State, shutdown: bool) {
             if reply.generation.is_some() {
                 reply.message = message(
                     reply.slot.id.as_ref().map(|id| id.0.as_str()),
-                    &Body::failure(-32006, "cancelled"),
+                    &Body::failure(-32_006, "cancelled"),
                 );
                 reply.generation = None;
             }
@@ -952,6 +931,7 @@ fn emit(
     generation: Option<u64>,
     operation: Option<String>,
 ) {
+    let mut payload = Json(payload);
     let Some(next) = s.sequence.checked_add(1) else {
         s.stopped = true;
         return;
@@ -978,9 +958,9 @@ fn emit(
             reconcile: true,
         });
     } else {
-        let value = Json(
-            json!({"jsonrpc":"2.0","method":method,"params":{"sequence":next.to_string(),"payload":payload}}),
-        );
+        let mut value =
+            Json(json!({"jsonrpc":"2.0","method":method,"params":{"sequence":next.to_string()}}));
+        value.0["params"]["payload"] = std::mem::take(&mut payload.0);
         s.events.push_back(Event {
             message: Message(Zeroizing::new(value.0.to_string().into_bytes())),
             generation,
@@ -989,7 +969,7 @@ fn emit(
         });
     }
     for id in lost {
-        cancel_operation(s, &id, -32006, "cancelled");
+        cancel_operation(s, &id, -32_006, "cancelled");
     }
 }
 
@@ -1007,108 +987,48 @@ fn start_domain(
     mut q: Queued,
 ) -> Option<tokio::task::JoinHandle<Completion>> {
     if q.generation != s.generation {
-        fail(s, q.slot, -32006, "cancelled");
+        fail(s, q.slot, -32_006, "cancelled");
         return None;
     }
     if let Some(session) = session_of(&q.request.command)
         && !valid_session(s, session)
     {
-        fail(s, q.slot, -32003, "staleSession");
+        fail(s, q.slot, -32_003, "staleSession");
         return None;
     }
     let mutation = mutation_of(&q.request.command).map(|(id, create)| (id.to_owned(), create));
     let signature = fingerprint(shared, &q.request.command);
-    if let Some((id, _)) = &mutation {
-        if let Some(record) = s.mutations.get(id) {
-            let body = if record.expired {
-                Body::failure(-32009, "outcomeExpired")
-            } else if record.fingerprint != signature {
-                Body::failure(-32008, "idempotencyConflict")
-            } else {
-                record
-                    .body
-                    .clone()
-                    .unwrap_or_else(|| Body::failure(-32005, "busy"))
-            };
-            finish(s, q.slot, &body, (!record.expired).then_some(q.generation));
-            return None;
-        }
-        if s.mutations.len() >= 256 {
-            fail(s, q.slot, -32005, "busy");
-            return None;
-        }
+    if let Some(body) = mutation_replay(s, mutation.as_ref(), signature) {
+        finish(s, q.slot, &body, Some(q.generation));
+        return None;
     }
     let opening = matches!(
         q.request.command,
         Command::VaultCreate(_) | Command::VaultUnlock(_)
     );
     if opening && s.lifecycle != Lifecycle::Locked {
-        fail(s, q.slot, -32005, "busy");
+        fail(s, q.slot, -32_005, "busy");
         return None;
     }
     if !opening && s.lifecycle != Lifecycle::Unlocked {
-        fail(s, q.slot, -32003, "staleSession");
+        fail(s, q.slot, -32_003, "staleSession");
         return None;
     }
-    let mut keyfile = None;
-    if opening {
-        let (handle, credentials, create) = match &q.request.command {
-            Command::VaultCreate(p) => (&p.file_handle, &p.credentials, true),
-            Command::VaultUnlock(p) => (&p.file_handle, &p.credentials, false),
-            _ => return None,
-        };
-        let valid = s.grants.get(&handle.0.0).is_some_and(|g| {
-            g.selected
-                && g.generation == s.generation
-                && g.expires > shared.now()
-                && g.vault
-                && g.create == create
-        });
-        if !valid {
-            fail(s, q.slot, -32602, "invalidParams");
+    let keyfile = match claim_file(shared, s, &q.request.command) {
+        Ok(bytes) => bytes,
+        Err((code, kind)) => {
+            fail(s, q.slot, code, kind);
             return None;
         }
-        if let Some(transfer) = &credentials.keyfile_transfer {
-            match s
-                .transfers
-                .consume(&transfer.0.0, s.generation, shared.now())
-            {
-                Ok(bytes) => keyfile = Some(bytes),
-                Err(_) => {
-                    fail(s, q.slot, -32013, "transferInvalid");
-                    return None;
-                }
-            }
-        }
-        if let Some(grant) = s.grants.remove(&handle.0.0) {
-            s.file = Some(grant.file);
-        }
-    }
-    let mut offset = 0;
-    let mut search = None;
-    let mut search_revision = None;
-    if let Command::EntriesSearch(p) = &mut q.request.command {
-        let cursor = p.cursor.take();
-        let signature = fingerprint(shared, &q.request.command);
-        if let Some(cursor) = cursor {
-            let Some(c) = s.cursors.get(&cursor.0.0).filter(|c| {
-                c.generation == s.generation
-                    && Some(c.revision) == s.revision
-                    && c.signature == signature
-                    && c.expires > shared.now()
-            }) else {
-                fail(s, q.slot, -32602, "invalidParams");
-                return None;
-            };
-            offset = c.offset;
-            search_revision = Some(c.revision);
-        }
-        if s.cursors.len() >= 8 {
-            fail(s, q.slot, -32005, "busy");
+    };
+    let (offset, search, search_revision) = match prepare_search(shared, s, &mut q.request.command)
+    {
+        Ok(prepared) => prepared,
+        Err((code, kind)) => {
+            fail(s, q.slot, code, kind);
             return None;
         }
-        search = Some(signature);
-    }
+    };
     if let Some((id, create)) = &mutation {
         s.mutations.insert(
             id.clone(),
@@ -1147,11 +1067,10 @@ fn start_domain(
         slot: Some(q.slot),
         generation: q.generation,
         mutation: mutation.map(|m| m.0),
-        opening,
         write,
         search,
         snapshot,
-        candidate,
+        candidate: opening.then_some(candidate),
         cancelled: false,
     });
     if opening {
@@ -1185,11 +1104,10 @@ fn start_barrier(shared: &Shared, s: &mut State) -> tokio::task::JoinHandle<Comp
         slot: None,
         generation: s.generation,
         mutation: None,
-        opening: false,
         write: true,
         search: None,
         snapshot: false,
-        candidate: String::new(),
+        candidate: None,
         cancelled: false,
     });
     let file = s.file.take();
@@ -1223,7 +1141,7 @@ fn start_barrier(shared: &Shared, s: &mut State) -> tokio::task::JoinHandle<Comp
         match result {
             Ok((true, revision, persisted, dirty)) => Completion::Barrier {
                 body: Body::failure_receipt(
-                    -32007,
+                    -32_007,
                     "saveFailed",
                     Some(domain::receipt(
                         &session,
@@ -1246,7 +1164,7 @@ fn start_barrier(shared: &Shared, s: &mut State) -> tokio::task::JoinHandle<Comp
                     .map_or(true, |r| r.is_err());
                 Completion::Barrier {
                     body: if failed {
-                        Body::failure(-32012, "cleanupFailed")
+                        Body::failure(-32_012, "cleanupFailed")
                     } else {
                         Body::result(json!({}))
                     },
@@ -1267,72 +1185,7 @@ fn complete(s: &mut State, completion: Completion, now: Duration) {
         return;
     };
     match completion {
-        Completion::Domain(mut done) => {
-            let live = active.generation == s.generation && !active.cancelled;
-            // A revoked write may still have persisted; the next barrier reads
-            // the authoritative worker state instead of relying on UI metadata.
-            s.revision = done.revision;
-            s.persisted = done.persisted;
-            s.dirty = done.dirty;
-            s.root = done.root;
-            if active.opening && live {
-                if done.opened {
-                    s.lifecycle = Lifecycle::Unlocked;
-                    s.session = Some(active.candidate);
-                } else {
-                    s.lifecycle = Lifecycle::Locked;
-                    s.file = None;
-                }
-            }
-            if done.changed {
-                s.cursors.clear();
-                if live {
-                    emit(
-                        s,
-                        "vault.changed",
-                        json!({"context":domain::context(s.session.as_deref().unwrap_or_default(),done.revision.unwrap_or_default())}),
-                        Some(s.generation),
-                        None,
-                    );
-                }
-            }
-            if live && active.snapshot {
-                done.body = Body::result(
-                    json!({"context":domain::context(s.session.as_deref().unwrap_or_default(),done.revision.unwrap_or_default()),"persistedRevision":s.persisted.map(|r|r.to_string()),"dirty":s.dirty,"sequence":s.sequence.to_string(),"rootGroupId":s.root}),
-                );
-            }
-            if live && let (Some(signature), Some(offset)) = (active.search, done.next_offset) {
-                let id = token("c");
-                s.cursors.insert(
-                    id.clone(),
-                    Cursor {
-                        generation: s.generation,
-                        revision: done.revision.unwrap_or_default(),
-                        signature,
-                        offset,
-                        expires: now + Duration::from_secs(30),
-                    },
-                );
-                if let Ok(value) = serde_json::from_slice::<Value>(&done.body.bytes) {
-                    let mut value = Json(value);
-                    value.0["nextCursor"] = json!(id);
-                    done.body = Body::result(std::mem::take(&mut value.0));
-                }
-            }
-            if live
-                && let Some(id) = active.mutation
-                && let Some(record) = s.mutations.get_mut(&id)
-            {
-                record.body = Some(done.body.clone());
-            }
-            if let Some(slot) = active.slot {
-                if live {
-                    finish(s, slot, &done.body, Some(active.generation));
-                } else {
-                    fail(s, slot, -32006, "cancelled");
-                }
-            }
-        }
+        Completion::Domain(done) => complete_domain(s, active, done, now),
         Completion::Barrier {
             body,
             save_failed,
@@ -1383,13 +1236,15 @@ fn complete(s: &mut State, completion: Completion, now: Duration) {
         }
         Completion::Failed => {
             if let Some(slot) = active.slot {
-                fail(s, slot, -32603, "internal");
+                fail(s, slot, -32_603, "internal");
             }
+            revoke(s, s.shutdown);
+            s.barrier_needed = false;
             s.lifecycle = Lifecycle::CleanupFailed;
             s.session = None;
             let slots = std::mem::take(&mut s.barriers);
             for (slot, _) in slots {
-                fail(s, slot, -32012, "cleanupFailed");
+                fail(s, slot, -32_012, "cleanupFailed");
             }
         }
     }
@@ -1398,3 +1253,342 @@ fn complete(s: &mut State, completion: Completion, now: Duration) {
 #[cfg(test)]
 #[path = "engine_tests.rs"]
 mod tests;
+
+fn negotiate(s: &mut State, slot: Slot, p: &EngineNegotiate) {
+    if s.negotiated {
+        fail(s, slot, -32_600, "invalidRequest");
+        return;
+    }
+    if !p.versions.0.iter().any(|v| v.0 == 1) {
+        fail(s, slot, -32_001, "unsupportedVersion");
+        return;
+    }
+    s.negotiated = true;
+    s.capabilities = p
+        .capabilities
+        .0
+        .iter()
+        .map(|c| c.0.as_str())
+        .filter(|c| {
+            [
+                "engine",
+                "vault.basic",
+                "entry.reveal",
+                "platform.files",
+                "transfer.binary",
+            ]
+            .contains(c)
+        })
+        .map(str::to_owned)
+        .collect();
+    s.capabilities.sort();
+    s.capabilities.dedup();
+    finish(
+        s,
+        slot,
+        &Body::result(
+            json!({"version":1,"capabilities":s.capabilities,"limits":{"jsonBytes":262_144,"normalRequests":32,"controlRequests":8,"events":128,"chunkBytes":65_536,"transferBytes":33_554_432}}),
+        ),
+        None,
+    );
+}
+
+fn mutation_status(s: &mut State, slot: Slot, p: &crate::model::MutationStatus, generation: u64) {
+    let mut result = Json(json!({"state":"unknown"}));
+    if let Some(record) = s.mutations.get(&p.mutation_id.0.0) {
+        let expired = record
+            .expired
+            .then(|| Body::failure(-32009, "outcomeExpired"));
+        let body = expired.as_ref().or(record.body.as_ref());
+        result.0["state"] = json!(if body.is_some() {
+            "completed"
+        } else {
+            "pending"
+        });
+        if let Some(body) = body
+            && let Ok(value) = serde_json::from_slice(&body.bytes)
+        {
+            result.0[if body.error { "error" } else { "receipt" }] = value;
+        }
+    }
+    finish(
+        s,
+        slot,
+        &Body::result(std::mem::take(&mut result.0)),
+        Some(generation),
+    );
+}
+
+type AdmissionError = (i32, &'static str);
+fn claim_file(
+    shared: &Shared,
+    s: &mut State,
+    command: &Command,
+) -> Result<Option<Zeroizing<Vec<u8>>>, AdmissionError> {
+    let mut keyfile = None;
+    let (handle, credentials, create) = match command {
+        Command::VaultCreate(p) => (&p.file_handle, &p.credentials, true),
+        Command::VaultUnlock(p) => (&p.file_handle, &p.credentials, false),
+        _ => return Ok(None),
+    };
+    let valid = s.grants.get(&handle.0.0).is_some_and(|g| {
+        g.selected
+            && g.generation == s.generation
+            && g.expires > shared.now()
+            && g.vault
+            && g.create == create
+    });
+    if !valid {
+        return Err((-32_602, "invalidParams"));
+    }
+    if let Some(transfer) = &credentials.keyfile_transfer {
+        keyfile = Some(
+            s.transfers
+                .consume(&transfer.0.0, s.generation, shared.now())
+                .map_err(|_| (-32_013, "transferInvalid"))?,
+        );
+    }
+    if let Some(grant) = s.grants.remove(&handle.0.0) {
+        s.file = Some(grant.file);
+    }
+
+    Ok(keyfile)
+}
+
+type PreparedSearch = (usize, Option<[u8; 32]>, Option<u64>);
+fn prepare_search(
+    shared: &Shared,
+    s: &State,
+    command: &mut Command,
+) -> Result<PreparedSearch, AdmissionError> {
+    let mut offset = 0;
+    let mut search = None;
+    let mut search_revision = None;
+    if let Command::EntriesSearch(p) = command {
+        let cursor = p.cursor.take();
+        let limit = p.limit.0;
+        p.limit.0 = 200;
+        let signature = fingerprint(shared, command);
+        if let Command::EntriesSearch(p) = command {
+            p.limit.0 = limit;
+        }
+        if let Some(cursor) = cursor {
+            let Some(c) = s.cursors.get(&cursor.0.0).filter(|c| {
+                c.generation == s.generation
+                    && Some(c.revision) == s.revision
+                    && c.signature == signature
+                    && c.expires > shared.now()
+            }) else {
+                return Err((-32_602, "invalidParams"));
+            };
+            offset = c.offset;
+            search_revision = Some(c.revision);
+        }
+        if s.cursors.len() >= 8 {
+            return Err((-32_005, "busy"));
+        }
+        search = Some(signature);
+    }
+
+    Ok((offset, search, search_revision))
+}
+
+fn complete_domain(s: &mut State, active: Active, mut done: Done, now: Duration) {
+    let live = active.generation == s.generation && !active.cancelled;
+    // A revoked write may still have persisted; the next barrier reads
+    // the authoritative worker state instead of relying on UI metadata.
+    let current = done.revision >= s.revision || active.candidate.is_some();
+    if current {
+        s.revision = done.revision;
+        s.persisted = done.persisted;
+        s.dirty = done.dirty;
+        s.root = done.root;
+    }
+    if active.candidate.is_some() && live {
+        if done.opened {
+            s.lifecycle = Lifecycle::Unlocked;
+            s.session = active.candidate;
+        } else {
+            s.lifecycle = Lifecycle::Locked;
+            s.file = None;
+        }
+    }
+    if done.changed {
+        s.cursors.clear();
+        if live && current {
+            emit(
+                s,
+                "vault.changed",
+                json!({"context":domain::context(s.session.as_deref().unwrap_or_default(),done.revision.unwrap_or_default())}),
+                Some(s.generation),
+                None,
+            );
+        }
+    }
+    if live && !current && !active.write {
+        done.body = Body::failure(-32004, "revisionConflict");
+        done.next_offset = None;
+    }
+    if live && current && active.snapshot {
+        done.body = Body::result(
+            json!({"context":domain::context(s.session.as_deref().unwrap_or_default(),done.revision.unwrap_or_default()),"persistedRevision":s.persisted.map(|r|r.to_string()),"dirty":s.dirty,"sequence":s.sequence.to_string(),"rootGroupId":s.root}),
+        );
+    }
+    if live && let (Some(signature), Some(offset)) = (active.search, done.next_offset) {
+        let id = token("c");
+        s.cursors.insert(
+            id.clone(),
+            Cursor {
+                generation: s.generation,
+                revision: done.revision.unwrap_or_default(),
+                signature,
+                offset,
+                expires: now + Duration::from_secs(30),
+            },
+        );
+        if let Ok(value) = serde_json::from_slice::<Value>(&done.body.bytes) {
+            let mut value = Json(value);
+            value.0["nextCursor"] = json!(id);
+            done.body = Body::result(std::mem::take(&mut value.0));
+        }
+    }
+    if live
+        && let Some(id) = active.mutation
+        && let Some(record) = s.mutations.get_mut(&id)
+    {
+        record.body = Some(done.body.clone());
+    }
+    if let Some(slot) = active.slot {
+        if live {
+            finish(s, slot, &done.body, Some(active.generation));
+        } else {
+            fail(s, slot, -32_006, "cancelled");
+        }
+    }
+}
+
+fn capability(command: &Command) -> &'static str {
+    match command {
+        Command::FilesSelect(_) | Command::PlatformReply(_) => "platform.files",
+        Command::TransferBegin(_) | Command::TransferFinish(_) | Command::TransferAbort(_) => {
+            "transfer.binary"
+        }
+        Command::EntryReveal(_) => "entry.reveal",
+        _ => "vault.basic",
+    }
+}
+
+fn mutation_replay(
+    s: &State,
+    mutation: Option<&(String, bool)>,
+    signature: [u8; 32],
+) -> Option<Body> {
+    let (id, _) = mutation?;
+    if let Some(record) = s.mutations.get(id) {
+        return Some(if record.expired {
+            Body::failure(-32009, "outcomeExpired")
+        } else if record.fingerprint != signature {
+            Body::failure(-32008, "idempotencyConflict")
+        } else {
+            record
+                .body
+                .clone()
+                .unwrap_or_else(|| Body::failure(-32005, "busy"))
+        });
+    }
+    (s.mutations.len() >= 256).then(|| Body::failure(-32005, "busy"))
+}
+
+fn next_deadline(s: &State) -> Option<Duration> {
+    s.operations
+        .values()
+        .map(|o| o.deadline)
+        .chain(s.grants.values().map(|g| g.expires))
+        .chain(s.cursors.values().map(|c| c.expires))
+        .chain(s.transfers.0.values().flat_map(|t| {
+            [
+                t.created + Duration::from_secs(120),
+                t.touched + Duration::from_secs(30),
+            ]
+        }))
+        .min()
+}
+
+/// Sanitized outcome of a Rust-internal serialized sync commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncCommitError {
+    StaleSession,
+    RevisionConflict,
+    Busy,
+    SaveFailed,
+}
+async fn commit_sync(
+    shared: Arc<Shared>,
+    session: &str,
+    expected_revision: u64,
+    database: mykeepass_kdbx::Database,
+) -> Result<u64, SyncCommitError> {
+    let permit = Arc::clone(&shared.sync_gate)
+        .try_acquire_owned()
+        .map_err(|_| SyncCommitError::Busy)?;
+    let generation = {
+        let s = shared.state();
+        if !valid_session(&s, session) || s.sequence >= u64::MAX - 64 {
+            return Err(SyncCommitError::StaleSession);
+        }
+        s.generation
+    };
+    let session = session.to_owned();
+    let owner = Arc::clone(&shared);
+    let result = shared
+        .vault
+        .run(move |vault| {
+            // The permit lives in the admitted blocking closure, even if the
+            // awaiting host task is cancelled. Lock orders behind this exact writer.
+            let _permit = permit;
+            let file = {
+                let s = owner.state();
+                if s.generation != generation || !valid_session(&s, &session) {
+                    return Ok(Err(SyncCommitError::StaleSession));
+                }
+                s.file.clone()
+            };
+            if vault.revision() != Some(expected_revision) {
+                return Ok(Err(SyncCommitError::RevisionConflict));
+            }
+            let Some(file) = file else {
+                return Ok(Err(SyncCommitError::SaveFailed));
+            };
+            let result = vault.commit_merged_with(database, |bytes| {
+                file.write_atomic(bytes, crate::platform::WriteMode::Replace)
+                    .map_err(|_| std::io::Error::other("scoped storage failed").into())
+            });
+            let Ok(revision) = result else {
+                return Ok(Err(SyncCommitError::SaveFailed));
+            };
+            let mut s = owner.state();
+            if s.generation != generation || !valid_session(&s, &session) {
+                return Ok(Err(SyncCommitError::StaleSession));
+            }
+            s.revision = Some(revision);
+            s.persisted = Some(revision);
+            s.dirty = false;
+            s.root = vault.database().ok().map(|d| d.root.uuid.to_string());
+            s.cursors.clear();
+            emit(
+                &mut s,
+                "vault.changed",
+                json!({"context":domain::context(&session,revision)}),
+                Some(generation),
+                None,
+            );
+            owner.ready.notify_one();
+            Ok(Ok(revision))
+        })
+        .await
+        .map_err(|_| SyncCommitError::SaveFailed)?;
+    if shared.state().generation != generation {
+        return Err(SyncCommitError::StaleSession);
+    }
+    result
+}
