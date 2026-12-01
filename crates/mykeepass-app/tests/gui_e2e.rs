@@ -13,7 +13,6 @@ use iced_test::futures::futures::StreamExt;
 use iced_test::runtime::{Action, task};
 use iced_test::selector::{Bounded, Selector};
 use mykeepass_app::{AppDependencies, GeneratorMode, LaunchOptions, Message, MyKeePassApp, view};
-use mykeepass_core::{ChallengeResponseProvider, PlatformError};
 use mykeepass_kdbx::FormatVersion;
 use mykeepass_platform_desktop::{
     AppConfig, AppPaths, MemoryClipboard, MemorySecretStore, ThemePreference,
@@ -25,14 +24,6 @@ use view::ids;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 const PASSWORD: &str = "test-master-password";
-
-struct NoHardware;
-
-impl ChallengeResponseProvider for NoHardware {
-    fn challenge_response(&self, _slot: u8, _challenge: &[u8]) -> Result<[u8; 20], PlatformError> {
-        Err(PlatformError::Unavailable("no test hardware".into()))
-    }
-}
 
 struct Gui {
     app: MyKeePassApp,
@@ -59,9 +50,9 @@ impl Gui {
             paths,
             secret_store: Arc::new(MemorySecretStore::default()),
             biometric_gate: Arc::new(UnavailableBiometricGate),
-            challenge_response: Arc::new(NoHardware),
             clipboard_backend: Arc::new(MemoryClipboard::default()),
             tray: None,
+            system_dark_mode: true,
             use_fast_test_kdf: true,
         };
         let (app, _) = MyKeePassApp::boot(&launch, deps);
@@ -103,7 +94,43 @@ impl Gui {
 
     fn send(&mut self, message: Message) {
         let task = self.app.update(message);
-        assert!(task::into_stream(task).is_none(), "unexpected Iced task");
+        self.finish(task);
+    }
+
+    fn finish(&mut self, task: iced::Task<Message>) {
+        if let Some(mut stream) = task::into_stream(task) {
+            // Drive worker-backed Iced tasks off the caller's runtime (some tests
+            // already run inside Tokio). Keep the runtime alive for sync tasks.
+            let messages = std::thread::spawn(move || {
+                static RUNTIME: std::sync::OnceLock<
+                    Result<tokio::runtime::Runtime, std::io::Error>,
+                > = std::sync::OnceLock::new();
+                let runtime = RUNTIME.get_or_init(tokio::runtime::Runtime::new);
+                assert!(runtime.is_ok(), "could not start test runtime");
+                let Ok(runtime) = runtime else {
+                    return Vec::new();
+                };
+                runtime.block_on(async move {
+                    let mut messages = Vec::new();
+                    while let Some(action) = stream.next().await {
+                        assert!(
+                            matches!(action, Action::Output(_)),
+                            "unexpected Iced action"
+                        );
+                        if let Action::Output(message) = action {
+                            messages.push(message);
+                        }
+                    }
+                    messages
+                })
+            })
+            .join();
+            assert!(messages.is_ok(), "task driver failed");
+            let Ok(messages) = messages else { return };
+            for message in messages {
+                self.send(message);
+            }
+        }
     }
 
     fn click<S>(&mut self, selector: S) -> TestResult
@@ -594,4 +621,122 @@ async fn idle_lock_waits_for_the_shared_vault() -> TestResult {
     gui.send(message);
     assert!(!vault.lock().await.is_unlocked());
     gui.unlock(PASSWORD)
+}
+
+#[test]
+fn unlock_worker_keeps_ui_responsive_and_rejects_duplicates() -> TestResult {
+    let mut gui = Gui::new()?;
+    gui.create("Personal Vault")?;
+    gui.send(Message::LockVault);
+    gui.send(Message::MasterPasswordChanged(PASSWORD.to_owned()));
+    let unlock = gui.app.update(Message::SubmitUnlockOrCreate);
+    assert!(gui.app.unlock_pending());
+    assert!(!gui.app.is_unlocked());
+    gui.send(Message::VaultPathPicked(Some(gui.path("wrong.kdbx"))));
+    gui.send(Message::MasterPasswordChanged("changed mid-flight".into()));
+    assert_eq!(gui.app.unlock.password.as_str(), PASSWORD);
+    assert_eq!(
+        gui.app.unlock.vault_path_input,
+        gui.path("vault.kdbx").display().to_string()
+    );
+    assert!(task::into_stream(gui.app.update(Message::SubmitUnlockOrCreate)).is_none());
+    let now = gui.app.now + Duration::from_secs(1);
+    gui.send(Message::Tick(now));
+    assert_eq!(gui.app.now, now);
+    gui.finish(unlock);
+    assert!(gui.app.is_unlocked(), "{:?}", gui.app.unlock.error);
+    assert!(!gui.app.unlock_pending());
+    Ok(())
+}
+
+#[test]
+fn lock_discards_late_unlock_completion() -> TestResult {
+    let mut gui = Gui::new()?;
+    gui.create("Personal Vault")?;
+    gui.send(Message::LockVault);
+    gui.send(Message::MasterPasswordChanged(PASSWORD.to_owned()));
+    let unlock = gui.app.update(Message::SubmitUnlockOrCreate);
+    assert!(gui.app.unlock_pending());
+    gui.send(Message::LockVault);
+    gui.send(Message::MasterPasswordChanged(PASSWORD.to_owned()));
+    let retry = gui.app.update(Message::SubmitUnlockOrCreate);
+    gui.finish(unlock);
+    assert!(!gui.app.is_unlocked());
+    assert!(!gui.app.vault.try_lock()?.is_unlocked());
+    assert!(
+        gui.app.unlock_pending(),
+        "stale result must not clear the new request"
+    );
+    gui.finish(retry);
+    assert!(gui.app.is_unlocked());
+    Ok(())
+}
+
+#[test]
+fn unlock_worker_failure_allows_retry() -> TestResult {
+    let mut gui = Gui::new()?;
+    gui.create("Personal Vault")?;
+    gui.send(Message::LockVault);
+    gui.send(Message::MasterPasswordChanged("incorrect".to_owned()));
+    gui.send(Message::SubmitUnlockOrCreate);
+    assert!(!gui.app.is_unlocked());
+    assert!(!gui.app.unlock_pending());
+    assert!(gui.app.unlock.error.is_some());
+    gui.unlock(PASSWORD)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn biometric_prompt_waits_on_worker_while_ui_handles_events() -> TestResult {
+    struct WaitingGate {
+        entered: std::sync::mpsc::Sender<std::thread::ThreadId>,
+        release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+    impl mykeepass_core::BiometricGate for WaitingGate {
+        fn is_available(&self) -> bool {
+            true
+        }
+        fn verify(&self, _: &str) -> Result<(), mykeepass_core::PlatformError> {
+            self.entered
+                .send(std::thread::current().id())
+                .map_err(|e| mykeepass_core::PlatformError::Backend(e.to_string()))?;
+            self.release
+                .lock()
+                .map_err(|e| mykeepass_core::PlatformError::Backend(e.to_string()))?
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(|e| mykeepass_core::PlatformError::Backend(e.to_string()))?;
+            Err(mykeepass_core::PlatformError::Cancelled)
+        }
+    }
+    let mut gui = Gui::new()?;
+    let (entered, worker) = std::sync::mpsc::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    gui.app.biometric_gate = Arc::new(WaitingGate {
+        entered,
+        release: std::sync::Mutex::new(wait),
+    });
+    gui.send(Message::UnlockVaultPathChanged(
+        gui.path("unused.kdbx").display().to_string(),
+    ));
+    let ui_thread = std::thread::current().id();
+    let job = gui.app.update(Message::BiometricQuickUnlock);
+    let mut stream = task::into_stream(job).ok_or("missing biometric task")?;
+    let completion = tokio::spawn(async move { stream.next().await });
+    let worker_thread = worker.recv_timeout(Duration::from_secs(5))?;
+    assert_ne!(ui_thread, worker_thread);
+    let now = gui.app.now + Duration::from_secs(1);
+    gui.send(Message::Tick(now));
+    assert_eq!(gui.app.now, now);
+    assert!(gui.app.unlock_pending());
+    release.send(())?;
+    let action = tokio::time::timeout(Duration::from_secs(5), completion)
+        .await??
+        .ok_or("missing completion")?;
+    let Action::Output(message) = action else {
+        return Err("unexpected biometric action".into());
+    };
+    gui.send(message);
+    assert!(!gui.app.unlock_pending());
+    assert!(!gui.app.is_unlocked());
+    assert!(gui.app.unlock.error.is_some());
+    Ok(())
 }

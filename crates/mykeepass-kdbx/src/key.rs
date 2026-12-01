@@ -21,7 +21,7 @@ pub type CompositeKeyMaterial = Zeroizing<[u8; 32]>;
 
 /// Hardware HMAC-SHA1 challenge-response hook for composite key derivation.
 ///
-/// Desktop (`YubiKey` USB) and future mobile (NFC) layers implement this trait
+/// Future desktop (USB) and mobile (NFC) adapters can implement this trait
 /// or bridge `mykeepass_core::ChallengeResponseProvider` into it.
 pub trait ChallengeResponseKey: Send + Sync {
     /// Sends the 32-byte KDF seed (`challenge`) to the configured hardware token

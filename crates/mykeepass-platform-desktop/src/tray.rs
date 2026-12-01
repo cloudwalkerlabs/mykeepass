@@ -105,7 +105,7 @@ pub struct TrayController {
     #[cfg(target_os = "linux")]
     handle: ksni::blocking::Handle<LinuxTray>,
     #[cfg(any(target_os = "macos", target_os = "windows"))]
-    _icon: tray_icon::TrayIcon,
+    icon: tray_icon::TrayIcon,
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     menu_ids: DesktopMenuIds,
 }
@@ -124,10 +124,10 @@ impl TrayController {
     ///
     /// # Errors
     /// Returns [`PlatformError::Backend`] only on unexpected internal decoding errors.
-    pub fn spawn(initial_status: TrayStatus) -> Result<Option<Self>, PlatformError> {
+    pub fn spawn(initial_status: &TrayStatus) -> Result<Option<Self>, PlatformError> {
         #[cfg(target_os = "linux")]
         {
-            spawn_linux_tray(initial_status)
+            spawn_linux_tray(initial_status.clone())
         }
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         {
@@ -141,11 +141,11 @@ impl TrayController {
     }
 
     /// Updates the tray tooltip and enabled menu actions to match vault/sync state.
-    pub fn update_status(&self, status: TrayStatus) {
+    pub fn update_status(&self, status: &TrayStatus) {
         #[cfg(target_os = "linux")]
         {
             let _ = self.handle.update(|tray| {
-                tray.status = status;
+                tray.status = status.clone();
             });
         }
         #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -155,7 +155,7 @@ impl TrayController {
             } else {
                 "MyKeePass — Locked".to_owned()
             };
-            let _ = self._icon.set_tooltip(Some(tooltip));
+            let _ = self.icon.set_tooltip(Some(tooltip));
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
         {
@@ -313,7 +313,9 @@ struct DesktopMenuIds {
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-fn spawn_desktop_tray(initial_status: TrayStatus) -> Result<Option<TrayController>, PlatformError> {
+fn spawn_desktop_tray(
+    initial_status: &TrayStatus,
+) -> Result<Option<TrayController>, PlatformError> {
     use tray_icon::menu::{Menu, MenuItem, PredefinedMenuItem};
     use tray_icon::{Icon, TrayIconBuilder};
 
@@ -365,7 +367,7 @@ fn spawn_desktop_tray(initial_status: TrayStatus) -> Result<Option<TrayControlle
     match builder.build() {
         Ok(tray_icon) => Ok(Some(TrayController {
             rx,
-            _icon: tray_icon,
+            icon: tray_icon,
             menu_ids,
         })),
         Err(err) => {

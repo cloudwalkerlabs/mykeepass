@@ -7,12 +7,16 @@ A cross-platform desktop KeePassXC alternative written in pure Rust (`edition = 
 - **Lossless KDBX 4.0 / 4.1 engine** (+ KDBX 3.1 read) built on pure-Rust RustCrypto primitives, preserving KeePassXC custom metadata, history, tombstones, keyfiles, and file attachments.
 - **Native WebDAV automatic background sync** with deterministic entry-level merging, ETag `If-Match` concurrency control, rolling pre-merge backups, and a modular `RemoteStorage` trait for future remote backends.
 - **Drop-in `keepassxc-browser` integration** via a lightweight Native Messaging proxy (`mykeepass-proxy`) and pure-Rust NaCl `crypto_box` protocol, supporting both logins and **Passkeys / WebAuthn** (`KPEX_PASSKEY_*`).
-- **Lightweight native desktop UI** in [`iced`](https://iced.rs) (`tiny-skia` renderer), with system tray, auto-lock, timed clipboard auto-clear, OS biometric quick-unlock, and YubiKey HMAC-SHA1 challenge-response.
+- **Lightweight native desktop UI** in [`iced`](https://iced.rs) (`tiny-skia` renderer), with system tray, auto-lock, timed clipboard auto-clear, and OS biometric quick-unlock.
 - **Mobile-ready architecture**: Portable Core crates have zero C FFI and zero desktop dependencies so native iOS (SwiftUI) and Android (Jetpack Compose) apps can share the core via `UniFFI`.
 
 ## Status
 
 The KDBX vault engine, WebDAV sync, and desktop interface are implemented. See the [project handoff](docs/HANDOFF.md) for milestone and verification status.
+
+Desktop YubiKey challenge-response support is deferred. Vaults requiring a
+hardware token must be opened with a compatible password manager. The portable
+interfaces remain available for future adapters; see [ADR 0005](docs/adr/0005-defer-desktop-hardware-token-support.md).
 
 ## Desktop screenshots
 

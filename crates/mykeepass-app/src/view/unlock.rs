@@ -1,8 +1,6 @@
 //! Unlock Existing Vault / Create New Vault screen.
 
-use iced::widget::{
-    button, checkbox, column, container, row, rule, scrollable, space, text, text_input,
-};
+use iced::widget::{button, column, container, row, rule, scrollable, space, text, text_input};
 use iced::{Alignment, Element, Length};
 use iced_fonts::lucide;
 
@@ -12,6 +10,7 @@ use crate::theme::{self, Palette};
 
 #[allow(clippy::too_many_lines)]
 pub fn view(app: &MyKeePassApp) -> Element<'_, Message> {
+    let ready = !app.unlock_pending();
     let active_theme = app.theme();
     let palette = Palette::from_theme(&active_theme);
 
@@ -41,7 +40,7 @@ pub fn view(app: &MyKeePassApp) -> Element<'_, Message> {
         .padding([8, 16])
         .width(Length::Fill)
         .style(theme::chip_button(app.unlock.mode == UnlockMode::Unlock))
-        .on_press(Message::SetUnlockMode(UnlockMode::Unlock)),
+        .on_press_maybe(ready.then_some(Message::SetUnlockMode(UnlockMode::Unlock))),
         button(
             row![lucide::plus().size(14), text("Create New Vault").size(14)]
                 .spacing(6)
@@ -50,7 +49,7 @@ pub fn view(app: &MyKeePassApp) -> Element<'_, Message> {
         .padding([8, 16])
         .width(Length::Fill)
         .style(theme::chip_button(app.unlock.mode == UnlockMode::Create))
-        .on_press(Message::SetUnlockMode(UnlockMode::Create)),
+        .on_press_maybe(ready.then_some(Message::SetUnlockMode(UnlockMode::Create))),
     ]
     .spacing(10);
 
@@ -82,7 +81,7 @@ pub fn view(app: &MyKeePassApp) -> Element<'_, Message> {
                 .width(Length::Fill)
                 .padding([6, 10])
                 .style(theme::list_row_button(selected))
-                .on_press(Message::SelectRecentVault(recent.clone())),
+                .on_press_maybe(ready.then_some(Message::SelectRecentVault(recent.clone()))),
             );
         }
         form = form.push(recent_col);
@@ -95,7 +94,7 @@ pub fn view(app: &MyKeePassApp) -> Element<'_, Message> {
                 text("Vault Name").size(12).color(palette.text_muted),
                 text_input("Personal Vault", &app.unlock.new_vault_name)
                     .id(super::ids::UNLOCK_VAULT_NAME)
-                    .on_input(Message::NewVaultNameChanged)
+                    .on_input_maybe(ready.then_some(Message::NewVaultNameChanged))
                     .padding(10)
                     .style(theme::input_style),
             ]
@@ -115,8 +114,8 @@ pub fn view(app: &MyKeePassApp) -> Element<'_, Message> {
             row![
                 text_input("/path/to/vault.kdbx", &app.unlock.vault_path_input)
                     .id(super::ids::UNLOCK_VAULT_PATH)
-                    .on_input(Message::UnlockVaultPathChanged)
-                    .on_submit(Message::SubmitUnlockOrCreate)
+                    .on_input_maybe(ready.then_some(Message::UnlockVaultPathChanged))
+                    .on_submit_maybe(ready.then_some(Message::SubmitUnlockOrCreate))
                     .padding(10)
                     .width(Length::Fill)
                     .style(theme::input_style),
@@ -127,7 +126,7 @@ pub fn view(app: &MyKeePassApp) -> Element<'_, Message> {
                 )
                 .padding([10, 14])
                 .style(theme::secondary_button)
-                .on_press(Message::BrowseVaultPath),
+                .on_press_maybe(ready.then_some(Message::BrowseVaultPath)),
             ]
             .spacing(8),
         ]
@@ -142,8 +141,8 @@ pub fn view(app: &MyKeePassApp) -> Element<'_, Message> {
                 text_input("Enter master password", &app.unlock.password)
                     .secure(!app.unlock.show_password)
                     .id(super::ids::UNLOCK_PASSWORD)
-                    .on_input(Message::MasterPasswordChanged)
-                    .on_submit(Message::SubmitUnlockOrCreate)
+                    .on_input_maybe(ready.then_some(Message::MasterPasswordChanged))
+                    .on_submit_maybe(ready.then_some(Message::SubmitUnlockOrCreate))
                     .padding(10)
                     .width(Length::Fill)
                     .style(theme::input_style),
@@ -154,7 +153,7 @@ pub fn view(app: &MyKeePassApp) -> Element<'_, Message> {
                 })
                 .padding([10, 12])
                 .style(theme::secondary_button)
-                .on_press(Message::ToggleShowMasterPassword),
+                .on_press_maybe(ready.then_some(Message::ToggleShowMasterPassword)),
             ]
             .spacing(8),
         ]
@@ -171,8 +170,8 @@ pub fn view(app: &MyKeePassApp) -> Element<'_, Message> {
                 text_input("Re-enter master password", &app.unlock.confirm_password)
                     .secure(!app.unlock.show_password)
                     .id(super::ids::UNLOCK_CONFIRM_PASSWORD)
-                    .on_input(Message::ConfirmPasswordChanged)
-                    .on_submit(Message::SubmitUnlockOrCreate)
+                    .on_input_maybe(ready.then_some(Message::ConfirmPasswordChanged))
+                    .on_submit_maybe(ready.then_some(Message::SubmitUnlockOrCreate))
                     .padding(10)
                     .style(theme::input_style),
             ]
@@ -186,14 +185,14 @@ pub fn view(app: &MyKeePassApp) -> Element<'_, Message> {
             "Optional keyfile (.keyx / .key)",
             &app.unlock.keyfile_path_input
         )
-        .on_input(Message::KeyfilePathChanged)
+        .on_input_maybe(ready.then_some(Message::KeyfilePathChanged))
         .padding(10)
         .width(Length::Fill)
         .style(theme::input_style),
         button(text("Keyfile").size(13))
             .padding([10, 12])
             .style(theme::secondary_button)
-            .on_press(Message::BrowseKeyfilePath),
+            .on_press_maybe(ready.then_some(Message::BrowseKeyfilePath)),
     ]
     .spacing(8);
 
@@ -202,14 +201,14 @@ pub fn view(app: &MyKeePassApp) -> Element<'_, Message> {
             button(text("Generate .keyx").size(13))
                 .padding([10, 12])
                 .style(theme::secondary_button)
-                .on_press(Message::GenerateKeyfilePrompt),
+                .on_press_maybe(ready.then_some(Message::GenerateKeyfilePrompt)),
         );
     } else if !app.unlock.keyfile_path_input.is_empty() {
         keyfile_row = keyfile_row.push(
             button(lucide::x().size(14))
                 .padding([10, 10])
                 .style(theme::secondary_button)
-                .on_press(Message::ClearKeyfilePath),
+                .on_press_maybe(ready.then_some(Message::ClearKeyfilePath)),
         );
     }
 
@@ -222,60 +221,6 @@ pub fn view(app: &MyKeePassApp) -> Element<'_, Message> {
         ]
         .spacing(4),
     );
-
-    // Optional YubiKey Challenge-Response
-    let mut yk_section = row![
-        checkbox(app.unlock.use_yubikey)
-            .label("YubiKey HMAC-SHA1 Challenge-Response")
-            .on_toggle(Message::ToggleUseYubiKey)
-            .size(16),
-        space::horizontal(),
-    ]
-    .spacing(10)
-    .align_y(Alignment::Center);
-
-    if app.unlock.use_yubikey {
-        yk_section = yk_section
-            .push(
-                button(text("Slot 1").size(12))
-                    .padding([4, 10])
-                    .style(theme::chip_button(app.unlock.yubikey_slot == 1))
-                    .on_press(Message::SetYubiKeySlot(1)),
-            )
-            .push(
-                button(text("Slot 2").size(12))
-                    .padding([4, 10])
-                    .style(theme::chip_button(app.unlock.yubikey_slot == 2))
-                    .on_press(Message::SetYubiKeySlot(2)),
-            )
-            .push(
-                button(lucide::refresh_cw().size(13))
-                    .padding([5, 8])
-                    .style(theme::secondary_button)
-                    .on_press(Message::RefreshYubiKeys),
-            );
-    }
-
-    form = form.push(yk_section);
-    if app.unlock.use_yubikey {
-        let yk_msg = if app.unlock.detected_yubikeys > 0 {
-            format!(
-                "{} YubiKey device(s) detected on USB",
-                app.unlock.detected_yubikeys
-            )
-        } else {
-            "No YubiKey detected — insert token before unlocking".to_owned()
-        };
-        form = form.push(
-            text(yk_msg)
-                .size(12)
-                .color(if app.unlock.detected_yubikeys > 0 {
-                    palette.success
-                } else {
-                    palette.warning
-                }),
-        );
-    }
 
     // Error or Notice banner
     if let Some(err) = &app.unlock.error {
@@ -308,7 +253,9 @@ pub fn view(app: &MyKeePassApp) -> Element<'_, Message> {
     }
 
     // Primary CTA + Optional Biometric Quick-Unlock
-    let primary_label = if app.unlock.mode == UnlockMode::Create {
+    let primary_label = if !ready {
+        "Opening vault…"
+    } else if app.unlock.mode == UnlockMode::Create {
         "Create & Open Vault"
     } else {
         "Unlock Vault"
@@ -322,7 +269,7 @@ pub fn view(app: &MyKeePassApp) -> Element<'_, Message> {
         .padding([11, 20])
         .width(Length::Fill)
         .style(theme::primary_button)
-        .on_press(Message::SubmitUnlockOrCreate),
+        .on_press_maybe(ready.then_some(Message::SubmitUnlockOrCreate)),
     ]
     .spacing(10);
 
@@ -338,7 +285,7 @@ pub fn view(app: &MyKeePassApp) -> Element<'_, Message> {
             )
             .padding([11, 16])
             .style(theme::secondary_button)
-            .on_press(Message::BiometricQuickUnlock),
+            .on_press_maybe(ready.then_some(Message::BiometricQuickUnlock)),
         );
     }
 
@@ -354,7 +301,7 @@ pub fn view(app: &MyKeePassApp) -> Element<'_, Message> {
         )
         .padding([5, 10])
         .style(theme::secondary_button)
-        .on_press(Message::OpenSettings),
+        .on_press_maybe(ready.then_some(Message::OpenSettings)),
     ]
     .align_y(Alignment::Center);
 

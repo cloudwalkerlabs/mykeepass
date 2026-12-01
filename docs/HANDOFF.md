@@ -46,7 +46,7 @@ hard invariants.
     ephemeral `127.0.0.1:0` HTTP/HTTPS WebDAV test server.
   - **Phase 3 — Desktop Platform & Iced (`tiny-skia`) GUI:** Completed on
     `feat/phase-3-desktop-gui`. The desktop adapters cover OS keychain,
-    biometric quick-unlock, YubiKey challenge-response, tray, file dialogs,
+    biometric quick-unlock, tray, file dialogs,
     and timed clipboard clearing. The GUI supports vault creation and
     unlock, group and entry management, ranked search and filters,
     attachments, history restore, password and passphrase generation,
@@ -59,7 +59,27 @@ hard invariants.
     license generation, and `cargo audit --deny unsound` pass. The audit
     reports eight permitted unmaintained-dependency warnings.
 
+- **Desktop hardware-token support deferred:** Removed YubiKey unlock controls,
+  the USB adapter, and `challenge_response`/`nusb`/libusb dependencies after
+  the USB backend failed to compile on macOS. Password/keyfile unlock and
+  biometric quick-unlock remain supported. Portable challenge-response traits
+  and KDBX composite-key support remain available for future adapters. Vaults
+  requiring a hardware token must be opened with a compatible password
+  manager. See [ADR 0005](adr/0005-defer-desktop-hardware-token-support.md).
+  CI now checks Clippy and workspace tests on macOS as well as Linux. Desktop
+  theme detection runs during native dependency setup so headless tests can
+  inject a preference without calling macOS main-thread-only APIs.
+
 ## Ground rules
+
+Desktop responsiveness follow-up: see [the blocking-work audit](UI_BLOCKING_AUDIT.md).
+Cards and modals now use borders without software-rendered shadows. Password,
+keyfile and biometric unlock/create run on blocking workers, reject duplicate
+submissions, and discard late results after lock. **The remaining desktop is
+not yet fully nonblocking:** autosave/save/upgrade, view-time biometric/keychain
+queries, attachments, settings, clipboard and sync CPU/disk work remain open
+findings. Prioritize autosave and view-time platform calls next. Do not treat
+the earlier Phase 3 functional completion as responsiveness acceptance.
 
 1. **Follow `cloudwalkerlabs/ferryapp` conventions** for GitHub Actions CI
    (`.github/workflows/ci.yml`), release/packaging automation
