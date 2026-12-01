@@ -55,7 +55,7 @@ jobs:
 
           # Enforce the two-tier mobile-ready boundary: Portable Core crates
           # must remain pure Rust with zero desktop crates and zero C FFI.
-          forbidden='^(iced|wgpu|ksni|tray-icon|rfd|arboard|interprocess|keyring|nusb|rusb|openssl-sys|libsodium-sys) '
+          forbidden='^(iced|wgpu|ksni|tray-icon|rfd|arboard|interprocess|keyring|nusb|rusb|openssl-sys|libsodium-sys|mykeepass-bridge|jni) '
           for crate in \
             mykeepass-kdbx \
             mykeepass-passkey \
@@ -71,6 +71,26 @@ jobs:
               exit 1
             fi
           done
+
+          # Enforce ADR 0008 narrowly scoped unsafe boundary: only mykeepass-bridge
+          # may opt out of workspace unsafe_code = "forbid", and only its thin ABI
+          # export modules (src/c_abi.rs and src/jni_abi.rs) may contain unsafe code.
+          for manifest in crates/*/Cargo.toml; do
+            if [ "$manifest" = "crates/mykeepass-bridge/Cargo.toml" ]; then
+              continue
+            fi
+            if ! grep -q '^workspace = true$' "$manifest" || grep -q 'unsafe_code' "$manifest"; then
+              echo "Crate manifest $manifest violates workspace unsafe_code = forbid policy"
+              exit 1
+            fi
+          done
+          if grep -rn 'unsafe' crates/mykeepass-bridge/src/ \
+            --exclude='c_abi.rs' --exclude='jni_abi.rs' \
+            | grep -v '#!\[deny(unsafe_code)\]' \
+            | grep -v '//'; then
+            echo "Found unsafe outside crates/mykeepass-bridge/src/{c_abi,jni_abi}.rs"
+            exit 1
+          fi
 
           cargo audit --deny unsound
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -115,6 +135,23 @@ jobs:
           python-version: '3.12'
       - run: python -m pip install -r protocol/requirements.txt
       - run: python tools/check_protocol.py
+
+  kmp:
+    name: Kotlin Multiplatform client and native bridge
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Build Linux native bridge, package JVM JAR, and run KMP conformance & drift tests
+        run: ./kmp/gradlew -p kmp :client:jvmTest --no-daemon
 
   packaging-lint:
     name: Packaging scripts

@@ -4,8 +4,12 @@
 engine (`edition = "2024"`, `#![forbid(unsafe_code)]`). The current desktop UI
 uses Iced on Linux, macOS and Windows. [ADR 0007](adr/0007-compose-multiplatform-and-embedded-json-rpc.md)
 selects shared Compose Multiplatform screens for desktop, Android and iOS over
-an embedded Rust JSON-RPC service. Its portable dispatcher is implemented;
-native bridging, the Kotlin client and Compose UI remain planned;
+an embedded Rust JSON-RPC service, and
+[ADR 0008](adr/0008-minimal-audited-ffi-bridge.md) adopts a minimal audited C
+ABI + JNI shell-tier bridge (`crates/mykeepass-bridge`) with a narrowly scoped
+`unsafe` exception. The portable dispatcher (`mykeepass-service`), native bridge
+(`mykeepass-bridge`) and typed KMP client (`kmp/client`) are implemented;
+Compose UI screens remain planned starting in M3;
 see [phases M0–M7](COMPOSE_MIGRATION.md).
 
 ---
