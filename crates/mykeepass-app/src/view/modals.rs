@@ -586,7 +586,9 @@ pub fn settings_modal(app: &MyKeePassApp) -> Element<'_, Message> {
         let status = app.quick_unlock_status();
         let bio_available = status.is_some_and(|result| result.is_ok_and(|s| s.available));
         let enrolled = app.is_current_vault_quick_unlock_enrolled();
-        let bio_label = if status.is_none() {
+        let bio_label = if app.quick_unlock_change_pending() {
+            "Updating Biometric Quick-Unlock…"
+        } else if status.is_none() {
             "Checking Biometric Quick-Unlock…"
         } else if status.is_some_and(|result| result.is_err()) {
             "Could not check Biometric Quick-Unlock"

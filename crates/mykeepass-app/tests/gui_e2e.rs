@@ -1673,3 +1673,419 @@ async fn stale_keyfile_picker_and_unpolled_generation_do_not_write_after_lock() 
     assert!(gui.app.file_job_token().is_none());
     Ok(())
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EnrollmentStep {
+    Lookup = 1,
+    Prompt = 2,
+    Write = 3,
+    Delete = 4,
+}
+
+struct EnrollmentBackend {
+    inner: MemorySecretStore,
+    pause: std::sync::atomic::AtomicU8,
+    entered: tokio::sync::mpsc::UnboundedSender<(EnrollmentStep, std::thread::ThreadId)>,
+    release: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    lookups: std::sync::atomic::AtomicUsize,
+    prompts: std::sync::atomic::AtomicUsize,
+    writes: std::sync::atomic::AtomicUsize,
+    deletes: std::sync::atomic::AtomicUsize,
+    approve: std::sync::atomic::AtomicBool,
+    fail_lookup: std::sync::atomic::AtomicBool,
+    fail_write: std::sync::atomic::AtomicBool,
+    fail_delete: std::sync::atomic::AtomicBool,
+}
+
+impl EnrollmentBackend {
+    fn wait_once(&self, step: EnrollmentStep) -> Result<(), mykeepass_core::PlatformError> {
+        use mykeepass_core::PlatformError;
+        if self.pause.load(std::sync::atomic::Ordering::SeqCst) != step as u8 {
+            return Ok(());
+        }
+        if let Some(wait) = self
+            .release
+            .lock()
+            .map_err(|e| PlatformError::Backend(e.to_string()))?
+            .take()
+        {
+            self.entered
+                .send((step, std::thread::current().id()))
+                .map_err(|e| PlatformError::Backend(e.to_string()))?;
+            wait.recv_timeout(Duration::from_secs(5))
+                .map_err(|e| PlatformError::Backend(e.to_string()))?;
+        }
+        Ok(())
+    }
+}
+
+impl mykeepass_core::BiometricGate for EnrollmentBackend {
+    fn is_available(&self) -> bool {
+        true
+    }
+    fn verify(&self, _: &str) -> Result<(), mykeepass_core::PlatformError> {
+        use std::sync::atomic::Ordering;
+        self.prompts.fetch_add(1, Ordering::SeqCst);
+        self.wait_once(EnrollmentStep::Prompt)?;
+        if self.approve.load(Ordering::SeqCst) {
+            Ok(())
+        } else {
+            Err(mykeepass_core::PlatformError::Cancelled)
+        }
+    }
+}
+
+impl mykeepass_core::SecretStore for EnrollmentBackend {
+    fn get_secret(
+        &self,
+        key: &str,
+    ) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>, mykeepass_core::PlatformError> {
+        use std::sync::atomic::Ordering;
+        if key.starts_with("quick_unlock:v1:") {
+            self.lookups.fetch_add(1, Ordering::SeqCst);
+            self.wait_once(EnrollmentStep::Lookup)?;
+            if self.fail_lookup.load(Ordering::SeqCst) {
+                return Err(mykeepass_core::PlatformError::Backend(
+                    "controlled enrollment lookup failure".into(),
+                ));
+            }
+        }
+        self.inner.get_secret(key)
+    }
+    fn set_secret(&self, key: &str, value: &[u8]) -> Result<(), mykeepass_core::PlatformError> {
+        use std::sync::atomic::Ordering;
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        self.wait_once(EnrollmentStep::Write)?;
+        if self.fail_write.load(Ordering::SeqCst) {
+            return Err(mykeepass_core::PlatformError::Backend(
+                "controlled enrollment write failure".into(),
+            ));
+        }
+        self.inner.set_secret(key, value)
+    }
+    fn delete_secret(&self, key: &str) -> Result<(), mykeepass_core::PlatformError> {
+        use std::sync::atomic::Ordering;
+        self.deletes.fetch_add(1, Ordering::SeqCst);
+        self.wait_once(EnrollmentStep::Delete)?;
+        if self.fail_delete.load(Ordering::SeqCst) {
+            return Err(mykeepass_core::PlatformError::Backend(
+                "controlled enrollment delete failure".into(),
+            ));
+        }
+        self.inner.delete_secret(key)
+    }
+}
+
+struct EnrollmentControl {
+    backend: Arc<EnrollmentBackend>,
+    started: tokio::sync::mpsc::UnboundedReceiver<(EnrollmentStep, std::thread::ThreadId)>,
+    release: std::sync::mpsc::Sender<()>,
+    key: String,
+}
+
+impl EnrollmentControl {
+    fn new(gui: &mut Gui, enrolled: bool) -> TestResult<Self> {
+        use mykeepass_core::SecretStore as _;
+        let (entered, started) = tokio::sync::mpsc::unbounded_channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let backend = Arc::new(EnrollmentBackend {
+            inner: MemorySecretStore::default(),
+            pause: 0.into(),
+            entered,
+            release: std::sync::Mutex::new(Some(wait)),
+            lookups: 0.into(),
+            prompts: 0.into(),
+            writes: 0.into(),
+            deletes: 0.into(),
+            approve: true.into(),
+            fail_lookup: false.into(),
+            fail_write: false.into(),
+            fail_delete: false.into(),
+        });
+        let key = format!("quick_unlock:v1:{}", gui.path("vault.kdbx").display());
+        if enrolled {
+            backend
+                .inner
+                .set_secret(&key, b"preexisting test enrollment")?;
+        }
+        gui.app.secret_store = backend.clone();
+        gui.app.biometric_gate = backend.clone();
+        gui.send(Message::OpenSettings);
+        Ok(Self {
+            backend,
+            started,
+            release,
+            key,
+        })
+    }
+    fn pause_at(&self, step: EnrollmentStep) {
+        self.backend
+            .pause
+            .store(step as u8, std::sync::atomic::Ordering::SeqCst);
+    }
+    async fn wait(&mut self, expected: EnrollmentStep) -> TestResult {
+        let (step, thread) = tokio::time::timeout(Duration::from_secs(5), self.started.recv())
+            .await?
+            .ok_or("enrollment worker did not start")?;
+        assert_eq!(step, expected);
+        assert_ne!(thread, std::thread::current().id());
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn enrollment_waits_keep_ui_responsive_and_lock_cancels_before_keychain_write() -> TestResult
+{
+    use mykeepass_core::SecretStore as _;
+    use std::sync::atomic::Ordering;
+    for step in [EnrollmentStep::Lookup, EnrollmentStep::Prompt] {
+        let mut gui = Gui::new()?;
+        gui.create("Enrollment cancellation")?;
+        let mut control = EnrollmentControl::new(&mut gui, false)?;
+        control.pause_at(step);
+        let change = gui.app.update(Message::SettingsToggleQuickUnlock);
+        let running =
+            tokio::spawn(async move { next_output(change).await.map_err(|e| e.to_string()) });
+        control.wait(step).await?;
+        gui.contains("Updating Biometric Quick-Unlock…")?;
+        let now = gui.app.now + Duration::from_secs(1);
+        gui.send(Message::Tick(now));
+        assert_eq!(gui.app.now, now);
+        assert!(gui.app.quick_unlock_change_pending());
+        assert!(task::into_stream(gui.app.update(Message::SettingsToggleQuickUnlock)).is_none());
+        gui.send(Message::LockVault);
+        assert!(!gui.app.vault.try_lock()?.is_unlocked());
+        gui.unlock(PASSWORD)?;
+        gui.send(Message::OpenSettings);
+        let notice = gui.app.notice.as_ref().map(|n| n.text.clone());
+        // A pending native call retains its slot across sessions, preventing a
+        // second enrollment command until the cancelled worker returns.
+        assert!(task::into_stream(gui.app.update(Message::SettingsToggleQuickUnlock)).is_none());
+        control.release.send(())?;
+        gui.send(running.await??);
+        assert!(!gui.app.quick_unlock_change_pending());
+        assert_eq!(gui.app.notice.as_ref().map(|n| n.text.clone()), notice);
+        assert!(control.backend.inner.get_secret(&control.key)?.is_none());
+        assert_eq!(control.backend.writes.load(Ordering::SeqCst), 0);
+        assert_eq!(control.backend.deletes.load(Ordering::SeqCst), 0);
+        assert!(!gui.app.is_current_vault_quick_unlock_enrolled());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn admitted_enrollment_write_finishes_before_lock_and_uses_captured_credentials() -> TestResult
+{
+    use mykeepass_core::SecretStore as _;
+    use std::sync::atomic::Ordering;
+    let mut gui = Gui::new()?;
+    gui.create("Enrollment write ordering")?;
+    let mut control = EnrollmentControl::new(&mut gui, false)?;
+    control.pause_at(EnrollmentStep::Write);
+    let change = gui.app.update(Message::SettingsToggleQuickUnlock);
+    let running = tokio::spawn(async move { next_output(change).await.map_err(|e| e.to_string()) });
+    control.wait(EnrollmentStep::Write).await?;
+    let now = gui.app.now + Duration::from_secs(1);
+    gui.send(Message::Tick(now));
+    assert_eq!(gui.app.now, now);
+    assert!(task::into_stream(gui.app.update(Message::SettingsToggleQuickUnlock)).is_none());
+    let lock = gui.app.update(Message::LockVault);
+    assert!(!gui.app.is_unlocked());
+    let locking = tokio::spawn(async move { next_output(lock).await.map_err(|e| e.to_string()) });
+    tokio::task::yield_now().await;
+    assert!(!locking.is_finished());
+    control.release.send(())?;
+    gui.send(running.await??);
+    assert!(!gui.app.is_unlocked());
+    gui.send(locking.await??);
+    assert!(control.backend.inner.get_secret(&control.key)?.is_some());
+    assert_eq!(control.backend.writes.load(Ordering::SeqCst), 1);
+    let manager = mykeepass_platform_desktop::QuickUnlockManager::new(
+        control.backend.clone(),
+        control.backend.clone(),
+    );
+    let credentials =
+        manager.unseal(&gui.path("vault.kdbx").display().to_string(), "test unseal")?;
+    assert_eq!(
+        credentials
+            .password
+            .as_ref()
+            .map(secrecy::ExposeSecret::expose_secret),
+        Some(PASSWORD)
+    );
+    gui.unlock(PASSWORD)?;
+    gui.send(Message::OpenSettings);
+    assert!(gui.app.is_current_vault_quick_unlock_enrolled());
+    Ok(())
+}
+
+#[tokio::test]
+async fn revocation_runs_on_worker_and_quit_waits_for_admitted_delete() -> TestResult {
+    use mykeepass_core::SecretStore as _;
+    use std::sync::atomic::Ordering;
+    let mut gui = Gui::new()?;
+    gui.create("Revocation ordering")?;
+    let mut control = EnrollmentControl::new(&mut gui, true)?;
+    control
+        .backend
+        .inner
+        .set_secret("unrelated", b"keep this secret")?;
+    control.pause_at(EnrollmentStep::Delete);
+    let change = gui.app.update(Message::SettingsToggleQuickUnlock);
+    let running = tokio::spawn(async move { next_output(change).await.map_err(|e| e.to_string()) });
+    control.wait(EnrollmentStep::Delete).await?;
+    let now = gui.app.now + Duration::from_secs(1);
+    gui.send(Message::Tick(now));
+    assert_eq!(gui.app.now, now);
+    assert!(task::into_stream(gui.app.update(Message::SettingsToggleQuickUnlock)).is_none());
+    let quit = gui.app.update(Message::Quit);
+    let quitting = tokio::spawn(async move { next_output(quit).await.map_err(|e| e.to_string()) });
+    tokio::task::yield_now().await;
+    assert!(!quitting.is_finished());
+    control.release.send(())?;
+    gui.send(running.await??);
+    let mut exit = task::into_stream(gui.app.update(quitting.await??)).ok_or("missing exit")?;
+    assert!(matches!(exit.next().await, Some(Action::Exit)));
+    assert!(control.backend.inner.get_secret(&control.key)?.is_none());
+    assert!(control.backend.inner.get_secret("unrelated")?.is_some());
+    assert_eq!(control.backend.deletes.load(Ordering::SeqCst), 1);
+    assert_eq!(control.backend.prompts.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn unpolled_enrollment_is_cancelled_without_lookup_prompt_or_write() -> TestResult {
+    use std::sync::atomic::Ordering;
+    let mut gui = Gui::new()?;
+    gui.create("Unpolled enrollment")?;
+    let control = EnrollmentControl::new(&mut gui, false)?;
+    let lookups = control.backend.lookups.load(Ordering::SeqCst);
+    let change = gui.app.update(Message::SettingsToggleQuickUnlock);
+    gui.send(Message::LockVault);
+    let completion = next_output(change).await?;
+    assert_eq!(control.backend.lookups.load(Ordering::SeqCst), lookups);
+    assert_eq!(control.backend.prompts.load(Ordering::SeqCst), 0);
+    assert_eq!(control.backend.writes.load(Ordering::SeqCst), 0);
+    gui.send(completion);
+    assert!(!gui.app.is_unlocked());
+    assert!(!gui.app.quick_unlock_change_pending());
+    Ok(())
+}
+
+#[test]
+fn enrollment_failures_and_native_cancel_refresh_status_and_allow_retry() -> TestResult {
+    use std::sync::atomic::Ordering;
+    let mut gui = Gui::new()?;
+    gui.create("Enrollment recovery")?;
+    let control = EnrollmentControl::new(&mut gui, false)?;
+    control.backend.fail_lookup.store(true, Ordering::SeqCst);
+    gui.send(Message::SettingsToggleQuickUnlock);
+    assert!(
+        gui.app
+            .notice
+            .as_ref()
+            .is_some_and(|n| n.text.contains("controlled enrollment lookup failure"))
+    );
+    assert_eq!(control.backend.prompts.load(Ordering::SeqCst), 0);
+    assert_eq!(control.backend.writes.load(Ordering::SeqCst), 0);
+    control.backend.fail_lookup.store(false, Ordering::SeqCst);
+    gui.send(Message::RefreshQuickUnlockStatus);
+    control.backend.approve.store(false, Ordering::SeqCst);
+    gui.send(Message::SettingsToggleQuickUnlock);
+    assert!(!gui.app.quick_unlock_change_pending());
+    assert!(!gui.app.is_current_vault_quick_unlock_enrolled());
+    assert!(
+        gui.app
+            .notice
+            .as_ref()
+            .is_some_and(|n| n.text.contains("change cancelled"))
+    );
+    control.backend.approve.store(true, Ordering::SeqCst);
+    control.backend.fail_write.store(true, Ordering::SeqCst);
+    gui.send(Message::SettingsToggleQuickUnlock);
+    assert!(!gui.app.is_current_vault_quick_unlock_enrolled());
+    assert!(
+        gui.app
+            .notice
+            .as_ref()
+            .is_some_and(|n| n.text.contains("controlled enrollment write failure"))
+    );
+    control.backend.fail_write.store(false, Ordering::SeqCst);
+    gui.send(Message::SettingsToggleQuickUnlock);
+    assert!(gui.app.is_current_vault_quick_unlock_enrolled());
+    control.backend.fail_delete.store(true, Ordering::SeqCst);
+    gui.send(Message::SettingsToggleQuickUnlock);
+    assert!(gui.app.is_current_vault_quick_unlock_enrolled());
+    assert!(
+        gui.app
+            .notice
+            .as_ref()
+            .is_some_and(|n| n.text.contains("controlled enrollment delete failure"))
+    );
+    control.backend.fail_delete.store(false, Ordering::SeqCst);
+    gui.send(Message::SettingsToggleQuickUnlock);
+    assert!(!gui.app.is_current_vault_quick_unlock_enrolled());
+    assert!(!gui.app.quick_unlock_change_pending());
+    Ok(())
+}
+
+#[test]
+fn enrollment_rechecks_storage_without_inverting_the_users_explicit_intent() -> TestResult {
+    use mykeepass_core::SecretStore as _;
+    use std::sync::atomic::Ordering;
+    let mut gui = Gui::new()?;
+    gui.create("Enrollment intent")?;
+    let control = EnrollmentControl::new(&mut gui, false)?;
+    assert!(!gui.app.is_current_vault_quick_unlock_enrolled());
+    // The UI still offers Enable, but another actor has enrolled this key.
+    control
+        .backend
+        .inner
+        .set_secret(&control.key, b"external enrollment")?;
+    gui.send(Message::SettingsToggleQuickUnlock);
+    assert!(gui.app.is_current_vault_quick_unlock_enrolled());
+    assert_eq!(control.backend.prompts.load(Ordering::SeqCst), 0);
+    assert_eq!(control.backend.writes.load(Ordering::SeqCst), 0);
+    assert_eq!(control.backend.deletes.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        control
+            .backend
+            .inner
+            .get_secret(&control.key)?
+            .as_deref()
+            .map(Vec::as_slice),
+        Some(b"external enrollment".as_slice())
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn quit_surfaces_admitted_keychain_failure_instead_of_exiting() -> TestResult {
+    use mykeepass_core::SecretStore as _;
+    use std::sync::atomic::Ordering;
+    let mut gui = Gui::new()?;
+    gui.create("Revocation failure on quit")?;
+    let mut control = EnrollmentControl::new(&mut gui, true)?;
+    control.backend.fail_delete.store(true, Ordering::SeqCst);
+    control.pause_at(EnrollmentStep::Delete);
+    let change = gui.app.update(Message::SettingsToggleQuickUnlock);
+    let running = tokio::spawn(async move { next_output(change).await.map_err(|e| e.to_string()) });
+    control.wait(EnrollmentStep::Delete).await?;
+    let quit = gui.app.update(Message::Quit);
+    let quitting = tokio::spawn(async move { next_output(quit).await.map_err(|e| e.to_string()) });
+    control.release.send(())?;
+    gui.send(running.await??);
+    // Gui::send accepts only application outputs, so an Exit here fails the
+    // test instead of silently hiding the keychain error during shutdown.
+    gui.send(quitting.await??);
+    assert!(!gui.app.is_unlocked());
+    assert!(!gui.app.quick_unlock_change_pending());
+    assert!(
+        gui.app
+            .notice
+            .as_ref()
+            .is_some_and(|n| n.text.contains("controlled enrollment delete failure"))
+    );
+    assert!(control.backend.inner.get_secret(&control.key)?.is_some());
+    Ok(())
+}

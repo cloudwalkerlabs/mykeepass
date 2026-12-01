@@ -46,7 +46,19 @@ and keychain calls on a blocking worker. Views read a UI-owned status cache.
 Only one query is in flight; path changes coalesce to the latest key, while
 generations reject responses from earlier paths or vault sessions. Settings
 opening, explicit retry and enrollment toggles refresh the cache. Enrollment
-and revocation themselves remain synchronous until the UI-06 migration.
+and revocation use the async `QuickUnlockManager::change_enrollment` service.
+It rechecks the keychain on a blocking worker and applies the captured desired
+state, so stale cached status never reverses the user's intent. One enrollment
+command stays active until its native work returns. Status queries are suspended
+during the change and refreshed on completion, cancellation or failure.
+
+An atomic operation gate orders session cancellation against admission of a
+keychain write. Lock cancels pending lookup/prompt work; native prompts may return
+later, but cannot initiate a write after cancellation. If a write/delete was
+already admitted, it finishes with the captured vault key and lock/quit await
+its completion. Generation checks reject old-session UI results. Temporary
+credentials stay in secrecy/zeroize containers; serialized password payloads
+zeroize on drop.
 
 The desktop's async `FileService` wraps injectable synchronous file adapters
 on blocking workers. Attachment dialogs capture the entry and vault session

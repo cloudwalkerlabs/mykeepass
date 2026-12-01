@@ -19,8 +19,9 @@ use mykeepass_kdbx::{
 use mykeepass_platform_desktop::{
     AppConfig, AppPaths, ClipboardBackend, ClipboardManager, ClipboardTickOutcome,
     DesktopBiometricGate, DesktopFileDialog, FileAccess, FileService, IdleTracker, LocalFiles,
-    QuickUnlockManager, QuickUnlockStatus, ThemePreference, TrayAction, TrayController, TrayStatus,
-    WebDavAuthKind, WebDavUploadMode, build_secret_store, detect_system_dark_mode,
+    QuickUnlockChange, QuickUnlockEnrollment, QuickUnlockManager, QuickUnlockStatus,
+    ThemePreference, TrayAction, TrayController, TrayStatus, WebDavAuthKind, WebDavUploadMode,
+    build_secret_store, detect_system_dark_mode,
 };
 use mykeepass_sync::{RemoteStorage, SyncConfig, SyncHandle, SyncOrchestrator, SyncSnapshot};
 use mykeepass_sync_webdav::{UploadStrategy, WebDavAuth, WebDavClient, WebDavConfig};
@@ -778,6 +779,8 @@ pub enum Message {
     SettingsSave,
     /// Enroll or revoke Biometric Quick-Unlock for the currently unlocked vault.
     SettingsToggleQuickUnlock,
+    /// Enrollment worker completed; only the current session may update UI state.
+    QuickUnlockChangeCompleted(u64, Result<QuickUnlockChange, String>),
     /// Trigger an immediate manual WebDAV sync ("Sync Now").
     SyncNow,
     /// Result of an async manual sync call.
@@ -879,6 +882,7 @@ pub struct MyKeePassApp {
     quit_requested: bool,
     quick_unlock_status: crate::quick_unlock_status::QuickUnlockStatusCache,
     file_jobs: FileJobs,
+    quick_unlock_changes: crate::quick_unlock_change::QuickUnlockChanges,
 }
 
 impl MyKeePassApp {
@@ -958,6 +962,7 @@ impl MyKeePassApp {
             quit_requested: false,
             quick_unlock_status: crate::quick_unlock_status::QuickUnlockStatusCache::default(),
             file_jobs: FileJobs::default(),
+            quick_unlock_changes: crate::quick_unlock_change::QuickUnlockChanges::default(),
         };
 
         let task = app.refresh_quick_unlock_status().unwrap_or_else(Task::none);
@@ -1039,7 +1044,11 @@ impl MyKeePassApp {
     }
 
     fn quick_unlock_status_key(&self) -> Option<String> {
-        if self.vault_lock_pending || self.unlock_pending() || self.quit_requested {
+        if self.vault_lock_pending
+            || self.unlock_pending()
+            || self.quit_requested
+            || self.quick_unlock_change_pending()
+        {
             return None;
         }
         if self.is_unlocked() {
@@ -1122,6 +1131,7 @@ impl MyKeePassApp {
                 | Message::VaultLockCompleted(_)
                 | Message::VaultSaveCompleted(_, _)
                 | Message::QuickUnlockStatusCompleted(_, _)
+                | Message::QuickUnlockChangeCompleted(_, _)
                 | Message::FileJobCompleted(_, _)
                 | Message::AttachFileSelected(_, _)
                 | Message::ExportAttachmentSelected(_, _, _)
@@ -1817,9 +1827,9 @@ impl MyKeePassApp {
                 self.handle_save_settings();
                 Task::none()
             }
-            Message::SettingsToggleQuickUnlock => {
-                self.handle_toggle_quick_unlock();
-                self.quick_unlock_status.invalidate();
+            Message::SettingsToggleQuickUnlock => self.start_quick_unlock_change(),
+            Message::QuickUnlockChangeCompleted(id, result) => {
+                self.complete_quick_unlock_change(id, result);
                 Task::none()
             }
             Message::SyncNow => self.handle_sync_now(),
@@ -1951,6 +1961,7 @@ impl MyKeePassApp {
             }
         };
         self.vault = opened.vault;
+        let _ = self.quick_unlock_changes.invalidate();
         self.file_jobs.invalidate();
         self.quick_unlock_status.invalidate();
         self.active_password_for_enroll = opened.password;
@@ -2007,11 +2018,13 @@ impl MyKeePassApp {
         }
         self.save_operation = None;
         let save_finished = self.save_finished.take();
+        let enrollment_finished = self.quick_unlock_changes.invalidate();
         let file_finished = self.file_jobs.barrier();
         let save_pending = std::mem::take(&mut self.save_requested);
         let upgrade_pending = std::mem::take(&mut self.upgrade_requested);
         let lock_task = if save_finished.is_none()
             && file_finished.is_none()
+            && enrollment_finished.is_none()
             && !save_pending
             && let Ok(mut guard) = self.vault.try_lock()
         {
@@ -2035,6 +2048,11 @@ impl MyKeePassApp {
                     } else {
                         Ok(())
                     };
+                    let previous_enrollment = if let Some(barrier) = enrollment_finished {
+                        crate::quick_unlock_change::wait_for_change(barrier).await
+                    } else {
+                        Ok(())
+                    };
                     worker
                         .run(move |vault| {
                             let result = if save_pending {
@@ -2050,6 +2068,7 @@ impl MyKeePassApp {
                                 previous_save
                             };
                             let result = result.and(previous_file);
+                            let result = result.and(previous_enrollment);
                             vault.lock();
                             Ok(result)
                         })
@@ -2075,6 +2094,17 @@ impl MyKeePassApp {
             ..SyncSnapshot::default()
         };
         let _ = self.clipboard.clear_if_owned();
+        self.clear_workspace();
+        if let Some(msg) = reason {
+            self.set_notice(NoticeLevel::Warning, msg);
+        } else {
+            self.set_notice(NoticeLevel::Info, "Vault locked");
+        }
+        self.update_tray_status();
+        lock_task
+    }
+
+    fn clear_workspace(&mut self) {
         self.snapshot = None;
         self.selected_group = None;
         self.selected_entry_uuid = None;
@@ -2090,13 +2120,6 @@ impl MyKeePassApp {
         self.active_password_for_enroll = None;
         self.active_keyfile_for_enroll = None;
         self.unlock.clear_secrets();
-        if let Some(msg) = reason {
-            self.set_notice(NoticeLevel::Warning, msg);
-        } else {
-            self.set_notice(NoticeLevel::Info, "Vault locked");
-        }
-        self.update_tray_status();
-        lock_task
     }
 
     // -------------------------------------------------------------------------
@@ -2817,30 +2840,82 @@ impl MyKeePassApp {
         self.set_notice(NoticeLevel::Success, "Settings saved");
     }
 
-    fn handle_toggle_quick_unlock(&mut self) {
+    /// Whether an enrollment command is still running, including a cancelled
+    /// native prompt that has not yet returned.
+    #[must_use]
+    pub fn quick_unlock_change_pending(&self) -> bool {
+        self.quick_unlock_changes.pending()
+    }
+
+    fn start_quick_unlock_change(&mut self) -> Task<Message> {
+        if self.quick_unlock_change_pending()
+            || !self.is_unlocked()
+            || self.active_modal != Some(ActiveModal::Settings)
+        {
+            return Task::none();
+        }
         let Some(key) = self.current_vault_quick_unlock_key() else {
             self.set_notice(
                 NoticeLevel::Warning,
                 "Save the vault to a file before enabling Biometric Quick-Unlock",
             );
-            return;
+            return Task::none();
         };
-        let mgr = self.quick_unlock_manager();
-        if mgr.is_enrolled(&key) {
-            match mgr.revoke(&key) {
-                Ok(()) => self.set_notice(NoticeLevel::Info, "Biometric Quick-Unlock disabled"),
-                Err(err) => self.set_notice(NoticeLevel::Error, err.to_string()),
+        let Some(Ok(status)) = self.quick_unlock_status() else {
+            return Task::none();
+        };
+        if !status.available {
+            return Task::none();
+        }
+        let enabled = !status.enrolled;
+        let Some((id, operation, finished)) = self.quick_unlock_changes.begin() else {
+            return Task::none();
+        };
+        let request = QuickUnlockEnrollment {
+            vault_key: key,
+            enabled,
+            password: if enabled {
+                self.active_password_for_enroll.clone()
+            } else {
+                None
+            },
+            keyfile_path: if enabled {
+                self.active_keyfile_for_enroll.clone()
+            } else {
+                None
+            },
+        };
+        self.quick_unlock_status.invalidate();
+        let manager = self.quick_unlock_manager();
+        Task::perform(
+            async move {
+                let result = manager
+                    .change_enrollment(request, operation)
+                    .await
+                    .map_err(|e| e.to_string());
+                let _ = finished.send(Some(result.as_ref().map(|_| ()).map_err(Clone::clone)));
+                result
+            },
+            move |result| Message::QuickUnlockChangeCompleted(id, result),
+        )
+    }
+
+    fn complete_quick_unlock_change(&mut self, id: u64, result: Result<QuickUnlockChange, String>) {
+        if !self.quick_unlock_changes.complete(id) {
+            return;
+        }
+        self.quick_unlock_status.invalidate();
+        match result {
+            Ok(QuickUnlockChange::Enabled) => {
+                self.set_notice(NoticeLevel::Success, "Biometric Quick-Unlock enabled");
             }
-        } else {
-            match mgr.enroll(
-                &key,
-                self.active_password_for_enroll.as_ref(),
-                self.active_keyfile_for_enroll.clone(),
-                "Enable Biometric Quick-Unlock for MyKeePass",
-            ) {
-                Ok(()) => self.set_notice(NoticeLevel::Success, "Biometric Quick-Unlock enabled"),
-                Err(err) => self.set_notice(NoticeLevel::Error, err.to_string()),
+            Ok(QuickUnlockChange::Disabled) => {
+                self.set_notice(NoticeLevel::Info, "Biometric Quick-Unlock disabled");
             }
+            Ok(QuickUnlockChange::Cancelled) => {
+                self.set_notice(NoticeLevel::Info, "Biometric Quick-Unlock change cancelled");
+            }
+            Err(error) => self.set_notice(NoticeLevel::Error, error),
         }
     }
 

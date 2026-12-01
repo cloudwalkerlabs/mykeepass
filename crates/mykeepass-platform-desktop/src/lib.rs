@@ -13,8 +13,9 @@ pub mod keychain;
 pub mod tray;
 
 pub use crate::biometrics::{
-    DesktopBiometricGate, MockBiometricGate, QuickUnlockManager, QuickUnlockStatus,
-    UnavailableBiometricGate, UnsealedQuickCredentials,
+    DesktopBiometricGate, MockBiometricGate, QuickUnlockChange, QuickUnlockEnrollment,
+    QuickUnlockManager, QuickUnlockOperation, QuickUnlockStatus, UnavailableBiometricGate,
+    UnsealedQuickCredentials,
 };
 pub use crate::clipboard::{
     ArboardClipboard, ClipboardBackend, ClipboardManager, ClipboardTickOutcome, MemoryClipboard,

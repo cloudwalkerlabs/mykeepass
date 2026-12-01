@@ -5,6 +5,7 @@
 
 pub mod cli;
 mod file_job;
+mod quick_unlock_change;
 mod quick_unlock_status;
 pub mod state;
 pub mod theme;

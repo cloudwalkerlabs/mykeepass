@@ -56,6 +56,10 @@ enabled (matching `cloudwalkerlabs/ferryapp`):
   containers on workers; only completion metadata reaches the UI. Attachment
   ingress also zeroizes buffers on invalid-entry errors and binary-pool
   deduplication.
+- Biometric enrollment requests carry passwords in `SecretString`; their
+  temporary serialized password payloads and envelopes zeroize on drop.
+  Session cancellation is ordered atomically against keychain write admission;
+  lock/quit await admitted writes, while cancelled prompts cannot initiate writes.
 - Never log secret values via `tracing`; `Secret*` types format as `[REDACTED]`.
 - Drop and zeroize the decrypted vault immediately upon lock.
 - Clipboard auto-clear must verify that the clipboard still holds our copied
