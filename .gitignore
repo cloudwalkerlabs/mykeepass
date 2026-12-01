@@ -5,3 +5,6 @@
 __pycache__/
 *.pyc
 .envrc
+kmp/.gradle/
+kmp/**/build/
+kmp/local.properties

@@ -1,0 +1,4 @@
+headers = mykeepass_bridge.h
+headerFilter = mykeepass_bridge.h
+package = com.cloudwalkerlabs.mykeepass.bridge.cabi
+compilerOpts = -I../../../../crates/mykeepass-bridge/include
