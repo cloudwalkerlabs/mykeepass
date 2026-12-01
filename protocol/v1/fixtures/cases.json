@@ -1,0 +1,1055 @@
+{
+  "scenarios": [
+    {
+      "name": "negotiate",
+      "messages": [
+        {
+          "jsonrpc": "2.0",
+          "id": "n",
+          "method": "engine.negotiate",
+          "params": {
+            "versions": [
+              1
+            ],
+            "capabilities": [
+              "vault.basic"
+            ]
+          }
+        },
+        {
+          "jsonrpc": "2.0",
+          "id": "n",
+          "result": {
+            "version": 1,
+            "capabilities": [
+              "vault.basic"
+            ],
+            "limits": {
+              "jsonBytes": 262144,
+              "normalRequests": 32,
+              "controlRequests": 8,
+              "events": 128,
+              "chunkBytes": 65536,
+              "transferBytes": 33554432
+            }
+          }
+        }
+      ],
+      "expectation": "Select version 1; advertise implemented capabilities only."
+    },
+    {
+      "name": "unsupported-version",
+      "messages": [
+        {
+          "jsonrpc": "2.0",
+          "id": "n",
+          "method": "engine.negotiate",
+          "params": {
+            "versions": [
+              99
+            ],
+            "capabilities": []
+          }
+        },
+        {
+          "jsonrpc": "2.0",
+          "id": "n",
+          "error": {
+            "code": -32001,
+            "message": "unsupportedVersion",
+            "data": {
+              "kind": "unsupportedVersion",
+              "retryable": false
+            }
+          }
+        }
+      ],
+      "expectation": "No domain work admitted."
+    },
+    {
+      "name": "unlock",
+      "messages": [
+        {
+          "jsonrpc": "2.0",
+          "id": "u",
+          "method": "vault.unlock",
+          "params": {
+            "fileHandle": "synthetic_file_handle_001",
+            "credentials": {
+              "password": "fixture-only-password"
+            }
+          }
+        },
+        {
+          "jsonrpc": "2.0",
+          "id": "u",
+          "result": {
+            "session": "synthetic_session_000001",
+            "committedRevision": "2",
+            "persistedRevision": "2",
+            "dirty": false
+          }
+        }
+      ],
+      "expectation": "Publish fresh session only after worker completion."
+    },
+    {
+      "name": "metadata-search",
+      "messages": [
+        {
+          "jsonrpc": "2.0",
+          "id": "q",
+          "method": "entries.search",
+          "params": {
+            "session": "synthetic_session_000001",
+            "query": "Synthetic",
+            "filter": "all",
+            "limit": 200
+          }
+        },
+        {
+          "jsonrpc": "2.0",
+          "id": "q",
+          "result": {
+            "context": {
+              "session": "synthetic_session_000001",
+              "revision": "2"
+            },
+            "entries": [
+              {
+                "id": "00000000-0000-4000-8000-000000000001",
+                "groupId": "00000000-0000-4000-8000-000000000001",
+                "title": "Synthetic",
+                "username": "demo",
+                "url": "https://example.invalid",
+                "hasPassword": true,
+                "hasPasskey": false,
+                "attachmentCount": 0
+              }
+            ],
+            "nextCursor": null
+          }
+        }
+      ],
+      "expectation": "No protected values in rows."
+    },
+    {
+      "name": "details-redact-protected",
+      "messages": [
+        {
+          "jsonrpc": "2.0",
+          "id": "d",
+          "method": "entry.details",
+          "params": {
+            "session": "synthetic_session_000001",
+            "entryId": "00000000-0000-4000-8000-000000000001"
+          }
+        },
+        {
+          "jsonrpc": "2.0",
+          "id": "d",
+          "result": {
+            "context": {
+              "session": "synthetic_session_000001",
+              "revision": "2"
+            },
+            "entry": {
+              "summary": {
+                "id": "00000000-0000-4000-8000-000000000001",
+                "groupId": "00000000-0000-4000-8000-000000000001",
+                "title": "Synthetic",
+                "username": "demo",
+                "url": "https://example.invalid",
+                "hasPassword": true,
+                "hasPasskey": false,
+                "attachmentCount": 0
+              },
+              "notes": "synthetic",
+              "fields": [
+                {
+                  "name": "Password",
+                  "protected": true
+                }
+              ]
+            }
+          }
+        }
+      ],
+      "expectation": "Protected fields omit value; all results session sensitive."
+    },
+    {
+      "name": "save-failure-recovery",
+      "messages": [
+        {
+          "jsonrpc": "2.0",
+          "id": "e",
+          "method": "entry.update",
+          "params": {
+            "mutation": {
+              "session": "synthetic_session_000001",
+              "expectedRevision": "1",
+              "mutationId": "synthetic_mutation_00001"
+            },
+            "entryId": "00000000-0000-4000-8000-000000000001",
+            "patch": {
+              "title": "Changed"
+            }
+          }
+        },
+        {
+          "jsonrpc": "2.0",
+          "id": "e",
+          "error": {
+            "code": -32007,
+            "message": "saveFailed",
+            "data": {
+              "kind": "saveFailed",
+              "retryable": false,
+              "receipt": {
+                "session": "synthetic_session_000001",
+                "committedRevision": "2",
+                "persistedRevision": "1",
+                "dirty": true
+              }
+            }
+          }
+        },
+        {
+          "jsonrpc": "2.0",
+          "id": "s",
+          "method": "vault.save",
+          "params": {
+            "mutation": {
+              "session": "synthetic_session_000001",
+              "expectedRevision": "2",
+              "mutationId": "synthetic_mutation_00002"
+            }
+          }
+        },
+        {
+          "jsonrpc": "2.0",
+          "id": "s",
+          "result": {
+            "session": "synthetic_session_000001",
+            "committedRevision": "2",
+            "persistedRevision": "2",
+            "dirty": false
+          }
+        }
+      ],
+      "expectation": "Edit committed once; save retry does not create history again."
+    },
+    {
+      "name": "duplicate-mutation",
+      "messages": [
+        {
+          "jsonrpc": "2.0",
+          "id": "e",
+          "method": "entry.update",
+          "params": {
+            "mutation": {
+              "session": "synthetic_session_000001",
+              "expectedRevision": "1",
+              "mutationId": "synthetic_mutation_00001"
+            },
+            "entryId": "00000000-0000-4000-8000-000000000001",
+            "patch": {
+              "title": "Changed"
+            }
+          }
+        },
+        {
+          "jsonrpc": "2.0",
+          "id": "e",
+          "result": {
+            "session": "synthetic_session_000001",
+            "committedRevision": "2",
+            "persistedRevision": "2",
+            "dirty": false
+          }
+        },
+        {
+          "jsonrpc": "2.0",
+          "id": "e2",
+          "method": "entry.update",
+          "params": {
+            "mutation": {
+              "session": "synthetic_session_000001",
+              "expectedRevision": "1",
+              "mutationId": "synthetic_mutation_00001"
+            },
+            "entryId": "00000000-0000-4000-8000-000000000001",
+            "patch": {
+              "title": "Changed"
+            }
+          }
+        },
+        {
+          "jsonrpc": "2.0",
+          "id": "e2",
+          "result": {
+            "session": "synthetic_session_000001",
+            "committedRevision": "2",
+            "persistedRevision": "2",
+            "dirty": false
+          }
+        }
+      ],
+      "expectation": "Same ID/params returns original receipt; one mutation/history record."
+    },
+    {
+      "name": "revision-conflict",
+      "messages": [
+        {
+          "jsonrpc": "2.0",
+          "id": "e",
+          "method": "entry.update",
+          "params": {
+            "mutation": {
+              "session": "synthetic_session_000001",
+              "expectedRevision": "1",
+              "mutationId": "synthetic_mutation_00001"
+            },
+            "entryId": "00000000-0000-4000-8000-000000000001",
+            "patch": {
+              "title": "Changed"
+            }
+          }
+        },
+        {
+          "jsonrpc": "2.0",
+          "id": "e",
+          "error": {
+            "code": -32004,
+            "message": "revisionConflict",
+            "data": {
+              "kind": "revisionConflict",
+              "retryable": false
+            }
+          }
+        }
+      ],
+      "expectation": "No partial edit on mismatched current revision."
+    },
+    {
+      "name": "stale-session",
+      "messages": [
+        {
+          "jsonrpc": "2.0",
+          "id": "q",
+          "method": "entry.details",
+          "params": {
+            "session": "synthetic_session_000001",
+            "entryId": "00000000-0000-4000-8000-000000000001"
+          }
+        },
+        {
+          "jsonrpc": "2.0",
+          "id": "q",
+          "error": {
+            "code": -32003,
+            "message": "staleSession",
+            "data": {
+              "kind": "staleSession",
+              "retryable": false
+            }
+          }
+        }
+      ],
+      "expectation": "Precondition: session already revoked; reject at admission."
+    },
+    {
+      "name": "lock-during-search",
+      "messages": [
+        {
+          "jsonrpc": "2.0",
+          "id": "q",
+          "method": "entries.search",
+          "params": {
+            "session": "synthetic_session_000001",
+            "query": "Synthetic",
+            "filter": "all",
+            "limit": 10
+          }
+        },
+        {
+          "jsonrpc": "2.0",
+          "id": "l",
+          "method": "vault.lock",
+          "params": {}
+        },
+        {
+          "jsonrpc": "2.0",
+          "id": "q",
+          "error": {
+            "code": -32006,
+            "message": "cancelled",
+            "data": {
+              "kind": "cancelled",
+              "retryable": false
+            }
+          }
+        },
+        {
+          "jsonrpc": "2.0",
+          "method": "vault.locked",
+          "params": {
+            "sequence": "3",
+            "payload": {
+              "reason": "user",
+              "revokedSession": "synthetic_session_000001"
+            }
+          }
+        },
+        {
+          "jsonrpc": "2.0",
+          "id": "l",
+          "result": {
+            "state": "locked",
+            "sequence": "3"
+          }
+        }
+      ],
+      "expectation": "Hold projection before delivery; lock revokes it; no secret response escapes."
+    },
+    {
+      "name": "lock-during-unlock",
+      "messages": [
+        {
+          "jsonrpc": "2.0",
+          "id": "u",
+          "method": "vault.unlock",
+          "params": {
+            "fileHandle": "synthetic_file_handle_001",
+            "credentials": {
+              "password": "synthetic"
+            }
+          }
+        },
+        {
+          "jsonrpc": "2.0",
+          "id": "l",
+          "method": "vault.lock",
+          "params": {}
+        },
+        {
+          "jsonrpc": "2.0",
+          "id": "u",
+          "error": {
+            "code": -32006,
+            "message": "cancelled",
+            "data": {
+              "kind": "cancelled",
+              "retryable": false
+            }
+          }
+        },
+        {
+          "jsonrpc": "2.0",
+          "method": "vault.locked",
+          "params": {
+            "sequence": "1",
+            "payload": {
+              "reason": "user",
+              "revokedSession": null
+            }
+          }
+        },
+        {
+          "jsonrpc": "2.0",
+          "id": "l",
+          "result": {
+            "state": "locked",
+            "sequence": "1"
+          }
+        }
+      ],
+      "expectation": "Hold KDF completion; generation recheck prevents session publication."
+    },
+    {
+      "name": "cancel-admitted-save",
+      "messages": [
+        {
+          "jsonrpc": "2.0",
+          "id": "s",
+          "method": "vault.save",
+          "params": {
+            "mutation": {
+              "session": "synthetic_session_000001",
+              "expectedRevision": "2",
+              "mutationId": "synthetic_mutation_00001"
+            }
+          }
+        },
+        {
+          "jsonrpc": "2.0",
+          "id": "c",
+          "method": "engine.cancel",
+          "params": {
+            "requestId": "s"
+          }
+        },
+        {
+          "jsonrpc": "2.0",
+          "id": "c",
+          "result": {
+            "outcome": "admitted"
+          }
+        },
+        {
+          "jsonrpc": "2.0",
+          "id": "s",
+          "result": {
+            "session": "synthetic_session_000001",
+            "committedRevision": "2",
+            "persistedRevision": "2",
+            "dirty": false
+          }
+        }
+      ],
+      "expectation": "Precondition: save already admitted; persistence barrier finishes."
+    },
+    {
+      "name": "platform-user-cancel",
+      "messages": [
+        {
+          "jsonrpc": "2.0",
+          "method": "platform.request",
+          "params": {
+            "sequence": "1",
+            "payload": {
+              "operationId": "synthetic_operation_001",
+              "session": null,
+              "operation": "file.open",
+              "purpose": "vault",
+              "deadlineMs": 30000
+            }
+          }
+        },
+        {
+          "jsonrpc": "2.0",
+          "id": "p",
+          "method": "platform.reply",
+          "params": {
+            "operationId": "synthetic_operation_001",
+            "outcome": "cancelled"
+          }
+        },
+        {
+          "jsonrpc": "2.0",
+          "id": "p",
+          "result": {
+            "accepted": true
+          }
+        }
+      ],
+      "expectation": "Resolve pending native selection as platformCancelled without reprompt."
+    },
+    {
+      "name": "event-overflow",
+      "messages": [
+        {
+          "jsonrpc": "2.0",
+          "method": "vault.changed",
+          "params": {
+            "sequence": "1",
+            "payload": {
+              "context": {
+                "session": "synthetic_session_000001",
+                "revision": "2"
+              }
+            }
+          }
+        },
+        {
+          "jsonrpc": "2.0",
+          "method": "engine.reconcile",
+          "params": {
+            "sequence": "140",
+            "payload": {
+              "reason": "overflow"
+            }
+          }
+        },
+        {
+          "jsonrpc": "2.0",
+          "id": "st",
+          "method": "engine.status",
+          "params": {}
+        },
+        {
+          "jsonrpc": "2.0",
+          "id": "st",
+          "result": {
+            "state": "unlocked",
+            "session": "synthetic_session_000001",
+            "revision": "2",
+            "sequence": "140"
+          }
+        },
+        {
+          "jsonrpc": "2.0",
+          "id": "sn",
+          "method": "vault.snapshot",
+          "params": {
+            "session": "synthetic_session_000001"
+          }
+        },
+        {
+          "jsonrpc": "2.0",
+          "id": "sn",
+          "result": {
+            "context": {
+              "session": "synthetic_session_000001",
+              "revision": "2"
+            },
+            "persistedRevision": "2",
+            "dirty": false,
+            "sequence": "140",
+            "rootGroupId": "00000000-0000-4000-8000-000000000001"
+          }
+        }
+      ],
+      "expectation": "Clear views and resnapshot at watermark; command responses are retained."
+    },
+    {
+      "name": "queue-full",
+      "messages": [
+        {
+          "jsonrpc": "2.0",
+          "id": "q",
+          "method": "entry.details",
+          "params": {
+            "session": "synthetic_session_000001",
+            "entryId": "00000000-0000-4000-8000-000000000001"
+          }
+        },
+        {
+          "jsonrpc": "2.0",
+          "id": "q",
+          "error": {
+            "code": -32005,
+            "message": "busy",
+            "data": {
+              "kind": "busy",
+              "retryable": false
+            }
+          }
+        }
+      ],
+      "expectation": "Precondition: normal queue full but response slot reserved; control lane remains available."
+    },
+    {
+      "name": "binary-upload",
+      "messages": [
+        {
+          "jsonrpc": "2.0",
+          "id": "b",
+          "method": "transfer.begin",
+          "params": {
+            "purpose": "keyfile",
+            "direction": "upload",
+            "bytes": 3
+          }
+        },
+        {
+          "jsonrpc": "2.0",
+          "id": "b",
+          "result": {
+            "transferId": "synthetic_transfer_00001",
+            "chunkBytes": 65536
+          }
+        },
+        {
+          "jsonrpc": "2.0",
+          "id": "f",
+          "method": "transfer.finish",
+          "params": {
+            "transferId": "synthetic_transfer_00001"
+          }
+        },
+        {
+          "jsonrpc": "2.0",
+          "id": "f",
+          "result": {
+            "transferId": "synthetic_transfer_00001",
+            "bytes": 3
+          }
+        }
+      ],
+      "expectation": "Between begin and finish write bytes [1,2,3] at offset 0 on binary lane; then consume once."
+    },
+    {
+      "name": "create",
+      "messages": [
+        {
+          "jsonrpc": "2.0",
+          "id": "cr",
+          "method": "vault.create",
+          "params": {
+            "fileHandle": "synthetic_file_handle_001",
+            "name": "Synthetic",
+            "credentials": {
+              "password": "synthetic"
+            },
+            "mutationId": "synthetic_mutation_00001"
+          }
+        },
+        {
+          "jsonrpc": "2.0",
+          "id": "cr",
+          "result": {
+            "session": "synthetic_session_000001",
+            "committedRevision": "1",
+            "persistedRevision": "1",
+            "dirty": false
+          }
+        }
+      ],
+      "expectation": "Publish session only after first atomic save."
+    },
+    {
+      "name": "explicit-reveal",
+      "messages": [
+        {
+          "jsonrpc": "2.0",
+          "id": "rv",
+          "method": "entry.reveal",
+          "params": {
+            "session": "synthetic_session_000001",
+            "entryId": "00000000-0000-4000-8000-000000000001",
+            "field": "Password"
+          }
+        },
+        {
+          "jsonrpc": "2.0",
+          "id": "rv",
+          "result": {
+            "context": {
+              "session": "synthetic_session_000001",
+              "revision": "1"
+            },
+            "value": "fixture-only-secret"
+          }
+        }
+      ],
+      "expectation": "Require negotiated entry.reveal capability; clear value on lock."
+    },
+    {
+      "name": "mutation-pending",
+      "messages": [
+        {
+          "jsonrpc": "2.0",
+          "id": "ms",
+          "method": "mutation.status",
+          "params": {
+            "session": "synthetic_session_000001",
+            "mutationId": "synthetic_mutation_00001"
+          }
+        },
+        {
+          "jsonrpc": "2.0",
+          "id": "ms",
+          "result": {
+            "state": "pending"
+          }
+        }
+      ],
+      "expectation": "No mutation outcome invented while admitted worker runs."
+    },
+    {
+      "name": "transfer-abort",
+      "messages": [
+        {
+          "jsonrpc": "2.0",
+          "id": "ta",
+          "method": "transfer.abort",
+          "params": {
+            "transferId": "synthetic_transfer_00001"
+          }
+        },
+        {
+          "jsonrpc": "2.0",
+          "id": "ta",
+          "result": {
+            "aborted": true
+          }
+        }
+      ],
+      "expectation": "Idempotent cleanup; wipe owned bytes and remove staging."
+    },
+    {
+      "name": "shutdown",
+      "messages": [
+        {
+          "jsonrpc": "2.0",
+          "id": "sh",
+          "method": "engine.shutdown",
+          "params": {}
+        },
+        {
+          "jsonrpc": "2.0",
+          "id": "sh",
+          "result": {
+            "state": "stopped"
+          }
+        }
+      ],
+      "expectation": "Reply only after worker and native cleanup barriers finish."
+    },
+    {
+      "name": "scoped-file-selection",
+      "messages": [
+        {
+          "jsonrpc": "2.0",
+          "id": "pick",
+          "method": "files.select",
+          "params": {
+            "mode": "open",
+            "purpose": "vault"
+          }
+        },
+        {
+          "jsonrpc": "2.0",
+          "method": "platform.request",
+          "params": {
+            "sequence": "1",
+            "payload": {
+              "operationId": "synthetic_operation_001",
+              "session": null,
+              "operation": "file.open",
+              "purpose": "vault",
+              "deadlineMs": 30000
+            }
+          }
+        },
+        {
+          "jsonrpc": "2.0",
+          "id": "reply",
+          "method": "platform.reply",
+          "params": {
+            "operationId": "synthetic_operation_001",
+            "outcome": "ok",
+            "fileHandle": "synthetic_file_handle_001"
+          }
+        },
+        {
+          "jsonrpc": "2.0",
+          "id": "reply",
+          "result": {
+            "accepted": true
+          }
+        },
+        {
+          "jsonrpc": "2.0",
+          "id": "pick",
+          "result": {
+            "fileHandle": "synthetic_file_handle_001"
+          }
+        }
+      ],
+      "expectation": "Injected FileAccess resolver validates adapter-owned capability; no raw paths enter JSON."
+    }
+  ],
+  "invalidMessages": [
+    {
+      "name": "batch",
+      "message": [
+        {
+          "jsonrpc": "2.0",
+          "id": "x",
+          "method": "engine.status",
+          "params": {}
+        }
+      ]
+    },
+    {
+      "name": "notification",
+      "message": {
+        "jsonrpc": "2.0",
+        "method": "vault.lock",
+        "params": {}
+      }
+    },
+    {
+      "name": "unknown-version-envelope",
+      "message": {
+        "jsonrpc": "1.0",
+        "id": "x",
+        "method": "engine.status",
+        "params": {}
+      }
+    },
+    {
+      "name": "numeric-id",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "engine.status",
+        "params": {}
+      }
+    },
+    {
+      "name": "unknown-method",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "x",
+        "method": "vault.destroy",
+        "params": {}
+      }
+    },
+    {
+      "name": "unknown-param",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "x",
+        "method": "vault.lock",
+        "params": {
+          "password": "do-not-echo"
+        }
+      }
+    },
+    {
+      "name": "numeric-revision",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "x",
+        "method": "vault.save",
+        "params": {
+          "mutation": {
+            "session": "synthetic_session_000001",
+            "expectedRevision": 2,
+            "mutationId": "synthetic_mutation_00001"
+          }
+        }
+      }
+    },
+    {
+      "name": "search-too-large",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "x",
+        "method": "entries.search",
+        "params": {
+          "session": "synthetic_session_000001",
+          "query": "",
+          "filter": "all",
+          "limit": 201
+        }
+      }
+    },
+    {
+      "name": "binary-too-large",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "x",
+        "method": "transfer.begin",
+        "params": {
+          "purpose": "keyfile",
+          "direction": "upload",
+          "bytes": 33554433
+        }
+      }
+    },
+    {
+      "name": "response-both-outcomes",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "x",
+        "result": {
+          "session": "synthetic_session_000001",
+          "committedRevision": "2",
+          "persistedRevision": "2",
+          "dirty": false
+        },
+        "error": {
+          "code": -32003,
+          "message": "staleSession",
+          "data": {
+            "kind": "staleSession",
+            "retryable": false
+          }
+        }
+      }
+    },
+    {
+      "name": "save-error-without-receipt",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "x",
+        "error": {
+          "code": -32007,
+          "message": "saveFailed",
+          "data": {
+            "kind": "saveFailed",
+            "retryable": false
+          }
+        }
+      }
+    },
+    {
+      "name": "error-kind-mismatch",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "x",
+        "error": {
+          "code": -32007,
+          "message": "saveFailed",
+          "data": {
+            "kind": "cancelled",
+            "retryable": false,
+            "receipt": {
+              "session": "synthetic_session_000001",
+              "committedRevision": "1",
+              "persistedRevision": "1",
+              "dirty": false
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "completed-status-without-outcome",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "x",
+        "result": {
+          "state": "completed"
+        }
+      }
+    },
+    {
+      "name": "protected-value-in-details",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "x",
+        "result": {
+          "context": {
+            "session": "synthetic_session_000001",
+            "revision": "1"
+          },
+          "entry": {
+            "summary": {
+              "id": "00000000-0000-4000-8000-000000000001",
+              "groupId": "00000000-0000-4000-8000-000000000001",
+              "title": "Synthetic",
+              "username": "demo",
+              "url": "",
+              "hasPassword": true,
+              "hasPasskey": false,
+              "attachmentCount": 0
+            },
+            "notes": "",
+            "fields": [
+              {
+                "name": "Password",
+                "protected": true,
+                "value": "synthetic"
+              }
+            ]
+          }
+        }
+      }
+    }
+  ]
+}

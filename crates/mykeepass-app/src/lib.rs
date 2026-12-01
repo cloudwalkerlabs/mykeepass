@@ -84,3 +84,6 @@ pub fn run_gui(launch: LaunchOptions) -> iced::Result {
     .window(window_settings)
     .run()
 }
+
+#[cfg(test)]
+mod migration_baseline;

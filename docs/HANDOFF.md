@@ -6,11 +6,16 @@ hard invariants.
 
 ## Current status
 
-- **Accepted direction, implementation pending:** [ADR 0007](adr/0007-compose-multiplatform-and-embedded-json-rpc.md)
+- **Compose migration M0 in progress:** [ADR 0007](adr/0007-compose-multiplatform-and-embedded-json-rpc.md)
   adopts shared Compose Multiplatform screens over an embedded Rust JSON-RPC
   service. Retain the Rust engine and working Iced app through migration gates.
   [Migration phases M0–M7](COMPOSE_MIGRATION.md) define agent-sized tasks,
-  dependencies and acceptance criteria; start with M0 contracts and budgets.
+  dependencies and acceptance criteria. [The initial v1 contract](../protocol/README.md)
+  now freezes the M1 slice, lifecycle/queue/transfer semantics, shared schema
+  fixtures and desktop parity ledger. [Budgets and measured headless Iced
+  diagnostics](../protocol/BUDGETS.md) are committed. Native packaged startup,
+  window/tray memory and package baselines remain open; M0 is not fully accepted.
+  No dispatcher, native bridge or Compose screens are implemented yet.
 
 - **Completed:**
   - GitHub repository setup (`cloudwalkerlabs/mykeepass`, default branch
@@ -158,11 +163,16 @@ Every PR must pass all of the following before merge:
   - `iced` and desktop-only crates are not in Portable Core crates or
     `mykeepass-proxy`
 - [ ] `cargo about generate --locked --fail about.hbs -o THIRD_PARTY_LICENSES.html`
+- [ ] `python3 tools/check_protocol.py` (install `protocol/requirements.txt` in a virtual environment)
 - [ ] Relevant docs (`docs/HANDOFF.md`, `docs/ARCHITECTURE.md`, ADRs) updated
 
 ## What to build next
 
-Start [migration M0 — contracts, ownership and budgets](COMPOSE_MIGRATION.md#m0--freeze-contracts-ownership-and-budgets).
+Review the [M0 contract](../protocol/README.md), then implement
+[M1's transport-free dispatcher](COMPOSE_MIGRATION.md#m1--build-the-portable-rust-dispatcher)
+against the shared fixtures. Also finish the [isolated native Iced baseline](../protocol/BUDGETS.md#open-native-baseline-gate)
+before the M3 performance decision. This explicitly allows M1 after contract merge
+while M0's native measurement gate stays open.
 Do not replace the working Iced app or expand Compose screens before M2/M3 prove
 the bridge and shared vertical slice on desktop, Android and iOS.
 

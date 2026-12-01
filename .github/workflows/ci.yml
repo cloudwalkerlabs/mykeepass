@@ -104,6 +104,17 @@ jobs:
           tool: cargo-about@0.9
       - run: cargo about generate --locked --fail about.hbs -o THIRD_PARTY_LICENSES.html
 
+  protocol:
+    name: Embedded service contract
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r protocol/requirements.txt
+      - run: python tools/check_protocol.py
+
   packaging-lint:
     name: Packaging scripts
     runs-on: ubuntu-24.04
