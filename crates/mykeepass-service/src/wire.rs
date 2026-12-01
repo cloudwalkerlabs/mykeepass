@@ -2,7 +2,7 @@
 use std::{collections::HashSet, fmt};
 
 use serde::{
-    Deserialize, Deserializer,
+    Deserialize, Deserializer, Serialize, Serializer,
     de::{self, MapAccess, SeqAccess, Visitor},
 };
 use serde_json::value::RawValue;
@@ -11,7 +11,8 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 use crate::model::Command;
 
 /// A bounded string that never exposes its contents through Debug.
-#[derive(Clone, PartialEq, Eq, Hash, Zeroize, ZeroizeOnDrop)]
+#[derive(Clone, PartialEq, Eq, Hash, Zeroize, ZeroizeOnDrop, Serialize)]
+#[serde(transparent)]
 pub struct Text<const MIN: usize, const MAX: usize>(pub String);
 impl<const MIN: usize, const MAX: usize> fmt::Debug for Text<MIN, MAX> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -30,7 +31,8 @@ impl<'de, const MIN: usize, const MAX: usize> Deserialize<'de> for Text<MIN, MAX
 }
 
 /// An opaque token; role and lifetime checks belong to the capability owner.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
 pub struct Token(pub Text<22, 128>);
 impl<'de> Deserialize<'de> for Token {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -48,6 +50,11 @@ impl<'de> Deserialize<'de> for Token {
 
 /// Decimal u64, never a JSON number.
 pub struct Counter(pub u64);
+impl Serialize for Counter {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0.to_string())
+    }
+}
 impl<'de> Deserialize<'de> for Counter {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let value = Text::<1, 20>::deserialize(d)?;
@@ -65,6 +72,8 @@ impl<'de> Deserialize<'de> for Counter {
 }
 
 /// Canonical lowercase UUID.
+#[derive(Serialize)]
+#[serde(transparent)]
 pub struct Uuid(pub Text<36, 36>);
 impl<'de> Deserialize<'de> for Uuid {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -83,6 +92,8 @@ impl<'de> Deserialize<'de> for Uuid {
 }
 
 /// A bounded unsigned JSON integer.
+#[derive(Serialize)]
+#[serde(transparent)]
 pub struct Integer<const MIN: u64, const MAX: u64>(pub u64);
 impl<'de, const MIN: u64, const MAX: u64> Deserialize<'de> for Integer<MIN, MAX> {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -95,6 +106,8 @@ impl<'de, const MIN: u64, const MAX: u64> Deserialize<'de> for Integer<MIN, MAX>
 }
 
 /// Array whose maximum length is enforced during decoding, before growing it.
+#[derive(Serialize)]
+#[serde(transparent)]
 pub struct List<T, const MAX: usize>(pub Vec<T>);
 impl<'de, T: Deserialize<'de>, const MAX: usize> Deserialize<'de> for List<T, MAX> {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -388,4 +401,11 @@ mod tests {
         assert!(serde_json::from_value::<Text<0, 1>>(json!("é")).is_ok());
         Ok(())
     }
+}
+
+/// Header identity is reserved at synchronous submission, so duplicate active
+/// IDs cannot race an earlier response's reception before full worker decoding.
+pub(crate) fn header(bytes: &[u8]) -> Option<Text<1, 128>> {
+    let envelope: Envelope<'_> = serde_json::from_slice(bytes).ok()?;
+    (envelope.jsonrpc.0 == "2.0").then_some(envelope.id)
 }

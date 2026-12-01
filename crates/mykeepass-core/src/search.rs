@@ -218,10 +218,16 @@ fn score_entry(
         return Some(1);
     }
 
-    let title = entry.title().unwrap_or_default().to_lowercase();
-    let username = entry.username().unwrap_or_default().to_lowercase();
-    let url = entry.url().unwrap_or_default().to_lowercase();
-    let notes = entry.notes().unwrap_or_default().to_lowercase();
+    let searchable = |key| {
+        entry
+            .get_field(key)
+            .filter(|value| options.search_protected_fields || !value.is_protected())
+            .map_or_else(String::new, |value| value.expose().to_lowercase())
+    };
+    let title = searchable(FIELD_TITLE);
+    let username = searchable(FIELD_USERNAME);
+    let url = searchable(FIELD_URL);
+    let notes = searchable(FIELD_NOTES);
     let tags = entry.tags.to_lowercase();
 
     let mut total_score = 0u32;

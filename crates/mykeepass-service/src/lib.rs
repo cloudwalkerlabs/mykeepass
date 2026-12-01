@@ -11,3 +11,10 @@ pub mod wire;
 
 mod engine;
 pub use engine::{Engine, Message, Submit};
+
+mod binary;
+mod domain;
+pub mod platform;
+mod response;
+pub use binary::BinaryError;
+pub use platform::EngineConfig;

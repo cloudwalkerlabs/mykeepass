@@ -2488,9 +2488,14 @@ version = "0.1.0"
 name = "mykeepass-service"
 version = "0.1.0"
 dependencies = [
+ "mykeepass-core",
+ "mykeepass-kdbx",
+ "secrecy",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
+ "uuid",
  "zeroize",
 ]
 

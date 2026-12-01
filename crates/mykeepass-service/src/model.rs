@@ -1,8 +1,8 @@
 //! Reviewed v1 request DTOs. Every string is redacted and wiped on drop.
 use crate::wire::{Counter, Integer, List, Text, Token, Uuid, optional};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Credentials {
     pub password: Text<0, 16_384>,
@@ -10,7 +10,7 @@ pub struct Credentials {
     pub keyfile_transfer: Option<Token>,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Mutation {
     pub session: Token,
@@ -18,28 +18,28 @@ pub struct Mutation {
     pub mutation_id: Token,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct EngineNegotiate {
     pub versions: List<Integer<1, 18_446_744_073_709_551_615>, 8>,
     pub capabilities: List<Text<1, 128>, 64>,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct EngineStatus {}
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct EngineCancel {
     pub request_id: Text<1, 128>,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct EngineShutdown {}
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct VaultCreate {
     pub file_handle: Token,
@@ -48,24 +48,24 @@ pub struct VaultCreate {
     pub mutation_id: Token,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct VaultUnlock {
     pub file_handle: Token,
     pub credentials: Credentials,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct VaultLock {}
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct VaultSnapshot {
     pub session: Token,
 }
 
-#[derive(Deserialize, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum EntriesSearchFilter {
     All,
@@ -74,7 +74,7 @@ pub enum EntriesSearchFilter {
     RecycleBin,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct EntriesSearch {
     pub session: Token,
@@ -87,14 +87,14 @@ pub struct EntriesSearch {
     pub limit: Integer<1, 200>,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct EntryDetails {
     pub session: Token,
     pub entry_id: Uuid,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct EntryReveal {
     pub session: Token,
@@ -102,7 +102,7 @@ pub struct EntryReveal {
     pub field: Text<1, 128>,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct EntryUpdatePatch {
     #[serde(default, deserialize_with = "optional")]
@@ -117,7 +117,7 @@ pub struct EntryUpdatePatch {
     pub password: Option<Text<0, 16_384>>,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct EntryUpdate {
     pub mutation: Mutation,
@@ -125,41 +125,41 @@ pub struct EntryUpdate {
     pub patch: EntryUpdatePatch,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct VaultSave {
     pub mutation: Mutation,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct MutationStatus {
     pub session: Token,
     pub mutation_id: Token,
 }
 
-#[derive(Deserialize, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum FilesSelectMode {
     Open,
     Create,
 }
 
-#[derive(Deserialize, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum FilesSelectPurpose {
     Vault,
     Keyfile,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct FilesSelect {
     pub mode: FilesSelectMode,
     pub purpose: FilesSelectPurpose,
 }
 
-#[derive(Deserialize, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum PlatformReplyOutcome {
     Ok,
@@ -167,7 +167,7 @@ pub enum PlatformReplyOutcome {
     Failed,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct PlatformReply {
     pub operation_id: Token,
@@ -176,7 +176,7 @@ pub struct PlatformReply {
     pub file_handle: Option<Token>,
 }
 
-#[derive(Deserialize, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum TransferBeginPurpose {
     Keyfile,
@@ -184,14 +184,14 @@ pub enum TransferBeginPurpose {
     AttachmentExport,
 }
 
-#[derive(Deserialize, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum TransferBeginDirection {
     Upload,
     Download,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct TransferBegin {
     #[serde(default, deserialize_with = "optional")]
@@ -201,19 +201,19 @@ pub struct TransferBegin {
     pub bytes: Integer<0, 33_554_432>,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct TransferFinish {
     pub transfer_id: Token,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct TransferAbort {
     pub transfer_id: Token,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(tag = "method", content = "params", deny_unknown_fields)]
 pub enum Command {
     #[serde(rename = "engine.negotiate")]

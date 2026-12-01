@@ -429,6 +429,26 @@ impl VaultService {
         self.save_as(path)
     }
 
+    /// Persists through a host-owned scoped storage capability without assuming
+    /// it has a filesystem path. The callback must atomically replace/create the
+    /// encrypted file and implement its required backup policy. Invoke this on
+    /// the shared [`crate::VaultWorker`], just like local saves and sync commits.
+    /// Dirty state clears only after the callback succeeds; failure retains the
+    /// exact in-memory revision for an explicit retry.
+    ///
+    /// # Errors
+    /// Returns a codec, locked, or callback storage error.
+    pub fn persist_with<F>(&mut self, persist: F) -> Result<u64, VaultError>
+    where
+        F: FnOnce(&[u8]) -> Result<(), VaultError>,
+    {
+        let bytes = Zeroizing::new(self.export_bytes()?);
+        persist(&bytes)?;
+        let unlocked = self.state.as_mut().ok_or(VaultError::Locked)?;
+        unlocked.dirty = false;
+        Ok(unlocked.revision)
+    }
+
     /// Atomically saves the vault to `path` and associates `path` with the vault.
     ///
     /// # Errors
