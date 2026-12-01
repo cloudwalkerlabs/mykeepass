@@ -30,6 +30,7 @@ import kotlinx.cinterop.alloc
 import kotlinx.cinterop.allocArray
 import kotlinx.cinterop.asStableRef
 import kotlinx.cinterop.cValue
+import kotlinx.cinterop.get
 import kotlinx.cinterop.invoke
 import kotlinx.cinterop.memScoped
 import kotlinx.cinterop.ptr
@@ -144,19 +145,19 @@ internal class CInteropNativeTransport(
     }
 
     override fun receiveBlocking(): ByteArray? = memScoped {
-        val out = alloc<MyKeePassBuffer>()
-        val status = mykeepass_engine_receive(handle, out.ptr)
+        val out = allocArray<MyKeePassBuffer>(1)
+        val status = mykeepass_engine_receive(handle, out)
         if (status != MYKEEPASS_RECV_MESSAGE) {
             return null
         }
-        val bufHandle = out.handle
+        val bufHandle = out[0].handle
         return try {
-            val len = out.len.toInt()
+            val len = out[0].len.toInt()
             if (len == 0) {
                 ByteArray(0)
             } else {
-                val ptr = out.ptr ?: return null
-                ptr.readBytes(len)
+                val dataPtr = out[0].ptr ?: return null
+                dataPtr.readBytes(len)
             }
         } finally {
             mykeepass_buffer_free(bufHandle)
@@ -238,7 +239,7 @@ internal class CInteropNativeTransport(
         if (destroyed.load() || offset < 0L || maxBytes < 0) return null
         val idBytes = transferId.encodeToByteArray()
         return memScoped {
-            val out = alloc<MyKeePassBuffer>()
+            val out = allocArray<MyKeePassBuffer>(1)
             val status = idBytes.usePinned { idPinned ->
                 mykeepass_engine_read_binary(
                     handle,
@@ -246,14 +247,14 @@ internal class CInteropNativeTransport(
                     idBytes.size.toULong(),
                     offset.toULong(),
                     maxBytes.toUInt(),
-                    out.ptr,
+                    out,
                 )
             }
             if (status != MYKEEPASS_OK) return null
-            val bufHandle = out.handle
+            val bufHandle = out[0].handle
             try {
-                val len = out.len.toInt()
-                if (len == 0) ByteArray(0) else out.ptr?.readBytes(len)
+                val len = out[0].len.toInt()
+                if (len == 0) ByteArray(0) else out[0].ptr?.readBytes(len)
             } finally {
                 mykeepass_buffer_free(bufHandle)
             }

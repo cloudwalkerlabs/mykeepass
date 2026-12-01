@@ -181,6 +181,11 @@ kotlin {
         compileSdk = 36
         minSdk = 26
         withHostTestBuilder {}
+        withDeviceTestBuilder {
+            sourceSetTreeName = "test"
+        }.configure {
+            instrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        }
     }
 
     val xcf = XCFramework("MyKeePassClient")
@@ -246,6 +251,13 @@ kotlin {
                 implementation(libs.kotlin.test)
             }
         }
+        getByName("androidDeviceTest") {
+            dependencies {
+                implementation(libs.kotlin.test)
+                implementation(libs.androidx.test.runner)
+                implementation(libs.androidx.test.junit)
+            }
+        }
     }
 }
 
@@ -288,7 +300,7 @@ tasks.configureEach {
     if (name.contains("IosSimulatorArm64") && (name.startsWith("link") || name.startsWith("assemble"))) {
         dependsOn(cargoBuildIosSimulatorArm64)
     }
-    if (name == "mergeAndroidMainJniLibFolders" || name == "bundleAndroidMainAar") {
+    if (name.contains("Android") && (name.contains("JniLib") || name == "bundleAndroidMainAar")) {
         dependsOn(stageAndroidArm64NativeLib)
     }
 }

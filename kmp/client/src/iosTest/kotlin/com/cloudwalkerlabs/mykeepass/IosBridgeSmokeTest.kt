@@ -1,3 +1,5 @@
+@file:OptIn(kotlinx.cinterop.ExperimentalForeignApi::class)
+
 package com.cloudwalkerlabs.mykeepass
 
 import com.cloudwalkerlabs.mykeepass.bridge.IosScopedFile
