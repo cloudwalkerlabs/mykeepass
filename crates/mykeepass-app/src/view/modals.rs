@@ -650,9 +650,17 @@ pub fn settings_modal(app: &MyKeePassApp) -> Element<'_, Message> {
             .style(theme::secondary_button)
             .on_press(Message::CloseModal),
         button(
-            row![lucide::check().size(14), text("Save Settings").size(13)]
-                .spacing(6)
-                .align_y(Alignment::Center),
+            row![
+                lucide::check().size(14),
+                text(if app.settings_save_pending() {
+                    "Saving…"
+                } else {
+                    "Save Settings"
+                })
+                .size(13)
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
         )
         .padding([9, 18])
         .style(theme::primary_button)

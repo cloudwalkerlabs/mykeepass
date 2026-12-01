@@ -24,7 +24,7 @@ use mykeepass_platform_desktop::{
     build_secret_store, detect_system_dark_mode,
 };
 use mykeepass_sync::{RemoteStorage, SyncConfig, SyncHandle, SyncOrchestrator, SyncSnapshot};
-use mykeepass_sync_webdav::{UploadStrategy, WebDavAuth, WebDavClient, WebDavConfig};
+use mykeepass_sync_webdav::WebDavAuth;
 use secrecy::{ExposeSecret, SecretString};
 use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
@@ -33,6 +33,9 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::cli::LaunchOptions;
 use crate::clipboard_state::{ClipboardAction, ClipboardState};
 use crate::file_job::{FileJobKind, FileJobOutcome, FileJobToken, FileJobs, signal_completion};
+use crate::settings_job::{
+    PreparedClient, SettingsWorker, build_client, credential_present, resolve_auth,
+};
 
 /// Injected runtime dependencies so tests can substitute hermetic mocks while
 /// production uses native desktop adapters.
@@ -494,13 +497,7 @@ pub struct SettingsModalState {
 }
 
 impl SettingsModalState {
-    fn from_config(config: &AppConfig, secret_store: &dyn SecretStore) -> Self {
-        let has_stored_secret =
-            WebDavAuth::load_from_secret_store(secret_store, &config.webdav.credential_key)
-                .ok()
-                .flatten()
-                .is_some_and(|a| !matches!(a, WebDavAuth::None));
-
+    fn from_config(config: &AppConfig, has_stored_secret: bool) -> Self {
         Self {
             webdav_enabled: config.webdav.enabled,
             base_url: config.webdav.base_url.clone(),
@@ -759,7 +756,7 @@ pub enum Message {
     /// Browse for a custom CA PEM certificate file.
     SettingsBrowseCustomCa,
     /// File dialog returned custom CA path.
-    SettingsCustomCaPicked(Option<PathBuf>),
+    SettingsCustomCaPicked(u64, Option<PathBuf>),
     /// Toggle pin-custom-CA-only.
     SettingsTogglePinCustomCa(bool),
     /// Update poll interval input.
@@ -773,7 +770,13 @@ pub enum Message {
     /// Test WebDAV connection asynchronously.
     SettingsTestConnection,
     /// Result of async WebDAV connection test.
-    SettingsTestConnectionResult(Result<String, String>),
+    SettingsTestConnectionResult(u64, Result<String, String>),
+    /// Cached credential lookup completed.
+    SettingsCredentialsLoaded(u64, Result<bool, String>),
+    /// Serialized settings write completed.
+    SettingsSaved(u64, Result<(AppConfig, bool), String>),
+    /// HTTP client construction completed on the settings worker.
+    SyncClientPrepared(u64, Result<PreparedClient, String>),
     /// Save Settings & apply WebDAV sync configuration.
     SettingsSave,
     /// Enroll or revoke Biometric Quick-Unlock for the currently unlocked vault.
@@ -884,6 +887,15 @@ pub struct MyKeePassApp {
     quick_unlock_status: crate::quick_unlock_status::QuickUnlockStatusCache,
     file_jobs: FileJobs,
     quick_unlock_changes: crate::quick_unlock_change::QuickUnlockChanges,
+    settings_worker: SettingsWorker,
+    settings_generation: u64,
+    settings_modal_generation: u64,
+    settings_saving: Option<u64>,
+    credential_present: bool,
+    sync_generation: u64,
+    sync_prepare_requested: bool,
+    sync_preparing: bool,
+    settings_finished: Option<crate::quick_unlock_change::ChangeBarrier>,
 }
 
 impl MyKeePassApp {
@@ -905,10 +917,24 @@ impl MyKeePassApp {
 
         let now = Instant::now();
         let idle_tracker = IdleTracker::new(now, config.auto_lock_duration());
-        let settings_modal = SettingsModalState::from_config(&config, deps.secret_store.as_ref());
+        let settings_modal = SettingsModalState::from_config(&config, false);
         let system_dark_mode = deps.system_dark_mode;
 
+        let settings_worker = SettingsWorker::new(
+            config.clone(),
+            deps.paths.config_file.clone(),
+            Arc::clone(&deps.secret_store),
+        );
         let mut app = Self {
+            settings_worker,
+            settings_generation: 0,
+            settings_modal_generation: 0,
+            settings_saving: None,
+            credential_present: false,
+            sync_generation: 0,
+            sync_prepare_requested: false,
+            sync_preparing: false,
+            settings_finished: None,
             paths: deps.paths,
             config,
             secret_store: deps.secret_store,
@@ -984,7 +1010,12 @@ impl MyKeePassApp {
     /// Resolves the active Iced [`Theme`] from user preference + OS hint.
     #[must_use]
     pub fn theme(&self) -> Theme {
-        match self.config.theme {
+        let preference = if self.active_modal == Some(ActiveModal::Settings) {
+            self.settings_modal.theme
+        } else {
+            self.config.theme
+        };
+        match preference {
             ThemePreference::Dark => Theme::Dark,
             ThemePreference::Light => Theme::Light,
             ThemePreference::System => {
@@ -1095,11 +1126,62 @@ impl MyKeePassApp {
         if let Some(status) = self.refresh_quick_unlock_status() {
             task = Task::batch([task, status]);
         }
+        if self.sync_prepare_requested {
+            task = Task::batch([task, self.prepare_sync_client()]);
+        }
         task
     }
 
     #[allow(clippy::too_many_lines, clippy::match_same_arms)]
     fn update_inner(&mut self, message: Message) -> Task<Message> {
+        if self.settings_saving.is_some()
+            && matches!(
+                message,
+                Message::OpenSettings
+                    | Message::SettingsSave
+                    | Message::CloseModal
+                    | Message::SettingsToggleWebDav(_)
+                    | Message::SettingsBaseUrlChanged(_)
+                    | Message::SettingsRemotePathChanged(_)
+                    | Message::SettingsAuthKindChanged(_)
+                    | Message::SettingsUsernameChanged(_)
+                    | Message::SettingsSecretChanged(_)
+                    | Message::SettingsUploadStrategyChanged(_)
+                    | Message::SettingsCustomCaPathChanged(_)
+                    | Message::SettingsTogglePinCustomCa(_)
+                    | Message::SettingsPollIntervalChanged(_)
+                    | Message::SettingsAutoLockMinutesChanged(_)
+                    | Message::SettingsClipboardSecondsChanged(_)
+                    | Message::SettingsThemeChanged(_)
+                    | Message::SettingsTestConnection
+                    | Message::SettingsBrowseCustomCa
+                    | Message::SettingsCustomCaPicked(_, _)
+            )
+        {
+            return Task::none();
+        }
+        if matches!(message, Message::OpenSettings | Message::CloseModal) {
+            self.settings_modal_generation = self.settings_modal_generation.wrapping_add(1);
+        }
+        // Any form edit invalidates an in-flight test or picker result.
+        if matches!(
+            message,
+            Message::OpenSettings
+                | Message::CloseModal
+                | Message::SettingsToggleWebDav(_)
+                | Message::SettingsBaseUrlChanged(_)
+                | Message::SettingsRemotePathChanged(_)
+                | Message::SettingsAuthKindChanged(_)
+                | Message::SettingsUsernameChanged(_)
+                | Message::SettingsSecretChanged(_)
+                | Message::SettingsUploadStrategyChanged(_)
+                | Message::SettingsCustomCaPathChanged(_)
+                | Message::SettingsTogglePinCustomCa(_)
+        ) {
+            self.settings_generation = self.settings_generation.wrapping_add(1);
+            self.settings_modal.testing_connection = false;
+            self.settings_modal.test_result = None;
+        }
         // Freeze the request's form while its worker runs. This also rejects
         // delayed picker/input events, not just disabled widget clicks.
         if self.unlock_pending()
@@ -1128,6 +1210,10 @@ impl MyKeePassApp {
         if !matches!(
             message,
             Message::Tick(_)
+                | Message::SettingsTestConnectionResult(_, _)
+                | Message::SettingsCredentialsLoaded(_, _)
+                | Message::SettingsSaved(_, _)
+                | Message::SyncClientPrepared(_, _)
                 | Message::SyncNowCompleted(_)
                 | Message::VaultLockCompleted(_, _)
                 | Message::ClipboardCompleted(_, _)
@@ -1742,9 +1828,9 @@ impl MyKeePassApp {
             Message::OpenSettings => {
                 self.quick_unlock_status.invalidate();
                 self.settings_modal =
-                    SettingsModalState::from_config(&self.config, self.secret_store.as_ref());
+                    SettingsModalState::from_config(&self.config, self.credential_present);
                 self.active_modal = Some(ActiveModal::Settings);
-                Task::none()
+                self.load_credential_presence()
             }
             Message::SettingsToggleWebDav(v) => {
                 self.settings_modal.webdav_enabled = v;
@@ -1785,15 +1871,24 @@ impl MyKeePassApp {
                 self.settings_modal.custom_ca_path = v;
                 Task::none()
             }
-            Message::SettingsBrowseCustomCa => Task::perform(
-                async move { DesktopFileDialog::pick_pem_open(None).await },
-                Message::SettingsCustomCaPicked,
-            ),
-            Message::SettingsCustomCaPicked(Some(p)) => {
-                self.settings_modal.custom_ca_path = p.display().to_string();
+            Message::SettingsBrowseCustomCa => {
+                let generation = self.settings_generation;
+                Task::perform(
+                    async move { DesktopFileDialog::pick_pem_open(None).await },
+                    move |path| Message::SettingsCustomCaPicked(generation, path),
+                )
+            }
+            Message::SettingsCustomCaPicked(generation, path) => {
+                if generation == self.settings_generation
+                    && self.active_modal == Some(ActiveModal::Settings)
+                    && let Some(path) = path
+                {
+                    self.settings_generation = self.settings_generation.wrapping_add(1);
+                    self.settings_modal.testing_connection = false;
+                    self.settings_modal.custom_ca_path = path.display().to_string();
+                }
                 Task::none()
             }
-            Message::SettingsCustomCaPicked(None) => Task::none(),
             Message::SettingsTogglePinCustomCa(v) => {
                 self.settings_modal.pin_custom_ca_only = v;
                 Task::none()
@@ -1812,20 +1907,45 @@ impl MyKeePassApp {
             }
             Message::SettingsThemeChanged(t) => {
                 self.settings_modal.theme = t;
-                self.config.theme = t;
                 Task::none()
             }
             Message::SettingsTestConnection => self.handle_test_webdav_connection(),
-            Message::SettingsTestConnectionResult(result) => {
-                self.settings_modal.testing_connection = false;
-                self.settings_modal.test_result = Some(match result {
-                    Ok(msg) => (true, msg),
-                    Err(err) => (false, err),
-                });
+            Message::SettingsTestConnectionResult(generation, result) => {
+                if generation == self.settings_generation
+                    && self.active_modal == Some(ActiveModal::Settings)
+                {
+                    self.settings_modal.testing_connection = false;
+                    self.settings_modal.test_result = Some(match result {
+                        Ok(msg) => (true, msg),
+                        Err(err) => (false, err),
+                    });
+                }
                 Task::none()
             }
-            Message::SettingsSave => {
-                self.handle_save_settings();
+            Message::SettingsCredentialsLoaded(generation, result) => {
+                if generation == self.settings_modal_generation
+                    && self.active_modal == Some(ActiveModal::Settings)
+                {
+                    match result {
+                        Ok(present) => {
+                            self.credential_present = present;
+                            self.settings_modal.has_stored_secret = present;
+                        }
+                        Err(error) => self.settings_modal.test_result = Some((false, error)),
+                    }
+                }
+                Task::none()
+            }
+            Message::SettingsSave => self.handle_save_settings(),
+            Message::SettingsSaved(generation, result) => {
+                self.complete_settings_save(generation, result);
+                Task::none()
+            }
+            Message::SyncClientPrepared(generation, result) => {
+                if generation == self.sync_generation && self.is_unlocked() {
+                    self.sync_preparing = false;
+                    self.install_sync_client(result);
+                }
                 Task::none()
             }
             Message::SettingsToggleQuickUnlock => self.start_quick_unlock_change(),
@@ -1973,14 +2093,14 @@ impl MyKeePassApp {
         self.config.record_recent_vault(opened.path);
         self.now = Instant::now();
         self.finish_unlock_transition(opened.notice);
-        let config = self.config.clone();
-        let path = self.paths.config_file.clone();
+        let path = self.config.last_vault.clone();
         Task::perform(
-            async move {
-                tokio::task::spawn_blocking(move || config.save(&path).map_err(|e| e.to_string()))
-                    .await
-                    .unwrap_or_else(|_| Err("Configuration worker failed".into()))
-            },
+            self.settings_worker.submit(move |config, _, file| {
+                if let Some(path) = path {
+                    config.record_recent_vault(path);
+                }
+                config.save(file).map_err(|e| e.to_string())
+            }),
             Message::RecentVaultSaved,
         )
     }
@@ -2012,6 +2132,11 @@ impl MyKeePassApp {
     pub fn lock_vault(&mut self, reason: Option<&str>) -> Task<Message> {
         // Hide the workspace immediately, but finish accepted saves before
         // dropping secrets. A save future may not have been polled yet.
+        self.settings_generation = self.settings_generation.wrapping_add(1);
+        self.settings_modal_generation = self.settings_modal_generation.wrapping_add(1);
+        self.sync_generation = self.sync_generation.wrapping_add(1);
+        self.sync_prepare_requested = false;
+        self.sync_preparing = false;
         self.unlock_operation = None;
         self.file_jobs.invalidate();
         self.quick_unlock_status.invalidate();
@@ -2023,12 +2148,17 @@ impl MyKeePassApp {
         let save_finished = self.save_finished.take();
         let enrollment_finished = self.quick_unlock_changes.invalidate();
         let file_finished = self.file_jobs.barrier();
+        let settings_finished = self.settings_finished.clone();
+        let settings_flush = (self.quit_requested && self.settings_worker.pending())
+            .then(|| self.settings_worker.submit(|_, _, _| Ok(())));
         let save_pending = std::mem::take(&mut self.save_requested);
         let upgrade_pending = std::mem::take(&mut self.upgrade_requested);
         let lock_task = if save_finished.is_none()
             && file_finished.is_none()
             && enrollment_finished.is_none()
             && clipboard_finished.is_none()
+            && settings_finished.is_none()
+            && settings_flush.is_none()
             && !save_pending
             && let Ok(mut guard) = self.vault.try_lock()
         {
@@ -2045,9 +2175,20 @@ impl MyKeePassApp {
                 save_pending,
                 upgrade_pending,
             };
-            Task::perform(request.run(), |(result, clipboard)| {
-                Message::VaultLockCompleted(result, clipboard)
-            })
+            Task::perform(
+                async move {
+                    let (mut result, clipboard) = request.run().await;
+                    if let Some(barrier) = settings_finished {
+                        result =
+                            result.and(crate::quick_unlock_change::wait_for_change(barrier).await);
+                    }
+                    if let Some(flush) = settings_flush {
+                        result = result.and(flush.await);
+                    }
+                    (result, clipboard)
+                },
+                |(result, clipboard)| Message::VaultLockCompleted(result, clipboard),
+            )
         };
         if let Some(old_handle) = self.sync_handle.take()
             && let Ok(rt) = tokio::runtime::Handle::try_current()
@@ -2612,133 +2753,55 @@ impl MyKeePassApp {
     // WebDAV Sync & Settings
     // -------------------------------------------------------------------------
 
-    fn build_webdav_auth_from_modal(&self) -> Result<WebDavAuth, String> {
-        let existing = WebDavAuth::load_from_secret_store(
-            self.secret_store.as_ref(),
-            &self.config.webdav.credential_key,
-        )
-        .map_err(|e| e.to_string())?;
-
-        let secret_entered = !self.settings_modal.secret_input.is_empty();
-        let resolve_password = || -> Result<SecretString, String> {
-            if secret_entered {
-                Ok(SecretString::from(
-                    self.settings_modal.secret_input.as_str().to_owned(),
-                ))
-            } else if let Some(prev) = &existing {
-                match prev {
-                    WebDavAuth::Basic { password, .. }
-                    | WebDavAuth::Digest { password, .. }
-                    | WebDavAuth::Auto { password, .. }
-                    | WebDavAuth::Bearer(password) => Ok(password.clone()),
-                    WebDavAuth::None => Err("Please enter a WebDAV password or token".into()),
-                }
-            } else {
-                Err("Please enter a WebDAV password or token".into())
-            }
-        };
-
-        let username = self.settings_modal.username.trim().to_owned();
-        match self.settings_modal.auth_kind {
-            WebDavAuthKind::None => Ok(WebDavAuth::None),
-            WebDavAuthKind::Basic => Ok(WebDavAuth::Basic {
-                username,
-                password: resolve_password()?,
-            }),
-            WebDavAuthKind::Digest => Ok(WebDavAuth::Digest {
-                username,
-                password: resolve_password()?,
-            }),
-            WebDavAuthKind::Auto => Ok(WebDavAuth::Auto {
-                username,
-                password: resolve_password()?,
-            }),
-            WebDavAuthKind::Bearer => Ok(WebDavAuth::Bearer(resolve_password()?)),
-        }
+    /// Whether an accepted settings write is still pending.
+    #[must_use]
+    pub fn settings_save_pending(&self) -> bool {
+        self.settings_saving.is_some()
     }
 
-    fn build_webdav_client_from_config(&self) -> Result<WebDavClient, String> {
-        let webdav = &self.config.webdav;
-        if webdav.base_url.trim().is_empty() {
-            return Err("WebDAV base URL is required".into());
-        }
-        let stored_auth =
-            WebDavAuth::load_from_secret_store(self.secret_store.as_ref(), &webdav.credential_key)
-                .map_err(|e| e.to_string())?
-                .unwrap_or(WebDavAuth::None);
-
-        let strategy = match webdav.upload_strategy {
-            WebDavUploadMode::DirectPut => UploadStrategy::DirectPut,
-            WebDavUploadMode::TempPutThenMove => UploadStrategy::TempPutThenMove,
-        };
-        let mut cfg = WebDavConfig::new(webdav.base_url.trim())
-            .with_auth(stored_auth)
-            .with_upload_strategy(strategy)
-            .pin_custom_root_cas_only(webdav.pin_custom_ca_only);
-
-        if let Some(ca_path) = &webdav.custom_ca_path {
-            let pem = std::fs::read(ca_path)
-                .map_err(|e| format!("Failed to read custom root CA PEM: {e}"))?;
-            cfg = cfg.with_custom_root_ca_pem(pem);
-        }
-
-        WebDavClient::new(cfg).map_err(|e| e.to_string())
+    fn load_credential_presence(&self) -> Task<Message> {
+        let generation = self.settings_modal_generation;
+        Task::perform(
+            self.settings_worker
+                .submit(|config, secrets, _| credential_present(secrets, config)),
+            move |result| Message::SettingsCredentialsLoaded(generation, result),
+        )
     }
 
     fn handle_test_webdav_connection(&mut self) -> Task<Message> {
-        let base_url = self.settings_modal.base_url.trim().to_owned();
-        if base_url.is_empty() {
-            self.settings_modal.test_result =
-                Some((false, "Enter a WebDAV Base URL first.".into()));
+        if self.settings_modal.testing_connection
+            || self.active_modal != Some(ActiveModal::Settings)
+        {
             return Task::none();
         }
-        let auth = match self.build_webdav_auth_from_modal() {
-            Ok(a) => a,
-            Err(err) => {
-                self.settings_modal.test_result = Some((false, err));
-                return Task::none();
-            }
-        };
-        let mut cfg = WebDavConfig::new(base_url)
-            .with_auth(auth)
-            .pin_custom_root_cas_only(self.settings_modal.pin_custom_ca_only);
-        let ca_trimmed = self.settings_modal.custom_ca_path.trim();
-        if !ca_trimmed.is_empty() {
-            match std::fs::read(ca_trimmed) {
-                Ok(pem) => cfg = cfg.with_custom_root_ca_pem(pem),
-                Err(err) => {
-                    self.settings_modal.test_result =
-                        Some((false, format!("Cannot read CA PEM file: {err}")));
-                    return Task::none();
-                }
-            }
-        }
-
-        let client = match WebDavClient::new(cfg) {
-            Ok(c) => c,
-            Err(err) => {
-                self.settings_modal.test_result = Some((false, err.to_string()));
-                return Task::none();
-            }
-        };
-
+        let config = self.config_from_modal();
+        let secret = SecretString::from(self.settings_modal.secret_input.as_str().to_owned());
+        let prepared = self.settings_worker.submit(move |_, secrets, _| {
+            let auth = resolve_auth(&config, &secret, secrets)?;
+            build_client(&config, auth)
+        });
         self.settings_modal.testing_connection = true;
         self.settings_modal.test_result = None;
+        let generation = self.settings_generation;
         Task::perform(
             async move {
-                match client.test_connection().await {
-                    Ok(caps) => Ok(format!(
-                        "Connected (ETag concurrency={}, atomic MOVE={})",
-                        caps.supports_etag_concurrency, caps.supports_atomic_move
-                    )),
-                    Err(err) => Err(err.to_string()),
-                }
+                let client = prepared.await?;
+                let caps = client
+                    .0
+                    .test_connection()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(format!(
+                    "Connected (ETag concurrency={}, atomic MOVE={})",
+                    caps.supports_etag_concurrency, caps.supports_atomic_move
+                ))
             },
-            Message::SettingsTestConnectionResult,
+            move |result| Message::SettingsTestConnectionResult(generation, result),
         )
     }
 
-    fn handle_save_settings(&mut self) {
+    fn config_from_modal(&self) -> AppConfig {
+        let mut config = self.config.clone();
         let auto_lock = self
             .settings_modal
             .auto_lock_minutes_input
@@ -2759,58 +2822,111 @@ impl MyKeePassApp {
             .unwrap_or(self.config.webdav.poll_interval_secs)
             .max(15);
 
-        if self.settings_modal.webdav_enabled {
-            let auth = match self.build_webdav_auth_from_modal() {
-                Ok(a) => a,
-                Err(err) => {
-                    self.settings_modal.test_result = Some((false, err));
-                    return;
-                }
-            };
-            if let Err(err) = auth.save_to_secret_store(
-                self.secret_store.as_ref(),
-                &self.config.webdav.credential_key,
-            ) {
-                self.settings_modal.test_result = Some((
-                    false,
-                    format!("Failed to save credentials to keychain: {err}"),
-                ));
-                return;
-            }
-        }
-
-        self.config.auto_lock_minutes = auto_lock;
-        self.config.clipboard_clear_seconds = clip_secs;
-        self.config.theme = self.settings_modal.theme;
-        self.config.webdav.enabled = self.settings_modal.webdav_enabled;
-        self.config.webdav.base_url = self.settings_modal.base_url.trim().to_owned();
+        config.auto_lock_minutes = auto_lock;
+        config.clipboard_clear_seconds = clip_secs;
+        config.theme = self.settings_modal.theme;
+        config.webdav.enabled = self.settings_modal.webdav_enabled;
+        self.settings_modal
+            .base_url
+            .trim()
+            .clone_into(&mut config.webdav.base_url);
         let remote_path = self.settings_modal.remote_path.trim();
-        self.config.webdav.remote_path = if remote_path.is_empty() {
+        config.webdav.remote_path = if remote_path.is_empty() {
             "vault.kdbx".to_owned()
         } else {
             remote_path.to_owned()
         };
-        self.config.webdav.auth_kind = self.settings_modal.auth_kind;
-        self.config.webdav.username = self.settings_modal.username.trim().to_owned();
-        self.config.webdav.upload_strategy = self.settings_modal.upload_strategy;
+        config.webdav.auth_kind = self.settings_modal.auth_kind;
+        self.settings_modal
+            .username
+            .trim()
+            .clone_into(&mut config.webdav.username);
+        config.webdav.upload_strategy = self.settings_modal.upload_strategy;
         let ca_trimmed = self.settings_modal.custom_ca_path.trim();
-        self.config.webdav.custom_ca_path = if ca_trimmed.is_empty() {
+        config.webdav.custom_ca_path = if ca_trimmed.is_empty() {
             None
         } else {
             Some(PathBuf::from(ca_trimmed))
         };
-        self.config.webdav.pin_custom_ca_only = self.settings_modal.pin_custom_ca_only;
-        self.config.webdav.poll_interval_secs = poll_secs;
+        config.webdav.pin_custom_ca_only = self.settings_modal.pin_custom_ca_only;
+        config.webdav.poll_interval_secs = poll_secs;
 
-        self.idle_tracker
-            .set_timeout(self.config.auto_lock_duration());
-        let _ = self.config.save(&self.paths.config_file);
-        self.settings_modal.clear_secrets();
-        self.active_modal = None;
+        config
+    }
 
-        self.restart_sync_orchestrator_if_enabled();
-        self.update_tray_status();
-        self.set_notice(NoticeLevel::Success, "Settings saved");
+    fn handle_save_settings(&mut self) -> Task<Message> {
+        if self.settings_saving.is_some() || self.active_modal != Some(ActiveModal::Settings) {
+            return Task::none();
+        }
+        self.settings_generation = self.settings_generation.wrapping_add(1);
+        let generation = self.settings_generation;
+        self.settings_saving = Some(generation);
+        let mut config = self.config_from_modal();
+        let secret = SecretString::from(self.settings_modal.secret_input.as_str().to_owned());
+        let (finished, completion) = tokio::sync::watch::channel(None);
+        self.settings_finished = Some(completion);
+        Task::perform(
+            self.settings_worker.submit(move |current, secrets, file| {
+                let result = (|| {
+                    // Recent-vault commands and settings commands share one ordered writer.
+                    config.recent_vaults.clone_from(&current.recent_vaults);
+                    config.last_vault.clone_from(&current.last_vault);
+                    if config.webdav.enabled {
+                        let auth = resolve_auth(&config, &secret, secrets)?;
+                        build_client(&config, auth.clone())?;
+                        auth.save_to_secret_store(secrets, &config.webdav.credential_key)
+                            .map_err(|e| e.to_string())?;
+                    }
+                    let present = credential_present(secrets, &config)?;
+                    config.save(file).map_err(|e| e.to_string())?;
+                    *current = config.clone();
+                    Ok((config, present))
+                })();
+                let _ = finished.send(Some(result.as_ref().map(|_| ()).map_err(Clone::clone)));
+                result
+            }),
+            move |result| Message::SettingsSaved(generation, result),
+        )
+    }
+
+    fn complete_settings_save(
+        &mut self,
+        generation: u64,
+        result: Result<(AppConfig, bool), String>,
+    ) {
+        if self.settings_saving != Some(generation) {
+            return;
+        }
+        self.settings_saving = None;
+        self.settings_finished = None;
+        match result {
+            Ok((mut config, present)) => {
+                // A later unlock may already have updated the UI's recent paths.
+                config.recent_vaults.clone_from(&self.config.recent_vaults);
+                config.last_vault.clone_from(&self.config.last_vault);
+                self.config = config;
+                self.credential_present = present;
+                self.idle_tracker
+                    .set_timeout(self.config.auto_lock_duration());
+                self.restart_sync_orchestrator_if_enabled();
+                if generation == self.settings_generation
+                    && self.active_modal == Some(ActiveModal::Settings)
+                {
+                    self.settings_modal.clear_secrets();
+                    self.active_modal = None;
+                    self.set_notice(NoticeLevel::Success, "Settings saved");
+                }
+            }
+            Err(error) => {
+                if generation == self.settings_generation
+                    && self.active_modal == Some(ActiveModal::Settings)
+                {
+                    self.settings_modal.test_result = Some((false, error));
+                } else {
+                    self.set_notice(NoticeLevel::Error, format!("Settings save failed: {error}"));
+                }
+            }
+        }
     }
 
     /// Whether an enrollment command is still running, including a cancelled
@@ -2893,6 +3009,9 @@ impl MyKeePassApp {
     }
 
     fn restart_sync_orchestrator_if_enabled(&mut self) {
+        self.sync_generation = self.sync_generation.wrapping_add(1);
+        self.sync_prepare_requested = false;
+        self.sync_preparing = false;
         if let Some(old) = self.sync_handle.take()
             && let Ok(rt) = tokio::runtime::Handle::try_current()
         {
@@ -2909,15 +3028,35 @@ impl MyKeePassApp {
             return;
         }
 
-        let Ok(client) = self.build_webdav_client_from_config() else {
-            self.sync_snapshot = SyncSnapshot {
-                status: mykeepass_sync::SyncStatus::Disabled,
-                last_error: Some("Invalid WebDAV configuration".into()),
-                ..SyncSnapshot::default()
-            };
-            return;
-        };
+        self.sync_prepare_requested = true;
+    }
 
+    fn prepare_sync_client(&mut self) -> Task<Message> {
+        self.sync_prepare_requested = false;
+        self.sync_preparing = true;
+        let config = self.config.clone();
+        let generation = self.sync_generation;
+        Task::perform(
+            self.settings_worker.submit(move |_, secrets, _| {
+                let auth =
+                    WebDavAuth::load_from_secret_store(secrets, &config.webdav.credential_key)
+                        .map_err(|e| e.to_string())?
+                        .unwrap_or(WebDavAuth::None);
+                build_client(&config, auth)
+            }),
+            move |result| Message::SyncClientPrepared(generation, result),
+        )
+    }
+
+    fn install_sync_client(&mut self, result: Result<PreparedClient, String>) {
+        let client = match result {
+            Ok(client) => client,
+            Err(error) => {
+                self.sync_snapshot.last_error = Some(error.clone());
+                self.set_notice(NoticeLevel::Error, error);
+                return;
+            }
+        };
         let Ok(rt) = tokio::runtime::Handle::try_current() else {
             // Headless unit test without Tokio runtime active.
             return;
@@ -2926,7 +3065,7 @@ impl MyKeePassApp {
         let mut sync_cfg = SyncConfig::new(self.config.webdav.remote_path.clone());
         sync_cfg.poll_interval = Duration::from_secs(self.config.webdav.poll_interval_secs.max(15));
 
-        let storage: Arc<dyn RemoteStorage> = Arc::new(client);
+        let storage: Arc<dyn RemoteStorage> = client.0;
         let backup: Arc<dyn BackupStore> = Arc::clone(&self.backup_store) as Arc<dyn BackupStore>;
         let vault = Arc::clone(&self.vault);
 
@@ -2953,10 +3092,7 @@ impl MyKeePassApp {
             return Task::none();
         }
         if !self.config.webdav.enabled {
-            self.active_modal = Some(ActiveModal::Settings);
-            self.settings_modal =
-                SettingsModalState::from_config(&self.config, self.secret_store.as_ref());
-            return Task::none();
+            return self.update_inner(Message::OpenSettings);
         }
 
         if let Some(handle) = self.sync_handle.as_ref().map(Arc::clone) {
@@ -2973,39 +3109,11 @@ impl MyKeePassApp {
             );
         }
 
-        let client = match self.build_webdav_client_from_config() {
-            Ok(c) => c,
-            Err(err) => {
-                self.set_notice(NoticeLevel::Error, err);
-                return Task::none();
-            }
-        };
-
-        let vault = Arc::clone(&self.vault);
-        let backup: Arc<dyn BackupStore> = Arc::clone(&self.backup_store) as Arc<dyn BackupStore>;
-        let remote_path = self.config.webdav.remote_path.clone();
-        self.sync_snapshot.status = mykeepass_sync::SyncStatus::Syncing;
-        self.update_tray_status();
-
-        Task::perform(
-            async move {
-                let mut session = mykeepass_sync::SyncSessionState::default();
-                let result = mykeepass_sync::sync_once(
-                    &vault,
-                    &client,
-                    &remote_path,
-                    &mut session,
-                    Some(backup.as_ref()),
-                    mykeepass_sync::SyncCycleOptions::default(),
-                )
-                .await;
-                match result {
-                    Ok(outcome) => Ok(format!("Sync complete: {:?}", outcome.action)),
-                    Err(err) => Err(format!("Sync failed: {err}")),
-                }
-            },
-            Message::SyncNowCompleted,
-        )
+        if !self.sync_preparing {
+            self.restart_sync_orchestrator_if_enabled();
+        }
+        self.set_notice(NoticeLevel::Info, "Preparing WebDAV sync");
+        Task::none()
     }
 
     // -------------------------------------------------------------------------
@@ -3533,3 +3641,7 @@ fn apply_draft_to_entry(entry: &mut Entry, draft: &EntryDraft) {
 
     draft.tags.trim().clone_into(&mut entry.tags);
 }
+
+#[cfg(test)]
+#[path = "settings_tests.rs"]
+mod settings_tests;

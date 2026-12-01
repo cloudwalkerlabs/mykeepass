@@ -99,6 +99,22 @@ verified clear resolves them. At the cap it must resolve ownership before
 attempting another write. Content comparisons remain constant-time, and
 unrelated user contents are preserved. See UI-07 in the blocking-work audit.
 
+Desktop settings use a dedicated `SettingsWorker` with a bounded nonblocking
+command queue and async completion receivers. It owns the latest persisted
+configuration and orders settings saves with recent-vault updates, preventing
+older snapshots from overwriting newer settings. Commands are admitted before
+their returned futures are polled. The worker performs keychain reads/writes,
+custom CA reads, PEM parsing, HTTP client construction and config persistence;
+HTTP requests continue on async transport. Passwords/tokens remain in secrecy
+containers and only credential-presence metadata reaches the form.
+
+One settings save freezes its draft until completion; failures preserve input
+for retry. Modal/form and sync generations discard stale status, test, picker
+and client completions. Accepted settings writes are global, survive vault lock,
+and update current configuration even when their originating modal is gone.
+Lock drops decrypted vault data before awaiting settings persistence; quit also
+flushes queued configuration work. Startup config loading remains UI-11 debt.
+
 UI surfaces use borders without blurred shadows for tiny-skia redraws.
 The [desktop blocking-work audit](UI_BLOCKING_AUDIT.md) records unresolved
 mutation, platform, projection and sync executor paths. Sync still invokes

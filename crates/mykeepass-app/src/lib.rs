@@ -8,6 +8,8 @@ mod clipboard_state;
 mod file_job;
 mod quick_unlock_change;
 mod quick_unlock_status;
+mod settings_job;
+pub use settings_job::PreparedClient;
 pub mod state;
 pub mod theme;
 mod vault_job;

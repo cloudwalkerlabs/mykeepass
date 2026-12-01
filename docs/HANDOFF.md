@@ -96,9 +96,15 @@ native worker. The UI caches countdown metadata and bounds outstanding requests.
 Lock/manual clear revoke late copies; lock/quit await cleanup while dropping
 decrypted vault data independently of clipboard IPC. Ownership survives clear
 failures for retry, and failed native writes retain bounded candidate hashes.
+Settings open/save/test and sync client preparation now use a dedicated worker
+with a bounded queue. Credential access, CA loading, client construction and
+config writes run there; recent-vault saves share the same ordered config owner.
+Views cache credential presence and generations reject stale modal, picker, test
+and sync-startup completions. Accepted global settings writes finish across lock;
+quit flushes pending config work, and errors remain visible for retry.
 **The remaining desktop is not yet fully nonblocking:** queued mutation
-commands, settings load/save, projections and sync CPU/disk work remain open
-findings. Prioritize UI-08 and migrating CRUD/sync onto the async service next.
+commands, startup loading, projections and sync CPU/disk work remain open
+findings. Prioritize migrating CRUD/sync onto the async service next.
 Do not treat the earlier Phase 3 functional completion as responsiveness
 acceptance. See
 [ADR 0006](adr/0006-async-vault-service-and-worker-scheduling.md).

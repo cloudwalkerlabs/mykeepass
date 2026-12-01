@@ -1171,7 +1171,15 @@ async fn keychain_status_result_from_an_old_session_cannot_populate_settings() -
     gui.app.biometric_gate = backend.clone();
     gui.app.secret_store = backend.clone();
     let job = gui.app.update(Message::OpenSettings);
-    let running = tokio::spawn(async move { next_output(job).await.map_err(|e| e.to_string()) });
+    let running = tokio::spawn(async move {
+        let mut stream = task::into_stream(job).ok_or("missing status task")?;
+        while let Some(action) = stream.next().await {
+            if let Action::Output(message @ Message::QuickUnlockStatusCompleted(_, _)) = action {
+                return Ok::<_, String>(message);
+            }
+        }
+        Err("missing status completion".into())
+    });
     let (queried_key, worker_thread) = tokio::time::timeout(Duration::from_secs(5), started.recv())
         .await?
         .ok_or("status worker did not start")?;
