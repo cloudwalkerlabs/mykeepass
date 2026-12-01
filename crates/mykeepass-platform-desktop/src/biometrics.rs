@@ -9,7 +9,10 @@
 //!   pure-Rust `zbus` D-Bus with graceful master-password fallback on headless systems.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU8, Ordering},
+};
 
 use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
@@ -17,7 +20,7 @@ use mykeepass_core::{BiometricGate, PlatformError, SecretStore};
 use rand::RngCore;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// Biometric gate that always reports unavailable (useful as a safe fallback and in tests).
 #[derive(Debug, Default, Clone, Copy)]
@@ -276,9 +279,11 @@ impl std::fmt::Debug for UnsealedQuickCredentials {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 struct SealedPayload {
     password: Option<String>,
+    // An OS path is metadata, not keyfile contents.
+    #[zeroize(skip)]
     keyfile_path: Option<PathBuf>,
     // Retained only to reject legacy hardware-bound enrollments explicitly.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -291,9 +296,94 @@ struct SealedPayload {
 /// random 256-bit `ChaCha20Poly1305` key + 96-bit nonce and stores the envelope
 /// in the platform keychain (`SecretStore`). Unsealing ALWAYS requires
 /// [`BiometricGate::verify`] to succeed first.
+#[derive(Clone)]
 pub struct QuickUnlockManager {
     secret_store: Arc<dyn SecretStore>,
     biometric_gate: Arc<dyn BiometricGate>,
+}
+
+/// Cached host availability and enrollment for one vault key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuickUnlockStatus {
+    /// Whether the host supports biometric verification.
+    pub available: bool,
+    /// Whether a sealed credential was found. False when availability is false,
+    /// in which case the keychain lookup is skipped.
+    pub enrolled: bool,
+}
+
+/// Captured intent and credentials for an async enrollment change.
+pub struct QuickUnlockEnrollment {
+    /// Vault key captured when the user requested the change.
+    pub vault_key: String,
+    /// Explicit desired state; retries never invert a completed change.
+    pub enabled: bool,
+    /// Master password, needed only when enabling enrollment.
+    pub password: Option<SecretString>,
+    /// Optional keyfile path, needed only when enabling enrollment.
+    pub keyfile_path: Option<PathBuf>,
+}
+
+/// Enrollment result containing no credentials.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuickUnlockChange {
+    /// Enrollment is enabled (including an already-enabled no-op).
+    Enabled,
+    /// Enrollment is disabled (including an already-disabled no-op).
+    Disabled,
+    /// Cancelled before a keychain write was admitted.
+    Cancelled,
+}
+
+const CHANGE_PENDING: u8 = 0;
+const CHANGE_WRITING: u8 = 1;
+const CHANGE_CANCELLED: u8 = 2;
+const CHANGE_FINISHED: u8 = 3;
+
+/// Linearizes session cancellation against admission of a keychain write.
+/// Native prompts cannot necessarily be interrupted. A cancelled pending
+/// operation will not write after its prompt or lookup eventually returns.
+/// Create one operation per command; clones share its cancellation state.
+#[derive(Debug, Clone, Default)]
+pub struct QuickUnlockOperation {
+    phase: Arc<AtomicU8>,
+}
+
+impl QuickUnlockOperation {
+    /// Cancels pending work. Returns true if a write was already admitted;
+    /// callers must then await that operation's completion before lock/quit.
+    /// Such writes finish with their captured vault key and credentials.
+    #[must_use]
+    pub fn cancel(&self) -> bool {
+        matches!(
+            self.phase.compare_exchange(
+                CHANGE_PENDING,
+                CHANGE_CANCELLED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ),
+            Err(CHANGE_WRITING | CHANGE_FINISHED)
+        )
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.phase.load(Ordering::Acquire) == CHANGE_CANCELLED
+    }
+
+    fn begin_write(&self) -> bool {
+        self.phase
+            .compare_exchange(
+                CHANGE_PENDING,
+                CHANGE_WRITING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    fn finish_write(&self) {
+        self.phase.store(CHANGE_FINISHED, Ordering::Release);
+    }
 }
 
 impl QuickUnlockManager {
@@ -304,6 +394,101 @@ impl QuickUnlockManager {
             secret_store,
             biometric_gate,
         }
+    }
+
+    /// Queries native availability and keychain enrollment on a blocking worker.
+    ///
+    /// The async interface lets callers handle deferred completion without
+    /// depending on how the underlying native APIs wait. It does not prompt
+    /// for biometric verification or unseal credentials.
+    ///
+    /// # Errors
+    /// Returns a keychain error or worker failure. Requires a Tokio runtime.
+    pub async fn query_status(
+        &self,
+        vault_key: String,
+    ) -> Result<QuickUnlockStatus, PlatformError> {
+        let manager = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let available = manager.is_biometric_available();
+            let enrolled = available
+                && manager
+                    .secret_store
+                    .get_secret(&storage_key(&vault_key))?
+                    .is_some();
+            Ok(QuickUnlockStatus {
+                available,
+                enrolled,
+            })
+        })
+        .await
+        .map_err(|_| PlatformError::Backend("quick-unlock status worker failed".into()))?
+    }
+
+    /// Applies an explicit enrollment change on a blocking worker.
+    /// Lookup, human verification, envelope encryption and keychain mutation all
+    /// stay off the caller's executor. Cancellation precedes write admission;
+    /// admitted writes finish even if the session is subsequently cancelled.
+    ///
+    /// # Errors
+    /// Returns a native, keychain or worker error. Requires a Tokio runtime.
+    pub async fn change_enrollment(
+        &self,
+        request: QuickUnlockEnrollment,
+        operation: QuickUnlockOperation,
+    ) -> Result<QuickUnlockChange, PlatformError> {
+        let manager = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut request = request;
+            if operation.is_cancelled() {
+                return Ok(QuickUnlockChange::Cancelled);
+            }
+            let key = storage_key(&request.vault_key);
+            let enrolled = manager.secret_store.get_secret(&key)?.is_some();
+            if operation.is_cancelled() {
+                return Ok(QuickUnlockChange::Cancelled);
+            }
+            if enrolled == request.enabled {
+                return Ok(if enrolled {
+                    QuickUnlockChange::Enabled
+                } else {
+                    QuickUnlockChange::Disabled
+                });
+            }
+            if request.enabled {
+                match manager
+                    .biometric_gate
+                    .verify("Enable Biometric Quick-Unlock for MyKeePass")
+                {
+                    Ok(()) => {}
+                    Err(PlatformError::Cancelled) => return Ok(QuickUnlockChange::Cancelled),
+                    Err(error) => return Err(error),
+                }
+                if operation.is_cancelled() {
+                    return Ok(QuickUnlockChange::Cancelled);
+                }
+                let envelope =
+                    seal_credentials(request.password.as_ref(), request.keyfile_path.take())?;
+                drop(request.password.take());
+                if !operation.begin_write() {
+                    return Ok(QuickUnlockChange::Cancelled);
+                }
+                let result = manager.secret_store.set_secret(&key, &envelope);
+                operation.finish_write();
+                result?;
+                Ok(QuickUnlockChange::Enabled)
+            } else {
+                if !operation.begin_write() {
+                    return Ok(QuickUnlockChange::Cancelled);
+                }
+                let result = manager.secret_store.delete_secret(&key);
+                operation.finish_write();
+                result?;
+                Ok(QuickUnlockChange::Disabled)
+            }
+        })
+        .await
+        .map_err(|_| PlatformError::Backend("quick-unlock enrollment worker failed".into()))?
     }
 
     /// Returns `true` if the host supports biometric quick-unlock.
@@ -335,32 +520,7 @@ impl QuickUnlockManager {
     ) -> Result<(), PlatformError> {
         self.biometric_gate.verify(reason)?;
 
-        let payload = SealedPayload {
-            password: password.map(|s| s.expose_secret().to_owned()),
-            keyfile_path,
-            yubikey_slot: None,
-        };
-        let plaintext =
-            Zeroizing::new(serde_json::to_vec(&payload).map_err(|e| {
-                PlatformError::Backend(format!("failed to encode quick-unlock: {e}"))
-            })?);
-
-        let mut raw_key = Zeroizing::new([0u8; 32]);
-        let mut raw_nonce = [0u8; 12];
-        rand::rngs::OsRng.fill_bytes(&mut *raw_key);
-        rand::rngs::OsRng.fill_bytes(&mut raw_nonce);
-
-        let cipher = ChaCha20Poly1305::new(Key::from_slice(&*raw_key));
-        let ciphertext = cipher
-            .encrypt(Nonce::from_slice(&raw_nonce), plaintext.as_ref())
-            .map_err(|e| PlatformError::Backend(format!("quick-unlock encryption failed: {e}")))?;
-
-        // Envelope layout: MAGIC (4) || KEY (32) || NONCE (12) || CIPHERTEXT
-        let mut envelope = Zeroizing::new(Vec::with_capacity(4 + 32 + 12 + ciphertext.len()));
-        envelope.extend_from_slice(ENVELOPE_MAGIC);
-        envelope.extend_from_slice(&*raw_key);
-        envelope.extend_from_slice(&raw_nonce);
-        envelope.extend_from_slice(&ciphertext);
+        let envelope = seal_credentials(password, keyfile_path)?;
 
         self.secret_store
             .set_secret(&storage_key(vault_key), &envelope)
@@ -401,11 +561,11 @@ impl QuickUnlockManager {
                 .decrypt(nonce, ciphertext)
                 .map_err(|_| PlatformError::Backend("quick-unlock decryption failed".into()))?,
         );
-        let payload: SealedPayload = serde_json::from_slice(&plaintext).map_err(|e| {
+        let mut payload: SealedPayload = serde_json::from_slice(&plaintext).map_err(|e| {
             PlatformError::Backend(format!("corrupt quick-unlock payload JSON: {e}"))
         })?;
 
-        let password = payload.password.map(SecretString::from);
+        let password = payload.password.take().map(SecretString::from);
         if payload.yubikey_slot.is_some() {
             return Err(PlatformError::Unavailable(
                 "YubiKey quick-unlock is no longer supported; use a compatible password manager for this vault".into(),
@@ -414,7 +574,7 @@ impl QuickUnlockManager {
 
         Ok(UnsealedQuickCredentials {
             password,
-            keyfile_path: payload.keyfile_path,
+            keyfile_path: payload.keyfile_path.take(),
         })
     }
 
@@ -425,6 +585,40 @@ impl QuickUnlockManager {
     pub fn revoke(&self, vault_key: &str) -> Result<(), PlatformError> {
         self.secret_store.delete_secret(&storage_key(vault_key))
     }
+}
+
+fn seal_credentials(
+    password: Option<&SecretString>,
+    keyfile_path: Option<PathBuf>,
+) -> Result<Zeroizing<Vec<u8>>, PlatformError> {
+    let payload = SealedPayload {
+        password: password.map(|s| s.expose_secret().to_owned()),
+        keyfile_path,
+        yubikey_slot: None,
+    };
+    let plaintext = Zeroizing::new(
+        serde_json::to_vec(&payload)
+            .map_err(|e| PlatformError::Backend(format!("failed to encode quick-unlock: {e}")))?,
+    );
+
+    let mut raw_key = Zeroizing::new([0u8; 32]);
+    let mut raw_nonce = [0u8; 12];
+    rand::rngs::OsRng.fill_bytes(&mut *raw_key);
+    rand::rngs::OsRng.fill_bytes(&mut raw_nonce);
+
+    let cipher = ChaCha20Poly1305::new(Key::from_slice(&*raw_key));
+    let ciphertext = cipher
+        .encrypt(Nonce::from_slice(&raw_nonce), plaintext.as_ref())
+        .map_err(|e| PlatformError::Backend(format!("quick-unlock encryption failed: {e}")))?;
+
+    // Envelope layout: MAGIC (4) || KEY (32) || NONCE (12) || CIPHERTEXT
+    let mut envelope = Zeroizing::new(Vec::with_capacity(4 + 32 + 12 + ciphertext.len()));
+    envelope.extend_from_slice(ENVELOPE_MAGIC);
+    envelope.extend_from_slice(&*raw_key);
+    envelope.extend_from_slice(&raw_nonce);
+    envelope.extend_from_slice(&ciphertext);
+
+    Ok(envelope)
 }
 
 fn storage_key(vault_key: &str) -> String {

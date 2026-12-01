@@ -52,11 +52,24 @@ enabled (matching `cloudwalkerlabs/ferryapp`):
 - Wrap master keys, passwords, protected KDBX XML values, passkey private key
   PEMs, WebDAV passwords, and NaCl private keys in `secrecy::SecretBox` /
   `SecretString` (`ZeroizeOnDrop`).
+- Attachment read buffers and generated keyfile XML stay in `Zeroizing`
+  containers on workers; only completion metadata reaches the UI. Attachment
+  ingress also zeroizes buffers on invalid-entry errors and binary-pool
+  deduplication.
+- Biometric enrollment requests carry passwords in `SecretString`; their
+  temporary serialized password payloads and envelopes zeroize on drop.
+  Session cancellation is ordered atomically against keychain write admission;
+  lock/quit await admitted writes, while cancelled prompts cannot initiate writes.
 - Never log secret values via `tracing`; `Secret*` types format as `[REDACTED]`.
 - Drop and zeroize the decrypted vault immediately upon lock.
 - Clipboard auto-clear must verify that the clipboard still holds our copied
   secret before clearing it, and set OS concealed/transient hints where
-  supported.
+  supported. Clipboard IPC and expiry run on a dedicated worker; queued values
+  are `SecretString` and UI receipts contain metadata only. Session revocation
+  and ordered cleanup prevent late copies after lock/quit. Read/clear failures
+  retain ownership for retry. Failed writes retain up to eight possible
+  ownership hashes; further copies first resolve that uncertainty rather than
+  dropping a possibly owned secret.
 
 ## 4. Automated Audit & License Gates
 

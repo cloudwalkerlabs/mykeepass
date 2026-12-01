@@ -21,6 +21,9 @@ pub enum PlatformError {
 /// Errors returned by [`crate::VaultService`] and core vault operations.
 #[derive(Debug, Error)]
 pub enum VaultError {
+    /// A blocking vault worker failed before returning a result.
+    #[error("vault worker failed")]
+    WorkerFailed,
     /// Vault is currently locked and must be unlocked before accessing data.
     #[error("vault is locked")]
     Locked,

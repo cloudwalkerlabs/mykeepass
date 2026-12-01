@@ -184,16 +184,18 @@ struct PendingClear {
     deadline: Option<Instant>,
 }
 
-/// High-level clipboard controller with timed auto-clear and ownership verification.
+/// Synchronous clipboard engine with expiry and ownership verification.
+/// Interactive callers should use [`ClipboardService`], which schedules this
+/// engine and its native backend on a dedicated worker.
 pub struct ClipboardManager {
     backend: std::sync::Arc<dyn ClipboardBackend>,
-    pending: Option<PendingClear>,
+    pending: Vec<PendingClear>,
 }
 
 impl std::fmt::Debug for ClipboardManager {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ClipboardManager")
-            .field("has_pending_clear", &self.pending.is_some())
+            .field("has_pending_clear", &!self.pending.is_empty())
             .finish_non_exhaustive()
     }
 }
@@ -204,7 +206,7 @@ impl ClipboardManager {
     pub fn new(backend: std::sync::Arc<dyn ClipboardBackend>) -> Self {
         Self {
             backend,
-            pending: None,
+            pending: Vec::new(),
         }
     }
 
@@ -225,7 +227,7 @@ impl ClipboardManager {
         ttl: Option<Duration>,
         now: Instant,
     ) -> Result<(), PlatformError> {
-        self.copy_str(label, secret.expose_secret(), ttl, now)
+        self.copy_str(label, secret.expose_secret(), ttl, || now)
     }
 
     /// Copies plain text (such as a username or URL) and optionally arms auto-clear.
@@ -239,7 +241,7 @@ impl ClipboardManager {
         ttl: Option<Duration>,
         now: Instant,
     ) -> Result<(), PlatformError> {
-        self.copy_str(label, text, ttl, now)
+        self.copy_str(label, text, ttl, || now)
     }
 
     fn copy_str(
@@ -247,23 +249,45 @@ impl ClipboardManager {
         label: impl Into<String>,
         value: &str,
         ttl: Option<Duration>,
-        now: Instant,
+        now: impl FnOnce() -> Instant,
     ) -> Result<(), PlatformError> {
-        self.backend.set_text(value)?;
+        // A failed native set may still have changed the clipboard. Retain the
+        // previous and attempted ownership hashes until a successful write or
+        // verified clear resolves that uncertainty. Bound repeated failures.
+        if self.pending.len() >= 8 {
+            self.clear_if_owned()?;
+        }
         let hash = sha256_bytes(value.as_bytes());
-        self.pending = Some(PendingClear {
+        let result = self.backend.set_text(value);
+        if result.is_ok() {
+            self.pending.clear();
+        }
+        self.pending.push(PendingClear {
             label: label.into(),
             expected_sha256: hash,
-            deadline: ttl.map(|d| now + d),
+            deadline: ttl.map(|duration| now() + duration),
         });
-        Ok(())
+        result
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        self.pending
+            .iter()
+            .filter_map(|pending| pending.deadline)
+            .min()
+    }
+
+    fn retry_after_failure(&mut self) {
+        for pending in &mut self.pending {
+            pending.deadline = Some(Instant::now() + Duration::from_secs(1));
+        }
     }
 
     /// Returns `(label, remaining_seconds)` if a timed auto-clear countdown is active.
     #[must_use]
     pub fn active_countdown(&self, now: Instant) -> Option<(&str, u64)> {
-        let pending = self.pending.as_ref()?;
-        let deadline = pending.deadline?;
+        let pending = self.pending.last()?;
+        let deadline = self.deadline()?;
         let remaining = deadline.saturating_duration_since(now);
         Some((pending.label.as_str(), remaining.as_secs()))
     }
@@ -271,7 +295,7 @@ impl ClipboardManager {
     /// Returns `true` if a clipboard secret is currently being tracked for clearing.
     #[must_use]
     pub const fn has_pending(&self) -> bool {
-        self.pending.is_some()
+        !self.pending.is_empty()
     }
 
     /// Checks whether the auto-clear timer has expired at `now`, clearing the clipboard
@@ -280,11 +304,7 @@ impl ClipboardManager {
     /// # Errors
     /// Returns [`PlatformError`] if clipboard access fails while clearing.
     pub fn tick(&mut self, now: Instant) -> Result<ClipboardTickOutcome, PlatformError> {
-        let expired = self
-            .pending
-            .as_ref()
-            .and_then(|p| p.deadline)
-            .is_some_and(|d| now >= d);
+        let expired = self.deadline().is_some_and(|deadline| now >= deadline);
         if !expired {
             return Ok(ClipboardTickOutcome::NoAction);
         }
@@ -297,17 +317,26 @@ impl ClipboardManager {
     /// # Errors
     /// Returns [`PlatformError`] if clearing fails.
     pub fn clear_if_owned(&mut self) -> Result<ClipboardTickOutcome, PlatformError> {
-        let Some(pending) = self.pending.take() else {
+        if self.pending.is_empty() {
             return Ok(ClipboardTickOutcome::NoAction);
-        };
+        }
         let Some(current) = self.backend.get_text()? else {
+            self.pending.clear();
             return Ok(ClipboardTickOutcome::SkippedUserModified);
         };
         let current_hash = sha256_bytes(current.as_bytes());
-        if bool::from(current_hash.ct_eq(&*pending.expected_sha256)) {
+        let matches = self
+            .pending
+            .iter()
+            .fold(subtle::Choice::from(0), |matches, pending| {
+                matches | current_hash.ct_eq(&*pending.expected_sha256)
+            });
+        if bool::from(matches) {
             self.backend.clear()?;
+            self.pending.clear();
             Ok(ClipboardTickOutcome::Cleared)
         } else {
+            self.pending.clear();
             Ok(ClipboardTickOutcome::SkippedUserModified)
         }
     }
@@ -317,6 +346,256 @@ fn sha256_bytes(data: &[u8]) -> Zeroizing<[u8; 32]> {
     let mut out = Zeroizing::new([0u8; 32]);
     out.copy_from_slice(&Sha256::digest(data));
     out
+}
+
+/// Revocable permission for queued clipboard copies from one UI session.
+#[derive(Clone, Default)]
+pub struct ClipboardSession(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl ClipboardSession {
+    /// Prevents queued copies from writing. A copy already inside native IPC
+    /// is followed by ownership-checked clearing on the same worker.
+    pub fn revoke(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+    fn revoked(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+/// Cached metadata only; clipboard contents and ownership hashes stay on the worker.
+#[derive(Debug, Clone, Default)]
+pub struct ClipboardSnapshot {
+    /// Whether any copied value is still tracked for clearing.
+    pub has_pending: bool,
+    /// Countdown label and deadline, if expiry is armed.
+    pub countdown: Option<(String, Instant)>,
+}
+
+/// Clipboard worker result without secret contents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipboardOutcome {
+    /// Requested text was copied successfully.
+    Copied,
+    /// Session was revoked before the copy completed.
+    Cancelled,
+    /// Ownership-checked clearing outcome.
+    Clear(ClipboardTickOutcome),
+}
+
+/// Reason for a metadata update.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipboardEvent {
+    Copy,
+    Clear,
+    Expiry,
+}
+
+/// Monotonically ordered worker metadata, safe to cache in the UI.
+#[derive(Debug, Clone)]
+pub struct ClipboardUpdate {
+    /// Worker sequence, used to reject out-of-order completions.
+    pub sequence: u64,
+    /// Source of the update.
+    pub event: ClipboardEvent,
+    /// Result, including native errors while retaining ownership for retry.
+    pub result: Result<ClipboardOutcome, String>,
+    /// State after the operation, including on failure.
+    pub snapshot: ClipboardSnapshot,
+}
+
+enum ClipboardCommand {
+    Copy {
+        session: ClipboardSession,
+        label: String,
+        value: SecretString,
+        ttl: Option<Duration>,
+    },
+    Clear,
+}
+
+struct ClipboardRequest {
+    command: ClipboardCommand,
+    reply: tokio::sync::oneshot::Sender<ClipboardUpdate>,
+}
+
+/// Async clipboard service with one dedicated native thread and an autonomous
+/// expiry timer. The bounded command queue serializes copies and clears.
+#[derive(Clone)]
+pub struct ClipboardService {
+    sender: Result<std::sync::mpsc::SyncSender<ClipboardRequest>, String>,
+    updates: tokio::sync::watch::Receiver<ClipboardUpdate>,
+}
+
+impl ClipboardService {
+    /// Starts the worker without initializing the native clipboard on this
+    /// thread. Startup failure is reported by subsequent async operations.
+    #[must_use]
+    pub fn new(backend: std::sync::Arc<dyn ClipboardBackend>) -> Self {
+        let initial = ClipboardUpdate {
+            sequence: 0,
+            event: ClipboardEvent::Clear,
+            result: Ok(ClipboardOutcome::Clear(ClipboardTickOutcome::NoAction)),
+            snapshot: ClipboardSnapshot::default(),
+        };
+        let (publish, updates) = tokio::sync::watch::channel(initial);
+        let (sender, receiver) = std::sync::mpsc::sync_channel(4);
+        let started = std::thread::Builder::new()
+            .name("mykeepass-clipboard".into())
+            .spawn(move || clipboard_worker(ClipboardManager::new(backend), &receiver, &publish));
+        Self {
+            sender: started
+                .map(|_| sender)
+                .map_err(|_| "clipboard worker could not start".into()),
+            updates,
+        }
+    }
+
+    /// Copies redacted, zeroizing text for the supplied session. TTL starts
+    /// after the native write returns. Queue saturation is reported as busy.
+    ///
+    /// # Errors
+    /// Returns a worker/channel error. Native errors are in the returned update.
+    pub async fn copy(
+        &self,
+        session: ClipboardSession,
+        label: String,
+        value: SecretString,
+        ttl: Option<Duration>,
+    ) -> Result<ClipboardUpdate, PlatformError> {
+        self.execute(ClipboardCommand::Copy {
+            session,
+            label,
+            value,
+            ttl,
+        })
+        .await
+    }
+
+    /// Clears only text owned by this service, after previously queued commands.
+    /// Revoke copy sessions before calling when cancelling pending copies.
+    ///
+    /// # Errors
+    /// Returns a worker/channel error. Native errors are in the returned update.
+    pub async fn clear(&self) -> Result<ClipboardUpdate, PlatformError> {
+        self.execute(ClipboardCommand::Clear).await
+    }
+
+    /// Reads published metadata; never accesses the native clipboard.
+    #[must_use]
+    pub fn latest_update(&self) -> ClipboardUpdate {
+        self.updates.borrow().clone()
+    }
+
+    /// Subscribes to metadata, including expiry that runs independently of UI ticks.
+    #[must_use]
+    pub fn subscribe(&self) -> tokio::sync::watch::Receiver<ClipboardUpdate> {
+        self.updates.clone()
+    }
+
+    async fn execute(&self, command: ClipboardCommand) -> Result<ClipboardUpdate, PlatformError> {
+        let sender = self
+            .sender
+            .as_ref()
+            .map_err(|error| PlatformError::Backend(error.clone()))?;
+        let (reply, result) = tokio::sync::oneshot::channel();
+        sender
+            .try_send(ClipboardRequest { command, reply })
+            .map_err(|error| match error {
+                std::sync::mpsc::TrySendError::Full(_) => {
+                    PlatformError::Backend("clipboard worker is busy".into())
+                }
+                std::sync::mpsc::TrySendError::Disconnected(_) => {
+                    PlatformError::Backend("clipboard worker stopped".into())
+                }
+            })?;
+        result
+            .await
+            .map_err(|_| PlatformError::Backend("clipboard worker stopped without a result".into()))
+    }
+}
+
+fn clipboard_worker(
+    mut manager: ClipboardManager,
+    receiver: &std::sync::mpsc::Receiver<ClipboardRequest>,
+    publish: &tokio::sync::watch::Sender<ClipboardUpdate>,
+) {
+    let mut sequence = 0_u64;
+    loop {
+        let request = if let Some(deadline) = manager.deadline() {
+            match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(request) => Some(request),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            match receiver.recv() {
+                Ok(request) => Some(request),
+                Err(_) => break,
+            }
+        };
+        let (event, result, reply) = if let Some(ClipboardRequest { command, reply }) = request {
+            match command {
+                ClipboardCommand::Copy {
+                    session,
+                    label,
+                    value,
+                    ttl,
+                } => {
+                    let result = if session.revoked() {
+                        Ok(ClipboardOutcome::Cancelled)
+                    } else {
+                        manager
+                            .copy_str(label, value.expose_secret(), ttl, Instant::now)
+                            .and_then(|()| {
+                                if session.revoked() {
+                                    manager
+                                        .clear_if_owned()
+                                        .map(|_| ClipboardOutcome::Cancelled)
+                                } else {
+                                    Ok(ClipboardOutcome::Copied)
+                                }
+                            })
+                    };
+                    (ClipboardEvent::Copy, result, Some(reply))
+                }
+                ClipboardCommand::Clear => (
+                    ClipboardEvent::Clear,
+                    manager.clear_if_owned().map(ClipboardOutcome::Clear),
+                    Some(reply),
+                ),
+            }
+        } else {
+            (
+                ClipboardEvent::Expiry,
+                manager.tick(Instant::now()).map(ClipboardOutcome::Clear),
+                None,
+            )
+        };
+        if result.is_err() {
+            manager.retry_after_failure();
+        }
+        sequence = sequence.wrapping_add(1);
+        let update = ClipboardUpdate {
+            sequence,
+            event,
+            result: result.map_err(|error| error.to_string()),
+            snapshot: ClipboardSnapshot {
+                has_pending: manager.has_pending(),
+                countdown: manager.pending.last().and_then(|pending| {
+                    manager
+                        .deadline()
+                        .map(|deadline| (pending.label.clone(), deadline))
+                }),
+            },
+        };
+        publish.send_replace(update.clone());
+        if let Some(reply) = reply {
+            let _ = reply.send(update);
+        }
+    }
+    // Last-handle drop is best effort. Graceful lock/quit explicitly awaits clear.
+    let _ = manager.clear_if_owned();
 }
 
 #[cfg(test)]

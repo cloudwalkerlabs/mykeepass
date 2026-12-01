@@ -8,27 +8,32 @@ pub mod biometrics;
 pub mod clipboard;
 pub mod config;
 pub mod dialogs;
+pub mod files;
 pub mod keychain;
 pub mod tray;
 
 pub use crate::biometrics::{
-    DesktopBiometricGate, MockBiometricGate, QuickUnlockManager, UnavailableBiometricGate,
+    DesktopBiometricGate, MockBiometricGate, QuickUnlockChange, QuickUnlockEnrollment,
+    QuickUnlockManager, QuickUnlockOperation, QuickUnlockStatus, UnavailableBiometricGate,
     UnsealedQuickCredentials,
 };
 pub use crate::clipboard::{
-    ArboardClipboard, ClipboardBackend, ClipboardManager, ClipboardTickOutcome, MemoryClipboard,
+    ArboardClipboard, ClipboardBackend, ClipboardEvent, ClipboardManager, ClipboardOutcome,
+    ClipboardService, ClipboardSession, ClipboardSnapshot, ClipboardTickOutcome, ClipboardUpdate,
+    MemoryClipboard,
 };
 pub use crate::config::{
     AppConfig, AppPaths, DEFAULT_AUTO_LOCK_MINUTES, DEFAULT_CLIPBOARD_CLEAR_SECONDS, IdleTracker,
     MAX_RECENT_VAULTS, ThemePreference, WebDavAuthKind, WebDavSyncSettings, WebDavUploadMode,
 };
 pub use crate::dialogs::DesktopFileDialog;
+pub use crate::files::{FileAccess, FileService, LocalFiles};
 pub use crate::keychain::{
     FileSecretStore, MemorySecretStore, OsKeychainSecretStore, build_secret_store,
 };
 pub use crate::tray::{
-    DecodedIcon, TRAY_ICON_PNG, TRAY_ICON_TEMPLATE_PNG, TrayAction, TrayController, TrayStatus,
-    WINDOW_ICON_PNG, decode_png_rgba, detect_system_dark_mode,
+    DecodedIcon, TRAY_ICON_PNG, TRAY_ICON_TEMPLATE_PNG, ThemeQuery, TrayAction, TrayController,
+    TrayStatus, WINDOW_ICON_PNG, decode_png_rgba, detect_system_dark_mode,
 };
 
 #[cfg(test)]

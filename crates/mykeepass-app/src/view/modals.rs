@@ -583,9 +583,16 @@ pub fn settings_modal(app: &MyKeePassApp) -> Element<'_, Message> {
     .spacing(10);
 
     if app.is_unlocked() {
-        let bio_available = app.biometric_gate.is_available();
+        let status = app.quick_unlock_status();
+        let bio_available = status.is_some_and(|result| result.is_ok_and(|s| s.available));
         let enrolled = app.is_current_vault_quick_unlock_enrolled();
-        let bio_label = if !bio_available {
+        let bio_label = if app.quick_unlock_change_pending() {
+            "Updating Biometric Quick-Unlock…"
+        } else if status.is_none() {
+            "Checking Biometric Quick-Unlock…"
+        } else if status.is_some_and(|result| result.is_err()) {
+            "Could not check Biometric Quick-Unlock"
+        } else if !bio_available {
             "Biometric Quick-Unlock unavailable on this host"
         } else if enrolled {
             "Biometric Quick-Unlock is active for this vault"
@@ -619,6 +626,13 @@ pub fn settings_modal(app: &MyKeePassApp) -> Element<'_, Message> {
                 })
                 .on_press(Message::SettingsToggleQuickUnlock),
             );
+        } else if status.is_some_and(|result| result.is_err()) {
+            bio_row = bio_row.push(
+                button(text("Retry").size(12))
+                    .padding([6, 12])
+                    .style(theme::secondary_button)
+                    .on_press(Message::RefreshQuickUnlockStatus),
+            );
         }
 
         security_section = security_section.push(
@@ -636,9 +650,17 @@ pub fn settings_modal(app: &MyKeePassApp) -> Element<'_, Message> {
             .style(theme::secondary_button)
             .on_press(Message::CloseModal),
         button(
-            row![lucide::check().size(14), text("Save Settings").size(13)]
-                .spacing(6)
-                .align_y(Alignment::Center),
+            row![
+                lucide::check().size(14),
+                text(if app.settings_save_pending() {
+                    "Saving…"
+                } else {
+                    "Save Settings"
+                })
+                .size(13)
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
         )
         .padding([9, 18])
         .style(theme::primary_button)

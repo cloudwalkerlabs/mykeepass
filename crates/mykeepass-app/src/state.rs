@@ -9,27 +9,36 @@ use iced::keyboard::{self, Key, Modifiers};
 use iced::{Subscription, Task, Theme, time, window};
 use mykeepass_core::{
     BackupStore, BiometricGate, Capitalization, GeneratedSecret, LocalBackupStore,
-    PassphraseConfig, PasswordConfig, SearchHit, SearchOptions, SecretStore, VaultService,
-    generate_passphrase, generate_password,
+    PassphraseConfig, PasswordConfig, SavedRevision, SearchHit, SecretStore, VaultService,
+    VaultWorker, generate_passphrase, generate_password,
 };
 use mykeepass_kdbx::{
     Database, DatabaseConfig, Entry, EntryString, EntryValue, FIELD_NOTES, FIELD_PASSWORD,
-    FIELD_TITLE, FIELD_URL, FIELD_USERNAME, FormatVersion, Group, KeyFile, atomic_write,
+    FIELD_TITLE, FIELD_URL, FIELD_USERNAME, FormatVersion, Group,
 };
 use mykeepass_platform_desktop::{
-    AppConfig, AppPaths, ClipboardBackend, ClipboardManager, ClipboardTickOutcome,
-    DesktopBiometricGate, DesktopFileDialog, IdleTracker, QuickUnlockManager, ThemePreference,
-    TrayAction, TrayController, TrayStatus, WebDavAuthKind, WebDavUploadMode, build_secret_store,
-    detect_system_dark_mode,
+    AppConfig, AppPaths, ClipboardBackend, ClipboardOutcome, ClipboardTickOutcome, ClipboardUpdate,
+    DesktopBiometricGate, DesktopFileDialog, FileAccess, FileService, IdleTracker, LocalFiles,
+    QuickUnlockChange, QuickUnlockEnrollment, QuickUnlockManager, QuickUnlockStatus,
+    ThemePreference, TrayAction, TrayController, TrayStatus, WebDavAuthKind, WebDavUploadMode,
+    build_secret_store,
 };
 use mykeepass_sync::{RemoteStorage, SyncConfig, SyncHandle, SyncOrchestrator, SyncSnapshot};
-use mykeepass_sync_webdav::{UploadStrategy, WebDavAuth, WebDavClient, WebDavConfig};
+use mykeepass_sync_webdav::WebDavAuth;
 use secrecy::{ExposeSecret, SecretString};
 use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::cli::LaunchOptions;
+use crate::clipboard_state::{ClipboardAction, ClipboardState};
+use crate::file_job::{FileJobKind, FileJobOutcome, FileJobToken, FileJobs, signal_completion};
+use crate::mutation_job::{Mutation, MutationEffect, MutationJobs, MutationReceipt};
+use crate::projection_job::{ProjectionCache, ProjectionRequest};
+use crate::settings_job::{
+    PreparedClient, SettingsWorker, build_client, credential_present, resolve_auth,
+};
+use crate::startup_job::{NativeStartup, StartupState};
 
 /// Injected runtime dependencies so tests can substitute hermetic mocks while
 /// production uses native desktop adapters.
@@ -42,9 +51,11 @@ pub struct AppDependencies {
     pub biometric_gate: Arc<dyn BiometricGate>,
     /// Clipboard backend (`arboard` or `MemoryClipboard` in tests).
     pub clipboard_backend: Arc<dyn ClipboardBackend>,
+    /// File I/O adapter, invoked on blocking workers.
+    pub file_access: Arc<dyn FileAccess>,
     /// Optional system tray controller (`None` in headless tests).
     pub tray: Option<TrayController>,
-    /// System theme preference, detected on the desktop's main thread.
+    /// Initial system theme preference (injected by tests; queried asynchronously in production).
     pub system_dark_mode: bool,
     /// Use fast Argon2id parameters when creating vaults (tests only).
     pub use_fast_test_kdf: bool,
@@ -59,15 +70,15 @@ impl AppDependencies {
         let biometric_gate: Arc<dyn BiometricGate> = Arc::new(DesktopBiometricGate::new());
         let clipboard_backend: Arc<dyn ClipboardBackend> =
             Arc::new(mykeepass_platform_desktop::ArboardClipboard::new());
-        let tray = TrayController::spawn(&TrayStatus::default()).ok().flatten();
 
         Self {
             paths,
             secret_store,
             biometric_gate,
             clipboard_backend,
-            tray,
-            system_dark_mode: detect_system_dark_mode().unwrap_or(true),
+            file_access: Arc::new(LocalFiles),
+            tray: None,
+            system_dark_mode: true,
             use_fast_test_kdf: false,
         }
     }
@@ -358,15 +369,21 @@ pub struct UiVaultSnapshot {
     /// Optional Recycle Bin UUID.
     pub recycle_bin_uuid: Option<Uuid>,
     /// Flattened group tree for the left sidebar.
-    pub groups: Vec<GroupNodeView>,
+    pub groups: Arc<Vec<GroupNodeView>>,
+    /// Group lookup index built with the revision projection.
+    pub group_index: Arc<std::collections::HashMap<Uuid, usize>>,
     /// Filtered & ranked entry hits for the middle pane.
-    pub entries: Vec<SearchHit>,
+    pub entries: Arc<Vec<SearchHit>>,
     /// Detailed view model for the currently selected entry.
-    pub selected_entry: Option<EntryDetailView>,
+    pub selected_entry: Option<Arc<EntryDetailView>>,
     /// Total non-recycle-bin entry count.
     pub total_entry_count: usize,
     /// Total passkey entry count.
     pub passkey_count: usize,
+    /// Total entries with attachments, cached for the revision.
+    pub attachment_count: usize,
+    /// Cached recycle-bin subtree entry count.
+    pub recycle_bin_count: usize,
 }
 
 /// State of the Unlock / Create screen.
@@ -488,13 +505,7 @@ pub struct SettingsModalState {
 }
 
 impl SettingsModalState {
-    fn from_config(config: &AppConfig, secret_store: &dyn SecretStore) -> Self {
-        let has_stored_secret =
-            WebDavAuth::load_from_secret_store(secret_store, &config.webdav.credential_key)
-                .ok()
-                .flatten()
-                .is_some_and(|a| !matches!(a, WebDavAuth::None));
-
+    fn from_config(config: &AppConfig, has_stored_secret: bool) -> Self {
         Self {
             webdav_enabled: config.webdav.enabled,
             base_url: config.webdav.base_url.clone(),
@@ -529,6 +540,14 @@ impl SettingsModalState {
 /// Complete message enum driving all Iced UI events, async tasks, and subscriptions.
 #[derive(Debug, Clone)]
 pub enum Message {
+    /// Initial configuration worker completed.
+    StartupConfigLoaded(u64, Result<AppConfig, String>),
+    /// Retry a failed initial configuration load.
+    RetryStartup,
+    /// Worker-decoded native assets are ready for thread-affine setup.
+    NativeStartupReady(Result<NativeStartup, String>),
+    /// Initial system-theme metadata arrived asynchronously.
+    SystemThemeLoaded(Option<bool>),
     // --- Unlock / Create screen ---
     /// Switch between Unlock Existing and Create New tabs.
     SetUnlockMode(UnlockMode),
@@ -559,11 +578,15 @@ pub enum Message {
     /// Open save dialog to generate a fresh XML v2.0 `.keyx` keyfile.
     GenerateKeyfilePrompt,
     /// Save dialog returned a destination for generated keyfile.
-    GenerateKeyfileAt(Option<PathBuf>),
+    GenerateKeyfileAt(FileJobToken, Option<PathBuf>),
     /// Submit unlock or create vault action.
     SubmitUnlockOrCreate,
     /// Trigger Biometric Quick-Unlock for the selected vault path.
     BiometricQuickUnlock,
+    /// Refresh the cached biometric availability and enrollment status.
+    RefreshQuickUnlockStatus,
+    /// Platform status worker finished for one path/session generation.
+    QuickUnlockStatusCompleted(u64, Result<QuickUnlockStatus, String>),
     /// Blocking vault worker finished; stale operation IDs are discarded.
     UnlockCompleted(u64, Result<crate::vault_job::UnlockedVault, String>),
     /// Recent-vault configuration was persisted on a worker.
@@ -608,6 +631,14 @@ pub enum Message {
     CancelEditEntry,
     /// Save the active [`EntryDraft`] to the vault.
     SaveEntryDraft,
+    /// Coalesced worker projection completed.
+    ProjectionCompleted(u64, Result<Option<UiVaultSnapshot>, String>),
+    /// Entry-list viewport changed (offset and height in pixels).
+    EntryListScrolled(f32, f32),
+    /// Group-tree viewport changed (offset and height in pixels).
+    GroupListScrolled(f32, f32),
+    /// A captured mutation and its autosave completed on the shared vault worker.
+    MutationCompleted(u64, Result<Option<MutationReceipt>, String>),
     /// Update draft title.
     DraftTitleChanged(String),
     /// Update draft username.
@@ -656,11 +687,13 @@ pub enum Message {
     /// Open file dialog to attach a file to the selected entry.
     AttachFilePrompt,
     /// File dialog returned a file to attach.
-    AttachFileSelected(Option<PathBuf>),
+    AttachFileSelected(FileJobToken, Option<PathBuf>),
+    /// A file write or attachment commit worker completed.
+    FileJobCompleted(FileJobToken, Result<FileJobOutcome, String>),
     /// Open save dialog to export a named attachment.
     ExportAttachmentPrompt(String),
     /// Save dialog returned destination path for attachment export.
-    ExportAttachmentSelected(String, Option<PathBuf>),
+    ExportAttachmentSelected(FileJobToken, String, Option<PathBuf>),
     /// Remove named attachment from the selected entry.
     RemoveAttachment(String),
 
@@ -675,10 +708,14 @@ pub enum Message {
     SaveVault,
     /// Upgrade a KDBX 3.1/4.0 vault to KDBX 4.1 in memory and save.
     UpgradeVaultToV41,
+    /// Serialized persistence worker completed; operation ID rejects stale results.
+    VaultSaveCompleted(u64, Result<SavedRevision, String>),
     /// Lock the vault immediately and zeroize secrets.
     LockVault,
-    /// The shared vault was dropped after waiting for a sync operation.
-    VaultLockCompleted,
+    /// Finish accepted writes and lock before exiting.
+    Quit,
+    /// The shared vault was locked after waiting for persistence or sync.
+    VaultLockCompleted(Result<(), String>, Option<ClipboardUpdate>),
 
     // --- Password / Passphrase Generator modal ---
     /// Open the Password Generator modal.
@@ -743,7 +780,7 @@ pub enum Message {
     /// Browse for a custom CA PEM certificate file.
     SettingsBrowseCustomCa,
     /// File dialog returned custom CA path.
-    SettingsCustomCaPicked(Option<PathBuf>),
+    SettingsCustomCaPicked(u64, Option<PathBuf>),
     /// Toggle pin-custom-CA-only.
     SettingsTogglePinCustomCa(bool),
     /// Update poll interval input.
@@ -757,11 +794,19 @@ pub enum Message {
     /// Test WebDAV connection asynchronously.
     SettingsTestConnection,
     /// Result of async WebDAV connection test.
-    SettingsTestConnectionResult(Result<String, String>),
+    SettingsTestConnectionResult(u64, Result<String, String>),
+    /// Cached credential lookup completed.
+    SettingsCredentialsLoaded(u64, Result<bool, String>),
+    /// Serialized settings write completed.
+    SettingsSaved(u64, Result<(AppConfig, bool), String>),
+    /// HTTP client construction completed on the settings worker.
+    SyncClientPrepared(u64, Result<PreparedClient, String>),
     /// Save Settings & apply WebDAV sync configuration.
     SettingsSave,
     /// Enroll or revoke Biometric Quick-Unlock for the currently unlocked vault.
     SettingsToggleQuickUnlock,
+    /// Enrollment worker completed; only the current session may update UI state.
+    QuickUnlockChangeCompleted(u64, Result<QuickUnlockChange, String>),
     /// Trigger an immediate manual WebDAV sync ("Sync Now").
     SyncNow,
     /// Result of an async manual sync call.
@@ -770,6 +815,8 @@ pub enum Message {
     // --- Clipboard, timers, keyboard, tray ---
     /// Immediately clear the clipboard if it still holds our copied secret.
     ClearClipboardNow,
+    /// Native clipboard worker completed with metadata only.
+    ClipboardCompleted(u64, Result<ClipboardUpdate, String>),
     /// Dismiss active transient notification.
     DismissNotice,
     /// Periodic 1-second timer tick (clipboard countdown, idle auto-lock, tray & sync polling).
@@ -793,12 +840,14 @@ pub struct MyKeePassApp {
     pub backup_store: Arc<LocalBackupStore>,
     /// Authoritative vault service shared with background [`SyncOrchestrator`].
     pub vault: Arc<AsyncMutex<VaultService>>,
+    /// Async file service with injectable storage.
+    pub files: FileService,
     /// Active background sync orchestrator handle (when WebDAV sync is enabled).
     pub sync_handle: Option<Arc<SyncHandle>>,
     /// Latest observed [`SyncSnapshot`] from the background orchestrator.
     pub sync_snapshot: SyncSnapshot,
     /// Timed clipboard auto-clear controller.
-    pub clipboard: ClipboardManager,
+    pub clipboard: ClipboardState,
     /// Idle auto-lock tracker.
     pub idle_tracker: IdleTracker,
     /// Optional system tray controller.
@@ -852,12 +901,58 @@ pub struct MyKeePassApp {
     vault_lock_pending: bool,
     unlock_operation: Option<u64>,
     next_unlock_operation: u64,
+    save_operation: Option<u64>,
+    next_save_operation: u64,
+    save_requested: bool,
+    upgrade_requested: bool,
+    save_notice: String,
+    save_finished: Option<tokio::sync::watch::Receiver<Option<Result<(), String>>>>,
+    quit_requested: bool,
+    quick_unlock_status: crate::quick_unlock_status::QuickUnlockStatusCache,
+    file_jobs: FileJobs,
+    quick_unlock_changes: crate::quick_unlock_change::QuickUnlockChanges,
+    settings_worker: SettingsWorker,
+    startup: StartupState,
+    mutations: MutationJobs,
+    projection_cache: Arc<std::sync::Mutex<ProjectionCache>>,
+    projection_generation: u64,
+    projection_active: Option<u64>,
+    projection_signal: Arc<std::sync::atomic::AtomicU64>,
+    projection_requested: bool,
+    projection_debounce: bool,
+    /// Entry-list viewport offset in pixels.
+    pub entry_list_offset: f32,
+    /// Entry-list viewport height in pixels.
+    pub entry_list_height: f32,
+    /// Group-tree viewport offset in pixels.
+    pub group_list_offset: f32,
+    /// Group-tree viewport height in pixels.
+    pub group_list_height: f32,
+    form_generation: u64,
+    editor_generation: u64,
+    settings_generation: u64,
+    settings_modal_generation: u64,
+    settings_saving: Option<u64>,
+    credential_present: bool,
+    sync_generation: u64,
+    sync_prepare_requested: bool,
+    sync_preparing: bool,
+    settings_finished: Option<crate::quick_unlock_change::ChangeBarrier>,
 }
 
 impl MyKeePassApp {
     /// Boots the application with the provided [`LaunchOptions`] and [`AppDependencies`].
     pub fn boot(launch: &LaunchOptions, deps: AppDependencies) -> (Self, Task<Message>) {
-        let config = AppConfig::load(&deps.paths.config_file).unwrap_or_default();
+        Self::boot_with_loader(launch, deps, crate::startup_job::load_config)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn boot_with_loader(
+        launch: &LaunchOptions,
+        deps: AppDependencies,
+        loader: impl FnOnce(&Path) -> Result<AppConfig, String> + Send + 'static,
+    ) -> (Self, Task<Message>) {
+        let config = AppConfig::default();
         let backup_store = Arc::new(LocalBackupStore::with_default_retention(
             deps.paths.backup_dir.clone(),
         ));
@@ -873,19 +968,47 @@ impl MyKeePassApp {
 
         let now = Instant::now();
         let idle_tracker = IdleTracker::new(now, config.auto_lock_duration());
-        let settings_modal = SettingsModalState::from_config(&config, deps.secret_store.as_ref());
-        let system_dark_mode = deps.system_dark_mode;
+        let settings_modal = SettingsModalState::from_config(&config, false);
 
-        let app = Self {
+        let settings_worker = SettingsWorker::new(
+            config.clone(),
+            deps.paths.config_file.clone(),
+            Arc::clone(&deps.secret_store),
+        );
+        let mut app = Self {
+            settings_worker,
+            startup: StartupState::default(),
+            mutations: MutationJobs::default(),
+            projection_cache: Arc::default(),
+            projection_generation: 0,
+            projection_active: None,
+            projection_signal: Arc::default(),
+            projection_requested: false,
+            projection_debounce: false,
+            entry_list_offset: 0.0,
+            entry_list_height: 800.0,
+            group_list_offset: 0.0,
+            group_list_height: 800.0,
+            form_generation: 0,
+            editor_generation: 0,
+            settings_generation: 0,
+            settings_modal_generation: 0,
+            settings_saving: None,
+            credential_present: false,
+            sync_generation: 0,
+            sync_prepare_requested: false,
+            sync_preparing: false,
+            settings_finished: None,
             paths: deps.paths,
             config,
             secret_store: deps.secret_store,
             biometric_gate: deps.biometric_gate,
             backup_store,
             vault: Arc::new(AsyncMutex::new(vault_service)),
+            files: FileService::new(deps.file_access),
             sync_handle: None,
             sync_snapshot: SyncSnapshot::default(),
-            clipboard: ClipboardManager::new(deps.clipboard_backend),
+            clipboard: ClipboardState::new(deps.clipboard_backend),
             idle_tracker,
             tray: deps.tray,
             use_fast_test_kdf: deps.use_fast_test_kdf,
@@ -915,15 +1038,69 @@ impl MyKeePassApp {
             settings_modal,
             notice: None,
             now,
-            system_dark_mode,
+            system_dark_mode: deps.system_dark_mode,
             active_password_for_enroll: None,
             active_keyfile_for_enroll: None,
             vault_lock_pending: false,
             unlock_operation: None,
             next_unlock_operation: 0,
+            save_operation: None,
+            next_save_operation: 0,
+            save_requested: false,
+            upgrade_requested: false,
+            save_notice: String::new(),
+            save_finished: None,
+            quit_requested: false,
+            quick_unlock_status: crate::quick_unlock_status::QuickUnlockStatusCache::default(),
+            file_jobs: FileJobs::default(),
+            quick_unlock_changes: crate::quick_unlock_change::QuickUnlockChanges::default(),
         };
 
-        (app, Task::none())
+        app.startup.active = Some(0);
+        let task = crate::startup_job::config_task(0, app.paths.config_file.clone(), loader);
+        (app, task)
+    }
+
+    /// Whether startup configuration has loaded successfully.
+    #[must_use]
+    pub fn startup_ready(&self) -> bool {
+        self.startup.loaded
+    }
+    /// Cached startup error; retry leaves the original config file intact.
+    #[must_use]
+    pub fn startup_error(&self) -> Option<&str> {
+        self.startup.error.as_deref()
+    }
+
+    fn install_native_startup(&mut self, result: Result<NativeStartup, String>) -> Task<Message> {
+        if self.quit_requested {
+            return Task::none();
+        }
+        let assets = match result {
+            Ok(result) => result.0.try_lock().ok().and_then(|mut slot| slot.take()),
+            Err(error) => {
+                self.set_notice(
+                    NoticeLevel::Warning,
+                    format!("Native startup failed: {error}"),
+                );
+                None
+            }
+        };
+        let Some(assets) = assets else {
+            return Task::none();
+        };
+        #[cfg(target_os = "linux")]
+        {
+            self.tray = assets.tray;
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.tray = TrayController::spawn_with_icon(&TrayStatus::default(), assets.tray_icon)
+                .ok()
+                .flatten();
+        }
+        self.update_tray_status();
+        window::latest().and_then(move |id| window::set_icon(id, assets.window_icon.clone()))
     }
 
     /// Returns the dynamic window title.
@@ -940,7 +1117,12 @@ impl MyKeePassApp {
     /// Resolves the active Iced [`Theme`] from user preference + OS hint.
     #[must_use]
     pub fn theme(&self) -> Theme {
-        match self.config.theme {
+        let preference = if self.active_modal == Some(ActiveModal::Settings) {
+            self.settings_modal.theme
+        } else {
+            self.config.theme
+        };
+        match preference {
             ThemePreference::Dark => Theme::Dark,
             ThemePreference::Light => Theme::Light,
             ThemePreference::System => {
@@ -963,7 +1145,8 @@ impl MyKeePassApp {
             }
             _ => None,
         });
-        Subscription::batch([tick, keys])
+        let close = window::close_requests().map(|_| Message::Quit);
+        Subscription::batch([tick, keys, close])
     }
 
     /// Returns `true` if the vault is currently unlocked.
@@ -976,21 +1159,54 @@ impl MyKeePassApp {
     /// vault path currently typed on the Unlock screen.
     #[must_use]
     pub fn can_biometric_quick_unlock_current_path(&self) -> bool {
-        let trimmed = self.unlock.vault_path_input.trim();
-        if trimmed.is_empty() {
-            return false;
-        }
-        let mgr = self.quick_unlock_manager();
-        mgr.is_biometric_available() && mgr.is_enrolled(trimmed)
+        !self.is_unlocked()
+            && self.quick_unlock_status().is_some_and(|result| {
+                result.is_ok_and(|status| status.available && status.enrolled)
+            })
     }
 
     /// Returns `true` if the currently unlocked vault is enrolled for Biometric Quick-Unlock.
     #[must_use]
     pub fn is_current_vault_quick_unlock_enrolled(&self) -> bool {
-        let Some(key) = self.current_vault_quick_unlock_key() else {
-            return false;
-        };
-        self.quick_unlock_manager().is_enrolled(&key)
+        self.is_unlocked()
+            && self
+                .quick_unlock_status()
+                .is_some_and(|result| result.is_ok_and(|status| status.enrolled))
+    }
+
+    /// Reads cached platform status only; `None` means pending or not applicable
+    /// to the current screen.
+    #[must_use]
+    pub fn quick_unlock_status(&self) -> Option<Result<QuickUnlockStatus, &str>> {
+        let key = self.quick_unlock_status_key()?;
+        self.quick_unlock_status.result_for(&key)
+    }
+
+    fn quick_unlock_status_key(&self) -> Option<String> {
+        if !self.startup.loaded {
+            return None;
+        }
+        if self.vault_lock_pending
+            || self.unlock_pending()
+            || self.quit_requested
+            || self.quick_unlock_change_pending()
+        {
+            return None;
+        }
+        if self.is_unlocked() {
+            (self.active_modal == Some(ActiveModal::Settings))
+                .then(|| self.current_vault_quick_unlock_key())
+                .flatten()
+        } else {
+            let path = self.unlock.vault_path_input.trim();
+            (self.unlock.mode == UnlockMode::Unlock && !path.is_empty()).then(|| path.to_owned())
+        }
+    }
+
+    fn refresh_quick_unlock_status(&mut self) -> Option<Task<Message>> {
+        let key = self.quick_unlock_status_key();
+        let manager = self.quick_unlock_manager();
+        self.quick_unlock_status.refresh(key, manager)
     }
 
     fn current_vault_quick_unlock_key(&self) -> Option<String> {
@@ -1008,8 +1224,146 @@ impl MyKeePassApp {
     }
 
     /// Main Iced state transition handler.
-    #[allow(clippy::too_many_lines, clippy::match_same_arms)]
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        let reset_scroll = matches!(
+            message,
+            Message::SearchQueryChanged(_)
+                | Message::ClearSearch
+                | Message::SetEntryFilter(_)
+                | Message::SelectGroup(_)
+        );
+        let mut task = self.update_inner(message);
+        if reset_scroll {
+            self.entry_list_offset = 0.0;
+            task = Task::batch([
+                task,
+                iced::widget::operation::scroll_to(
+                    iced::widget::Id::new("entry-list"),
+                    iced::widget::scrollable::AbsoluteOffset { x: 0.0, y: 0.0 },
+                ),
+            ]);
+        }
+        if self.save_requested
+            && self.save_operation.is_none()
+            && self.is_unlocked()
+            && !self.vault_lock_pending
+        {
+            task = Task::batch([task, self.start_pending_save()]);
+        }
+        if let Some(status) = self.refresh_quick_unlock_status() {
+            task = Task::batch([task, status]);
+        }
+        if self.sync_prepare_requested {
+            task = Task::batch([task, self.prepare_sync_client()]);
+        }
+        if self.projection_requested && self.projection_active.is_none() && self.is_unlocked() {
+            task = Task::batch([task, self.start_projection()]);
+        }
+        task
+    }
+
+    #[allow(clippy::too_many_lines, clippy::match_same_arms)]
+    fn update_inner(&mut self, message: Message) -> Task<Message> {
+        if !self.startup.loaded
+            && !matches!(
+                message,
+                Message::StartupConfigLoaded(_, _)
+                    | Message::RetryStartup
+                    | Message::NativeStartupReady(_)
+                    | Message::SystemThemeLoaded(_)
+                    | Message::Quit
+                    | Message::LockVault
+                    | Message::VaultLockCompleted(_, _)
+                    | Message::ClipboardCompleted(_, _)
+                    | Message::Tick(_)
+            )
+        {
+            return Task::none();
+        }
+        if matches!(
+            message,
+            Message::StartNewEntry
+                | Message::StartEditEntry
+                | Message::CancelEditEntry
+                | Message::SelectEntry(_)
+        ) {
+            self.editor_generation = self.editor_generation.wrapping_add(1);
+        }
+        if matches!(
+            message,
+            Message::DraftTitleChanged(_)
+                | Message::DraftUsernameChanged(_)
+                | Message::DraftPasswordChanged(_)
+                | Message::DraftUrlChanged(_)
+                | Message::DraftTagsChanged(_)
+                | Message::DraftNotesChanged(_)
+                | Message::DraftGroupChanged(_)
+                | Message::DraftNewFieldKeyChanged(_)
+                | Message::DraftNewFieldValueChanged(_)
+                | Message::DraftNewFieldProtectedToggled(_)
+                | Message::DraftAddCustomField
+                | Message::DraftRemoveCustomField(_)
+                | Message::SelectGroup(_)
+                | Message::SelectEntry(_)
+                | Message::StartNewEntry
+                | Message::StartEditEntry
+                | Message::CancelEditEntry
+                | Message::ToggleNewGroupForm
+                | Message::NewGroupNameChanged(_)
+                | Message::StartRenameGroup
+                | Message::RenameGroupNameChanged(_)
+                | Message::CancelGroupForm
+        ) {
+            self.form_generation = self.form_generation.wrapping_add(1);
+        }
+        if self.settings_saving.is_some()
+            && matches!(
+                message,
+                Message::OpenSettings
+                    | Message::SettingsSave
+                    | Message::CloseModal
+                    | Message::SettingsToggleWebDav(_)
+                    | Message::SettingsBaseUrlChanged(_)
+                    | Message::SettingsRemotePathChanged(_)
+                    | Message::SettingsAuthKindChanged(_)
+                    | Message::SettingsUsernameChanged(_)
+                    | Message::SettingsSecretChanged(_)
+                    | Message::SettingsUploadStrategyChanged(_)
+                    | Message::SettingsCustomCaPathChanged(_)
+                    | Message::SettingsTogglePinCustomCa(_)
+                    | Message::SettingsPollIntervalChanged(_)
+                    | Message::SettingsAutoLockMinutesChanged(_)
+                    | Message::SettingsClipboardSecondsChanged(_)
+                    | Message::SettingsThemeChanged(_)
+                    | Message::SettingsTestConnection
+                    | Message::SettingsBrowseCustomCa
+                    | Message::SettingsCustomCaPicked(_, _)
+            )
+        {
+            return Task::none();
+        }
+        if matches!(message, Message::OpenSettings | Message::CloseModal) {
+            self.settings_modal_generation = self.settings_modal_generation.wrapping_add(1);
+        }
+        // Any form edit invalidates an in-flight test or picker result.
+        if matches!(
+            message,
+            Message::OpenSettings
+                | Message::CloseModal
+                | Message::SettingsToggleWebDav(_)
+                | Message::SettingsBaseUrlChanged(_)
+                | Message::SettingsRemotePathChanged(_)
+                | Message::SettingsAuthKindChanged(_)
+                | Message::SettingsUsernameChanged(_)
+                | Message::SettingsSecretChanged(_)
+                | Message::SettingsUploadStrategyChanged(_)
+                | Message::SettingsCustomCaPathChanged(_)
+                | Message::SettingsTogglePinCustomCa(_)
+        ) {
+            self.settings_generation = self.settings_generation.wrapping_add(1);
+            self.settings_modal.testing_connection = false;
+            self.settings_modal.test_result = None;
+        }
         // Freeze the request's form while its worker runs. This also rejects
         // delayed picker/input events, not just disabled widget clicks.
         if self.unlock_pending()
@@ -1029,7 +1383,6 @@ impl MyKeePassApp {
                     | Message::KeyfilePathPicked(_)
                     | Message::ClearKeyfilePath
                     | Message::GenerateKeyfilePrompt
-                    | Message::GenerateKeyfileAt(_)
                     | Message::OpenSettings
             )
         {
@@ -1038,25 +1391,100 @@ impl MyKeePassApp {
         // Any interactive message resets the idle auto-lock clock.
         if !matches!(
             message,
-            Message::Tick(_) | Message::SyncNowCompleted(_) | Message::VaultLockCompleted
+            Message::Tick(_)
+                | Message::StartupConfigLoaded(_, _)
+                | Message::NativeStartupReady(_)
+                | Message::SystemThemeLoaded(_)
+                | Message::SettingsTestConnectionResult(_, _)
+                | Message::SettingsCredentialsLoaded(_, _)
+                | Message::SettingsSaved(_, _)
+                | Message::SyncClientPrepared(_, _)
+                | Message::SyncNowCompleted(_)
+                | Message::VaultLockCompleted(_, _)
+                | Message::ClipboardCompleted(_, _)
+                | Message::ProjectionCompleted(_, _)
+                | Message::EntryListScrolled(_, _)
+                | Message::GroupListScrolled(_, _)
+                | Message::MutationCompleted(_, _)
+                | Message::VaultSaveCompleted(_, _)
+                | Message::QuickUnlockStatusCompleted(_, _)
+                | Message::QuickUnlockChangeCompleted(_, _)
+                | Message::FileJobCompleted(_, _)
+                | Message::AttachFileSelected(_, _)
+                | Message::ExportAttachmentSelected(_, _, _)
+                | Message::GenerateKeyfileAt(_, _)
         ) {
             self.now = Instant::now();
             self.idle_tracker.record_activity(self.now);
         }
 
         match message {
+            Message::StartupConfigLoaded(id, result) => {
+                if self.startup.active != Some(id) || self.quit_requested {
+                    return Task::none();
+                }
+                self.startup.active = None;
+                match result {
+                    Ok(config) => {
+                        if self.unlock.vault_path_input.is_empty() {
+                            self.unlock.vault_path_input = config
+                                .last_vault
+                                .as_ref()
+                                .map_or_default(|path| path.display().to_string());
+                        }
+                        self.settings_worker = SettingsWorker::new(
+                            config.clone(),
+                            self.paths.config_file.clone(),
+                            self.secret_store.clone(),
+                        );
+                        self.idle_tracker.set_timeout(config.auto_lock_duration());
+                        self.settings_modal = SettingsModalState::from_config(&config, false);
+                        self.config = config;
+                        self.startup.loaded = true;
+                        self.startup.error = None;
+                    }
+                    Err(error) => self.startup.error = Some(error),
+                }
+                Task::none()
+            }
+            Message::RetryStartup => {
+                if self.startup.loaded || self.startup.active.is_some() {
+                    return Task::none();
+                }
+                self.startup.next_id = self.startup.next_id.wrapping_add(1);
+                let id = self.startup.next_id;
+                self.startup.active = Some(id);
+                self.startup.error = None;
+                crate::startup_job::config_task(
+                    id,
+                    self.paths.config_file.clone(),
+                    crate::startup_job::load_config,
+                )
+            }
+            Message::SystemThemeLoaded(preference) => {
+                if let Some(dark) = preference {
+                    self.system_dark_mode = dark;
+                }
+                Task::none()
+            }
+            Message::NativeStartupReady(result) => self.install_native_startup(result),
             // --- Unlock / Create ---
             Message::SetUnlockMode(mode) => {
+                if self.unlock.mode != mode {
+                    self.file_jobs.invalidate_keyfile();
+                }
                 self.unlock.mode = mode;
                 self.unlock.error = None;
                 Task::none()
             }
             Message::UnlockVaultPathChanged(path) => {
+                self.file_jobs.invalidate_keyfile();
                 self.unlock.vault_path_input = path;
                 self.unlock.error = None;
                 Task::none()
             }
             Message::SelectRecentVault(path) => {
+                self.file_jobs.invalidate_keyfile();
                 self.unlock.mode = UnlockMode::Unlock;
                 self.unlock.vault_path_input = path.display().to_string();
                 self.unlock.error = None;
@@ -1081,6 +1509,7 @@ impl MyKeePassApp {
             }
             Message::VaultPathPicked(path) => {
                 if let Some(p) = path {
+                    self.file_jobs.invalidate_keyfile();
                     self.unlock.vault_path_input = p.display().to_string();
                     self.unlock.error = None;
                 }
@@ -1105,6 +1534,7 @@ impl MyKeePassApp {
                 Task::none()
             }
             Message::KeyfilePathChanged(path) => {
+                self.file_jobs.invalidate_keyfile();
                 self.unlock.keyfile_path_input = path;
                 self.unlock.error = None;
                 Task::none()
@@ -1120,15 +1550,20 @@ impl MyKeePassApp {
             }
             Message::KeyfilePathPicked(path) => {
                 if let Some(p) = path {
+                    self.file_jobs.invalidate_keyfile();
                     self.unlock.keyfile_path_input = p.display().to_string();
                 }
                 Task::none()
             }
             Message::ClearKeyfilePath => {
+                self.file_jobs.invalidate_keyfile();
                 self.unlock.keyfile_path_input.clear();
                 Task::none()
             }
             Message::GenerateKeyfilePrompt => {
+                let Some(token) = self.begin_file_job(FileJobKind::Keyfile) else {
+                    return Task::none();
+                };
                 let start_dir = Path::new(self.unlock.vault_path_input.trim())
                     .parent()
                     .map(Path::to_path_buf);
@@ -1137,28 +1572,29 @@ impl MyKeePassApp {
                         DesktopFileDialog::pick_keyfile_save(start_dir.as_deref(), "vault.keyx")
                             .await
                     },
-                    Message::GenerateKeyfileAt,
+                    move |path| Message::GenerateKeyfileAt(token, path),
                 )
             }
-            Message::GenerateKeyfileAt(Some(path)) => {
-                let (_kf, xml) = KeyFile::generate_v2();
-                match atomic_write(&path, xml.as_bytes()) {
-                    Ok(()) => {
-                        self.unlock.keyfile_path_input = path.display().to_string();
-                        self.set_notice(
-                            NoticeLevel::Success,
-                            format!("Generated XML v2.0 keyfile at {}", path.display()),
-                        );
-                    }
-                    Err(err) => {
-                        self.unlock.error = Some(format!("Failed to write keyfile: {err}"));
-                    }
+            Message::GenerateKeyfileAt(token, path) => {
+                if !self.file_jobs.accept_picker(token) {
+                    return Task::none();
                 }
-                Task::none()
+                let Some(path) = path else {
+                    self.file_jobs.finish(token);
+                    return Task::none();
+                };
+                self.start_keyfile_generation(token, path)
             }
-            Message::GenerateKeyfileAt(None) => Task::none(),
             Message::SubmitUnlockOrCreate => self.start_unlock(false),
             Message::BiometricQuickUnlock => self.start_unlock(true),
+            Message::RefreshQuickUnlockStatus => {
+                self.quick_unlock_status.invalidate();
+                Task::none()
+            }
+            Message::QuickUnlockStatusCompleted(id, result) => {
+                self.quick_unlock_status.complete(id, result);
+                Task::none()
+            }
             Message::UnlockCompleted(id, result) => self.complete_unlock(id, result),
             Message::RecentVaultSaved(result) => {
                 if let Err(err) = result {
@@ -1196,14 +1632,14 @@ impl MyKeePassApp {
                 self.new_group_input = Some(name);
                 Task::none()
             }
-            Message::CreateGroupConfirm => {
-                self.handle_create_group();
-                Task::none()
-            }
+            Message::CreateGroupConfirm => self.handle_create_group(),
             Message::StartRenameGroup => {
                 self.new_group_input = None;
                 if let (Some(snap), Some(group_uuid)) = (&self.snapshot, self.selected_group)
-                    && let Some(node) = snap.groups.iter().find(|g| g.uuid == group_uuid)
+                    && let Some(node) = snap
+                        .group_index
+                        .get(&group_uuid)
+                        .and_then(|index| snap.groups.get(*index))
                     && !node.is_root
                     && !node.is_recycle_bin
                 {
@@ -1215,38 +1651,39 @@ impl MyKeePassApp {
                 self.rename_group_input = Some(name);
                 Task::none()
             }
-            Message::ConfirmRenameGroup => {
-                self.handle_rename_group();
-                Task::none()
-            }
+            Message::ConfirmRenameGroup => self.handle_rename_group(),
             Message::CancelGroupForm => {
                 self.new_group_input = None;
                 self.rename_group_input = None;
                 Task::none()
             }
-            Message::DeleteSelectedGroup => {
-                self.handle_delete_group();
-                Task::none()
-            }
+            Message::DeleteSelectedGroup => self.handle_delete_group(),
 
             // --- Search & entry selection ---
             Message::SearchQueryChanged(query) => {
                 self.search_query = query;
+                self.projection_debounce = true;
+                self.entry_list_offset = 0.0;
                 self.refresh_snapshot();
                 Task::none()
             }
             Message::ClearSearch => {
                 self.search_query.clear();
+                self.entry_list_offset = 0.0;
                 self.refresh_snapshot();
                 Task::none()
             }
             Message::SetEntryFilter(filter) => {
                 self.entry_filter = filter;
+                self.entry_list_offset = 0.0;
                 self.refresh_snapshot();
                 Task::none()
             }
             Message::SelectEntry(uuid) => {
                 self.selected_entry_uuid = Some(uuid);
+                if let Some(snapshot) = &mut self.snapshot {
+                    snapshot.selected_entry = None;
+                }
                 self.entry_draft = None;
                 self.inspector_reveal_password = false;
                 self.revealed_custom_fields.clear();
@@ -1277,10 +1714,7 @@ impl MyKeePassApp {
                 self.entry_draft = None;
                 Task::none()
             }
-            Message::SaveEntryDraft => {
-                self.handle_save_entry_draft();
-                Task::none()
-            }
+            Message::SaveEntryDraft => self.handle_save_entry_draft(),
             Message::DraftTitleChanged(v) => {
                 if let Some(d) = &mut self.entry_draft {
                     d.title = v;
@@ -1390,7 +1824,7 @@ impl MyKeePassApp {
                     .and_then(|s| s.selected_entry.as_ref())
                     .map(|e| e.username.clone())
                 {
-                    self.copy_plain_to_clipboard("Username", &u);
+                    return self.copy_plain_to_clipboard("Username", u);
                 }
                 Task::none()
             }
@@ -1401,7 +1835,7 @@ impl MyKeePassApp {
                     .and_then(|s| s.selected_entry.as_ref())
                     .map(|e| e.password.clone())
                 {
-                    self.copy_secret_to_clipboard("Password", &pw);
+                    return self.copy_secret_to_clipboard("Password", pw);
                 }
                 Task::none()
             }
@@ -1412,7 +1846,7 @@ impl MyKeePassApp {
                     .and_then(|s| s.selected_entry.as_ref())
                     .map(|e| e.url.clone())
                 {
-                    self.copy_plain_to_clipboard("URL", &url);
+                    return self.copy_plain_to_clipboard("URL", url);
                 }
                 Task::none()
             }
@@ -1424,72 +1858,119 @@ impl MyKeePassApp {
                     .and_then(|e| e.custom_fields.iter().find(|f| f.key == key))
                     .cloned()
                 {
-                    if field.protected {
-                        self.copy_secret_to_clipboard(field.key, &field.value);
-                    } else {
-                        self.copy_plain_to_clipboard(field.key, field.value.expose_secret());
-                    }
+                    return self.copy_secret_to_clipboard(field.key, field.value);
                 }
                 Task::none()
             }
-            Message::DeleteSelectedEntry { permanent } => {
-                self.handle_delete_entry(permanent);
-                Task::none()
-            }
+            Message::DeleteSelectedEntry { permanent } => self.handle_delete_entry(permanent),
 
             // --- Attachments ---
-            Message::AttachFilePrompt => Task::perform(
-                async move { DesktopFileDialog::pick_attachment_open(None).await },
-                Message::AttachFileSelected,
-            ),
-            Message::AttachFileSelected(Some(path)) => {
-                self.handle_attach_file(&path);
-                Task::none()
-            }
-            Message::AttachFileSelected(None) => Task::none(),
-            Message::ExportAttachmentPrompt(name) => {
-                let name_clone = name.clone();
+            Message::AttachFilePrompt => {
+                let Some(token) = self.begin_file_job(FileJobKind::Import) else {
+                    return Task::none();
+                };
                 Task::perform(
-                    async move {
-                        let picked =
-                            DesktopFileDialog::pick_attachment_save(None, &name_clone).await;
-                        (name_clone, picked)
-                    },
-                    |(name, path)| Message::ExportAttachmentSelected(name, path),
+                    async move { DesktopFileDialog::pick_attachment_open(None).await },
+                    move |path| Message::AttachFileSelected(token, path),
                 )
             }
-            Message::ExportAttachmentSelected(name, Some(dest)) => {
-                self.handle_export_attachment(&name, &dest);
+            Message::AttachFileSelected(token, path) => {
+                if !self.file_jobs.accept_picker(token) {
+                    return Task::none();
+                }
+                let Some(path) = path else {
+                    self.file_jobs.finish(token);
+                    return Task::none();
+                };
+                self.start_attachment_import(token, path)
+            }
+            Message::FileJobCompleted(token, result) => {
+                self.complete_file_job(token, result);
                 Task::none()
             }
-            Message::ExportAttachmentSelected(_, None) => Task::none(),
-            Message::RemoveAttachment(name) => {
-                self.handle_remove_attachment(&name);
-                Task::none()
+            Message::ExportAttachmentPrompt(name) => {
+                let Some(token) = self.begin_file_job(FileJobKind::Export) else {
+                    return Task::none();
+                };
+                Task::perform(
+                    async move {
+                        let picked = DesktopFileDialog::pick_attachment_save(None, &name).await;
+                        (name, picked)
+                    },
+                    move |(name, path)| Message::ExportAttachmentSelected(token, name, path),
+                )
             }
+            Message::ExportAttachmentSelected(token, name, path) => {
+                if !self.file_jobs.accept_picker(token) {
+                    return Task::none();
+                }
+                let Some(path) = path else {
+                    self.file_jobs.finish(token);
+                    return Task::none();
+                };
+                self.start_attachment_export(token, name, path)
+            }
+            Message::RemoveAttachment(name) => self.handle_remove_attachment(&name),
 
             // --- History ---
             Message::ToggleHistoryExpanded => {
                 self.history_expanded = !self.history_expanded;
                 Task::none()
             }
-            Message::RestoreHistorySnapshot(idx) => {
-                self.handle_restore_history(idx);
-                Task::none()
-            }
+            Message::RestoreHistorySnapshot(idx) => self.handle_restore_history(idx),
 
             // --- Vault save / upgrade / lock ---
             Message::SaveVault => {
-                self.handle_save_vault();
+                self.request_save(false, "Vault saved");
                 Task::none()
             }
             Message::UpgradeVaultToV41 => {
-                self.handle_upgrade_vault();
+                self.request_save(
+                    true,
+                    "Upgraded database to KDBX 4.1 (Argon2id + ChaCha20) and saved",
+                );
                 Task::none()
             }
+            Message::GroupListScrolled(offset, height) => {
+                self.group_list_offset = offset;
+                self.group_list_height = height;
+                Task::none()
+            }
+            Message::EntryListScrolled(offset, height) => {
+                self.entry_list_offset = offset;
+                self.entry_list_height = height;
+                Task::none()
+            }
+            Message::ProjectionCompleted(id, result) => {
+                self.complete_projection(id, result);
+                Task::none()
+            }
+            Message::MutationCompleted(id, result) => {
+                self.complete_mutation(id, result);
+                Task::none()
+            }
+            Message::VaultSaveCompleted(id, result) => self.complete_save(id, result),
             Message::LockVault => self.lock_vault(None),
-            Message::VaultLockCompleted => {
+            Message::Quit => {
+                self.quit_requested = true;
+                let lock = self.lock_vault(None);
+                if self.vault_lock_pending {
+                    lock
+                } else {
+                    iced::exit()
+                }
+            }
+            Message::VaultLockCompleted(result, clipboard) => {
+                if let Some(update) = clipboard {
+                    self.clipboard.apply_update(&update);
+                }
                 self.vault_lock_pending = false;
+                if let Err(err) = result {
+                    self.quit_requested = false;
+                    self.set_notice(NoticeLevel::Error, format!("Vault lock/save failed: {err}"));
+                } else if self.quit_requested {
+                    return iced::exit();
+                }
                 Task::none()
             }
 
@@ -1573,7 +2054,7 @@ impl MyKeePassApp {
             Message::GeneratorCopy => {
                 if let Some(generated) = &self.generator.preview {
                     let secret = generated.secret.clone();
-                    self.copy_secret_to_clipboard("Generated password", &secret);
+                    return self.copy_secret_to_clipboard("Generated password", secret);
                 }
                 Task::none()
             }
@@ -1590,10 +2071,11 @@ impl MyKeePassApp {
 
             // --- WebDAV Sync & Settings Modal ---
             Message::OpenSettings => {
+                self.quick_unlock_status.invalidate();
                 self.settings_modal =
-                    SettingsModalState::from_config(&self.config, self.secret_store.as_ref());
+                    SettingsModalState::from_config(&self.config, self.credential_present);
                 self.active_modal = Some(ActiveModal::Settings);
-                Task::none()
+                self.load_credential_presence()
             }
             Message::SettingsToggleWebDav(v) => {
                 self.settings_modal.webdav_enabled = v;
@@ -1634,15 +2116,24 @@ impl MyKeePassApp {
                 self.settings_modal.custom_ca_path = v;
                 Task::none()
             }
-            Message::SettingsBrowseCustomCa => Task::perform(
-                async move { DesktopFileDialog::pick_pem_open(None).await },
-                Message::SettingsCustomCaPicked,
-            ),
-            Message::SettingsCustomCaPicked(Some(p)) => {
-                self.settings_modal.custom_ca_path = p.display().to_string();
+            Message::SettingsBrowseCustomCa => {
+                let generation = self.settings_generation;
+                Task::perform(
+                    async move { DesktopFileDialog::pick_pem_open(None).await },
+                    move |path| Message::SettingsCustomCaPicked(generation, path),
+                )
+            }
+            Message::SettingsCustomCaPicked(generation, path) => {
+                if generation == self.settings_generation
+                    && self.active_modal == Some(ActiveModal::Settings)
+                    && let Some(path) = path
+                {
+                    self.settings_generation = self.settings_generation.wrapping_add(1);
+                    self.settings_modal.testing_connection = false;
+                    self.settings_modal.custom_ca_path = path.display().to_string();
+                }
                 Task::none()
             }
-            Message::SettingsCustomCaPicked(None) => Task::none(),
             Message::SettingsTogglePinCustomCa(v) => {
                 self.settings_modal.pin_custom_ca_only = v;
                 Task::none()
@@ -1661,24 +2152,50 @@ impl MyKeePassApp {
             }
             Message::SettingsThemeChanged(t) => {
                 self.settings_modal.theme = t;
-                self.config.theme = t;
                 Task::none()
             }
             Message::SettingsTestConnection => self.handle_test_webdav_connection(),
-            Message::SettingsTestConnectionResult(result) => {
-                self.settings_modal.testing_connection = false;
-                self.settings_modal.test_result = Some(match result {
-                    Ok(msg) => (true, msg),
-                    Err(err) => (false, err),
-                });
+            Message::SettingsTestConnectionResult(generation, result) => {
+                if generation == self.settings_generation
+                    && self.active_modal == Some(ActiveModal::Settings)
+                {
+                    self.settings_modal.testing_connection = false;
+                    self.settings_modal.test_result = Some(match result {
+                        Ok(msg) => (true, msg),
+                        Err(err) => (false, err),
+                    });
+                }
                 Task::none()
             }
-            Message::SettingsSave => {
-                self.handle_save_settings();
+            Message::SettingsCredentialsLoaded(generation, result) => {
+                if generation == self.settings_modal_generation
+                    && self.active_modal == Some(ActiveModal::Settings)
+                {
+                    match result {
+                        Ok(present) => {
+                            self.credential_present = present;
+                            self.settings_modal.has_stored_secret = present;
+                        }
+                        Err(error) => self.settings_modal.test_result = Some((false, error)),
+                    }
+                }
                 Task::none()
             }
-            Message::SettingsToggleQuickUnlock => {
-                self.handle_toggle_quick_unlock();
+            Message::SettingsSave => self.handle_save_settings(),
+            Message::SettingsSaved(generation, result) => {
+                self.complete_settings_save(generation, result);
+                Task::none()
+            }
+            Message::SyncClientPrepared(generation, result) => {
+                if generation == self.sync_generation && self.is_unlocked() {
+                    self.sync_preparing = false;
+                    self.install_sync_client(result);
+                }
+                Task::none()
+            }
+            Message::SettingsToggleQuickUnlock => self.start_quick_unlock_change(),
+            Message::QuickUnlockChangeCompleted(id, result) => {
+                self.complete_quick_unlock_change(id, result);
                 Task::none()
             }
             Message::SyncNow => self.handle_sync_now(),
@@ -1699,9 +2216,9 @@ impl MyKeePassApp {
             }
 
             // --- Clipboard, timers, keyboard ---
-            Message::ClearClipboardNow => {
-                let _ = self.clipboard.clear_if_owned();
-                self.set_notice(NoticeLevel::Info, "Clipboard cleared");
+            Message::ClearClipboardNow => self.clear_clipboard(),
+            Message::ClipboardCompleted(id, result) => {
+                self.complete_clipboard(id, result);
                 Task::none()
             }
             Message::DismissNotice => {
@@ -1724,7 +2241,7 @@ impl MyKeePassApp {
     }
 
     fn start_unlock(&mut self, biometric: bool) -> Task<Message> {
-        if self.unlock_pending() || self.is_unlocked() {
+        if self.unlock_pending() || self.is_unlocked() || self.keyfile_pending() {
             return Task::none();
         }
         if self.vault_lock_pending {
@@ -1774,6 +2291,7 @@ impl MyKeePassApp {
             biometric: biometric.then(|| self.quick_unlock_manager()),
             backup: Arc::clone(&self.backup_store) as Arc<dyn BackupStore>,
         };
+        self.file_jobs.invalidate_keyfile();
         self.next_unlock_operation = self.next_unlock_operation.wrapping_add(1);
         let id = self.next_unlock_operation;
         self.unlock_operation = Some(id);
@@ -1797,6 +2315,10 @@ impl MyKeePassApp {
             return Task::none();
         }
         self.unlock_operation = None;
+        self.save_operation = None;
+        self.save_finished = None;
+        self.save_requested = false;
+        self.upgrade_requested = false;
         let opened = match result {
             Ok(opened) => opened,
             Err(err) => {
@@ -1805,6 +2327,12 @@ impl MyKeePassApp {
             }
         };
         self.vault = opened.vault;
+        self.snapshot = Some(opened.snapshot);
+        self.projection_cache = opened.projection_cache;
+        self.clipboard.new_session();
+        let _ = self.quick_unlock_changes.invalidate();
+        self.file_jobs.invalidate();
+        self.quick_unlock_status.invalidate();
         self.active_password_for_enroll = opened.password;
         self.active_keyfile_for_enroll = opened.keyfile;
         self.unlock.clear_secrets();
@@ -1812,14 +2340,14 @@ impl MyKeePassApp {
         self.config.record_recent_vault(opened.path);
         self.now = Instant::now();
         self.finish_unlock_transition(opened.notice);
-        let config = self.config.clone();
-        let path = self.paths.config_file.clone();
+        let path = self.config.last_vault.clone();
         Task::perform(
-            async move {
-                tokio::task::spawn_blocking(move || config.save(&path).map_err(|e| e.to_string()))
-                    .await
-                    .unwrap_or_else(|_| Err("Configuration worker failed".into()))
-            },
+            self.settings_worker.submit(move |config, _, file| {
+                if let Some(path) = path {
+                    config.record_recent_vault(path);
+                }
+                config.save(file).map_err(|e| e.to_string())
+            }),
             Message::RecentVaultSaved,
         )
     }
@@ -1835,10 +2363,9 @@ impl MyKeePassApp {
         self.revealed_custom_fields.clear();
         self.history_expanded = false;
         self.idle_tracker.record_activity(self.now);
-        self.refresh_snapshot();
         if let Some(snap) = &self.snapshot {
             self.selected_group = Some(snap.root_uuid);
-            self.selected_entry_uuid = snap.entries.first().map(|h| h.entry_uuid);
+            self.selected_entry_uuid = snap.selected_entry.as_ref().map(|entry| entry.uuid);
         }
         self.refresh_snapshot();
         self.restart_sync_orchestrator_if_enabled();
@@ -1846,23 +2373,80 @@ impl MyKeePassApp {
         self.set_notice(NoticeLevel::Success, msg);
     }
 
-    /// Clears the workspace and locks the vault as soon as the sync engine
-    /// releases its current access to the shared vault.
+    /// Clears the workspace immediately, then finishes accepted writes and
+    /// locks the vault after persistence and sync release their access.
     pub fn lock_vault(&mut self, reason: Option<&str>) -> Task<Message> {
-        // Invalidate any in-flight unlock. Its private vault is dropped on completion.
+        // Hide the workspace immediately, but finish accepted saves before
+        // dropping secrets. A save future may not have been polled yet.
+        self.settings_generation = self.settings_generation.wrapping_add(1);
+        self.settings_modal_generation = self.settings_modal_generation.wrapping_add(1);
+        self.sync_generation = self.sync_generation.wrapping_add(1);
+        self.sync_prepare_requested = false;
+        self.sync_preparing = false;
         self.unlock_operation = None;
+        self.file_jobs.invalidate();
+        self.quick_unlock_status.invalidate();
+        self.projection_generation = self.projection_generation.wrapping_add(1);
+        self.projection_signal.store(
+            self.projection_generation,
+            std::sync::atomic::Ordering::Release,
+        );
+        self.projection_requested = false;
+        self.projection_active = None;
+        self.projection_cache = Arc::default();
         if self.vault_lock_pending {
             return Task::none();
         }
-        let lock_task = if let Ok(mut guard) = self.vault.try_lock() {
+        let (clipboard_task, clipboard_finished) = self.clipboard.clear(true);
+        self.save_operation = None;
+        let save_finished = self.save_finished.take();
+        let enrollment_finished = self.quick_unlock_changes.invalidate();
+        let file_finished = self.file_jobs.barrier();
+        let mutation_finished = self.mutations.invalidate();
+        let settings_finished = self.settings_finished.clone();
+        let settings_flush = (self.quit_requested && self.settings_worker.pending())
+            .then(|| self.settings_worker.submit(|_, _, _| Ok(())));
+        let save_pending = std::mem::take(&mut self.save_requested);
+        let upgrade_pending = std::mem::take(&mut self.upgrade_requested);
+        let lock_task = if save_finished.is_none()
+            && file_finished.is_none()
+            && mutation_finished.is_none()
+            && enrollment_finished.is_none()
+            && clipboard_finished.is_none()
+            && settings_finished.is_none()
+            && settings_flush.is_none()
+            && !save_pending
+            && let Ok(mut guard) = self.vault.try_lock()
+            && !guard.is_unlocked()
+        {
             guard.lock();
             Task::none()
         } else {
             self.vault_lock_pending = true;
-            let vault = Arc::clone(&self.vault);
-            Task::perform(async move { vault.lock().await.lock() }, |()| {
-                Message::VaultLockCompleted
-            })
+            let request = crate::vault_job::LockRequest {
+                vault: Arc::clone(&self.vault),
+                save_finished,
+                file_finished,
+                mutation_finished,
+                enrollment_finished,
+                clipboard_finished,
+                save_pending,
+                upgrade_pending,
+            };
+            Task::perform(
+                async move {
+                    let (mut result, clipboard) = request.run().await;
+                    if let Some(barrier) = settings_finished {
+                        result =
+                            result.and(crate::quick_unlock_change::wait_for_change(barrier).await);
+                    }
+                    if let Some(flush) = settings_flush {
+                        result = result.and(flush.await);
+                    }
+                    (result, clipboard)
+                },
+                |(result, clipboard)| Message::VaultLockCompleted(result, clipboard),
+            )
         };
         if let Some(old_handle) = self.sync_handle.take()
             && let Ok(rt) = tokio::runtime::Handle::try_current()
@@ -1878,7 +2462,21 @@ impl MyKeePassApp {
             status: mykeepass_sync::SyncStatus::PausedLocked,
             ..SyncSnapshot::default()
         };
-        let _ = self.clipboard.clear_if_owned();
+        self.clear_workspace();
+        if let Some(msg) = reason {
+            self.set_notice(NoticeLevel::Warning, msg);
+        } else {
+            self.set_notice(NoticeLevel::Info, "Vault locked");
+        }
+        self.update_tray_status();
+        if let Some(task) = clipboard_task {
+            Task::batch([lock_task, task])
+        } else {
+            lock_task
+        }
+    }
+
+    fn clear_workspace(&mut self) {
         self.snapshot = None;
         self.selected_group = None;
         self.selected_entry_uuid = None;
@@ -1894,451 +2492,492 @@ impl MyKeePassApp {
         self.active_password_for_enroll = None;
         self.active_keyfile_for_enroll = None;
         self.unlock.clear_secrets();
-        if let Some(msg) = reason {
-            self.set_notice(NoticeLevel::Warning, msg);
-        } else {
-            self.set_notice(NoticeLevel::Info, "Vault locked");
-        }
-        self.update_tray_status();
-        lock_task
     }
 
     // -------------------------------------------------------------------------
     // Group & Entry CRUD
     // -------------------------------------------------------------------------
 
-    fn handle_create_group(&mut self) {
-        let Some(name) = self.new_group_input.take() else {
-            return;
-        };
-        let trimmed = name.trim();
-        if trimmed.is_empty() {
-            return;
+    fn start_mutation(&mut self, mutation: Mutation) -> Task<Message> {
+        if !self.is_unlocked() || self.vault_lock_pending || self.quit_requested {
+            return Task::none();
         }
-        let Some(parent_uuid) = self
+        if let Some(task) = self.mutations.start(
+            self.vault.clone(),
+            mutation,
+            self.form_generation,
+            self.editor_generation,
+        ) {
+            task
+        } else {
+            self.set_notice(
+                NoticeLevel::Info,
+                "A vault command is pending; try again when it finishes",
+            );
+            Task::none()
+        }
+    }
+
+    fn handle_create_group(&mut self) -> Task<Message> {
+        let Some(name) = self
+            .new_group_input
+            .as_ref()
+            .map(|name| name.trim().to_owned())
+            .filter(|name| !name.is_empty())
+        else {
+            return Task::none();
+        };
+        let Some(parent) = self
             .selected_group
             .or_else(|| self.snapshot.as_ref().map(|s| s.root_uuid))
         else {
-            return;
+            return Task::none();
         };
-        let created = {
-            let Ok(mut guard) = self.vault.try_lock() else {
-                return;
-            };
-            guard.create_group(parent_uuid, trimmed)
-        };
-        match created {
-            Ok(uuid) => {
-                self.selected_group = Some(uuid);
-                self.after_local_mutation("Group created");
-            }
-            Err(err) => self.set_notice(NoticeLevel::Error, err.to_string()),
-        }
+        self.start_mutation(Mutation::CreateGroup(parent, name))
     }
-
-    fn handle_rename_group(&mut self) {
-        let Some(name) = self.rename_group_input.take() else {
-            return;
+    fn handle_rename_group(&mut self) -> Task<Message> {
+        let Some(name) = self
+            .rename_group_input
+            .as_ref()
+            .map(|name| name.trim().to_owned())
+            .filter(|name| !name.is_empty())
+        else {
+            return Task::none();
         };
-        let trimmed = name.trim();
-        let Some(group_uuid) = self.selected_group else {
-            return;
+        let Some(uuid) = self.selected_group else {
+            return Task::none();
         };
-        if trimmed.is_empty() {
-            return;
-        }
-        let res = {
-            let Ok(mut guard) = self.vault.try_lock() else {
-                return;
-            };
-            guard.rename_group(group_uuid, trimmed)
-        };
-        match res {
-            Ok(()) => self.after_local_mutation("Group renamed"),
-            Err(err) => self.set_notice(NoticeLevel::Error, err.to_string()),
-        }
+        self.start_mutation(Mutation::RenameGroup(uuid, name))
     }
-
-    fn handle_delete_group(&mut self) {
-        let Some(group_uuid) = self.selected_group else {
-            return;
+    fn handle_delete_group(&mut self) -> Task<Message> {
+        let (Some(uuid), Some(root)) = (
+            self.selected_group,
+            self.snapshot.as_ref().map(|s| s.root_uuid),
+        ) else {
+            return Task::none();
         };
-        let root_uuid = self.snapshot.as_ref().map(|s| s.root_uuid);
-        if root_uuid == Some(group_uuid) {
+        if uuid == root {
             self.set_notice(NoticeLevel::Warning, "Cannot delete the root group");
-            return;
+            return Task::none();
         }
-        let res = {
-            let Ok(mut guard) = self.vault.try_lock() else {
-                return;
-            };
-            guard.delete_group(group_uuid, false)
-        };
-        match res {
-            Ok(()) => {
-                self.selected_group = root_uuid;
-                self.after_local_mutation("Group deleted");
-            }
-            Err(err) => self.set_notice(NoticeLevel::Error, err.to_string()),
-        }
+        self.start_mutation(Mutation::DeleteGroup(uuid, root))
     }
-
-    fn handle_save_entry_draft(&mut self) {
+    fn handle_save_entry_draft(&mut self) -> Task<Message> {
         let Some(draft) = self.entry_draft.clone() else {
-            return;
+            return Task::none();
         };
         if draft.title.trim().is_empty() {
             self.set_notice(NoticeLevel::Warning, "Entry title cannot be empty");
-            return;
+            return Task::none();
         }
-
-        let outcome = {
-            let Ok(mut guard) = self.vault.try_lock() else {
-                self.set_notice(NoticeLevel::Warning, "Vault is busy syncing; try again");
-                return;
-            };
-
-            if let Some(uuid) = draft.editing_uuid {
-                let current_group = guard
-                    .database()
-                    .ok()
-                    .and_then(|db| find_entry_group_uuid(&db.root, uuid));
-
-                let update_res = guard.update_entry(uuid, |entry| {
-                    apply_draft_to_entry(entry, &draft);
-                });
-                if let Err(err) = update_res {
-                    Err(err)
-                } else {
-                    if current_group != Some(draft.group_uuid) {
-                        let _ = guard.move_entry(uuid, draft.group_uuid);
+        self.start_mutation(Mutation::SaveEntry(Box::new(draft)))
+    }
+    fn handle_delete_entry(&mut self, permanent: bool) -> Task<Message> {
+        let Some(uuid) = self.selected_entry_uuid else {
+            return Task::none();
+        };
+        self.start_mutation(Mutation::DeleteEntry(uuid, permanent))
+    }
+    fn complete_mutation(&mut self, id: u64, result: Result<Option<MutationReceipt>, String>) {
+        let Some((form, editor)) = self.mutations.complete(id) else {
+            return;
+        };
+        match result {
+            Ok(Some(receipt)) => {
+                let message = receipt.effect.notice();
+                if form == self.form_generation {
+                    match receipt.effect {
+                        MutationEffect::GroupCreated(uuid) => {
+                            self.new_group_input = None;
+                            self.selected_group = Some(uuid);
+                        }
+                        MutationEffect::GroupRenamed => self.rename_group_input = None,
+                        MutationEffect::GroupDeleted(root) => self.selected_group = Some(root),
+                        MutationEffect::EntrySaved(uuid) => {
+                            self.entry_draft = None;
+                            self.selected_entry_uuid = Some(uuid);
+                            self.inspector_reveal_password = false;
+                        }
+                        MutationEffect::EntryDeleted(_) => {
+                            self.entry_draft = None;
+                            self.selected_entry_uuid = None;
+                        }
+                        MutationEffect::AttachmentRemoved(_) | MutationEffect::HistoryRestored => {}
                     }
-                    Ok(uuid)
+                } else if let MutationEffect::EntrySaved(uuid) = receipt.effect
+                    && editor == self.editor_generation
+                    && let Some(draft) = &mut self.entry_draft
+                    && draft.editing_uuid.is_none()
+                {
+                    // Further edits to a newly inserted draft update that same entry.
+                    draft.editing_uuid = Some(uuid);
                 }
-            } else {
-                let mut entry = Entry::new();
-                apply_draft_to_entry(&mut entry, &draft);
-                guard.add_entry(draft.group_uuid, entry)
-            }
-        };
-
-        match outcome {
-            Ok(uuid) => {
-                self.entry_draft = None;
-                self.selected_entry_uuid = Some(uuid);
-                self.inspector_reveal_password = false;
-                self.after_local_mutation("Entry saved");
-            }
-            Err(err) => self.set_notice(NoticeLevel::Error, err.to_string()),
-        }
-    }
-
-    fn handle_delete_entry(&mut self, permanent: bool) {
-        let Some(entry_uuid) = self.selected_entry_uuid else {
-            return;
-        };
-        let res = {
-            let Ok(mut guard) = self.vault.try_lock() else {
-                return;
-            };
-            guard.delete_entry(entry_uuid, permanent)
-        };
-        match res {
-            Ok(()) => {
-                self.entry_draft = None;
-                self.selected_entry_uuid = None;
-                self.after_local_mutation(if permanent {
-                    "Entry permanently deleted"
-                } else {
-                    "Entry moved to Recycle Bin"
-                });
-            }
-            Err(err) => self.set_notice(NoticeLevel::Error, err.to_string()),
-        }
-    }
-
-    fn handle_attach_file(&mut self, path: &Path) {
-        let Some(entry_uuid) = self.selected_entry_uuid else {
-            return;
-        };
-        let file_name = path.file_name().map_or_else(
-            || "attachment.bin".to_owned(),
-            |s| s.to_string_lossy().into_owned(),
-        );
-        let data = match std::fs::read(path) {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                self.set_notice(
-                    NoticeLevel::Error,
-                    format!("Failed to read attachment: {err}"),
-                );
-                return;
-            }
-        };
-        let res = {
-            let Ok(mut guard) = self.vault.try_lock() else {
-                return;
-            };
-            guard.attach_file(entry_uuid, &file_name, data, false)
-        };
-        match res {
-            Ok(_) => self.after_local_mutation(&format!("Attached '{file_name}'")),
-            Err(err) => self.set_notice(NoticeLevel::Error, err.to_string()),
-        }
-    }
-
-    fn handle_export_attachment(&mut self, name: &str, dest: &Path) {
-        let Some(entry_uuid) = self.selected_entry_uuid else {
-            return;
-        };
-        let bytes = {
-            let Ok(guard) = self.vault.try_lock() else {
-                return;
-            };
-            guard
-                .read_attachment(entry_uuid, name)
-                .map(|att| att.data.clone())
-        };
-        match bytes {
-            Ok(data) => match atomic_write(dest, &data) {
-                Ok(()) => self.set_notice(
-                    NoticeLevel::Success,
-                    format!("Exported '{name}' to {}", dest.display()),
-                ),
-                Err(err) => self.set_notice(
-                    NoticeLevel::Error,
-                    format!("Failed to save attachment: {err}"),
-                ),
-            },
-            Err(err) => self.set_notice(NoticeLevel::Error, err.to_string()),
-        }
-    }
-
-    fn handle_remove_attachment(&mut self, name: &str) {
-        let Some(entry_uuid) = self.selected_entry_uuid else {
-            return;
-        };
-        let res = {
-            let Ok(mut guard) = self.vault.try_lock() else {
-                return;
-            };
-            guard.remove_attachment(entry_uuid, name)
-        };
-        match res {
-            Ok(()) => self.after_local_mutation(&format!("Removed attachment '{name}'")),
-            Err(err) => self.set_notice(NoticeLevel::Error, err.to_string()),
-        }
-    }
-
-    fn handle_restore_history(&mut self, history_index: usize) {
-        let Some(entry_uuid) = self.selected_entry_uuid else {
-            return;
-        };
-        let res = {
-            let Ok(mut guard) = self.vault.try_lock() else {
-                return;
-            };
-            guard.restore_entry_history(entry_uuid, history_index)
-        };
-        match res {
-            Ok(()) => self.after_local_mutation("Restored entry from history snapshot"),
-            Err(err) => self.set_notice(NoticeLevel::Error, err.to_string()),
-        }
-    }
-
-    fn handle_save_vault(&mut self) {
-        let res = {
-            let Ok(mut guard) = self.vault.try_lock() else {
-                self.set_notice(NoticeLevel::Warning, "Vault is busy syncing; try again");
-                return;
-            };
-            guard.save()
-        };
-        match res {
-            Ok(()) => {
                 self.refresh_snapshot();
                 self.notify_sync_local_change();
-                self.set_notice(NoticeLevel::Success, "Vault saved");
+                match receipt.saved {
+                    Ok(true) => self.set_notice(NoticeLevel::Success, message),
+                    Ok(false) => self.set_notice(NoticeLevel::Info, format!("{message} (unsaved)")),
+                    Err(error) => self.set_notice(
+                        NoticeLevel::Error,
+                        format!("Save failed; changes remain unsaved: {error}"),
+                    ),
+                }
             }
-            Err(err) => self.set_notice(NoticeLevel::Error, format!("Save failed: {err}")),
+            Ok(None) => {}
+            Err(error) => self.set_notice(NoticeLevel::Error, error),
         }
     }
 
-    fn handle_upgrade_vault(&mut self) {
-        let res = {
-            let Ok(mut guard) = self.vault.try_lock() else {
-                return;
-            };
-            guard.upgrade_to_v4_1().and_then(|()| guard.save())
-        };
-        match res {
-            Ok(()) => {
-                self.refresh_snapshot();
-                self.notify_sync_local_change();
-                self.set_notice(
-                    NoticeLevel::Success,
-                    "Upgraded database to KDBX 4.1 (Argon2id + ChaCha20) and saved",
-                );
-            }
-            Err(err) => self.set_notice(NoticeLevel::Error, format!("Upgrade failed: {err}")),
-        }
+    /// Identity of the current file picker or worker, if one is active.
+    #[must_use]
+    pub fn file_job_token(&self) -> Option<FileJobToken> {
+        self.file_jobs.token()
     }
 
-    fn after_local_mutation(&mut self, message: &str) {
-        // Auto-save to disk if the vault has a path (and is KDBX 4.x), keeping
-        // disk and background WebDAV sync continuously up to date.
-        let saved = {
-            if let Ok(mut guard) = self.vault.try_lock()
-                && guard.path().is_some()
-                && guard
-                    .format_version()
-                    .is_ok_and(|v| v != FormatVersion::V3_1)
-            {
-                guard.save().is_ok()
-            } else {
-                false
+    /// Whether the current form is waiting for its requested keyfile.
+    #[must_use]
+    pub fn keyfile_pending(&self) -> bool {
+        self.file_jobs.keyfile_pending()
+    }
+
+    fn begin_file_job(&mut self, kind: FileJobKind) -> Option<FileJobToken> {
+        if self.vault_lock_pending || self.unlock_pending() {
+            return None;
+        }
+        let entry = if kind == FileJobKind::Keyfile {
+            if self.is_unlocked() {
+                return None;
             }
-        };
-        self.refresh_snapshot();
-        self.notify_sync_local_change();
-        if saved {
-            self.set_notice(NoticeLevel::Success, message);
+            None
         } else {
-            self.set_notice(NoticeLevel::Info, format!("{message} (unsaved)"));
+            if !self.is_unlocked() {
+                return None;
+            }
+            Some(self.selected_entry_uuid?)
+        };
+        let token = self.file_jobs.begin(kind, entry);
+        if token.is_none() {
+            self.set_notice(NoticeLevel::Info, "A file operation is already in progress");
         }
+        token
+    }
+
+    fn start_attachment_import(&mut self, token: FileJobToken, path: PathBuf) -> Task<Message> {
+        let Some(entry) = token.entry else {
+            return Task::none();
+        };
+        let Some(cancelled) = self.file_jobs.cancellation() else {
+            return Task::none();
+        };
+        let name = path.file_name().map_or_else(
+            || "attachment.bin".to_owned(),
+            |name| name.to_string_lossy().into_owned(),
+        );
+        let files = self.files.clone();
+        let worker = VaultWorker::new(Arc::clone(&self.vault));
+        Task::perform(
+            async move {
+                if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                    return Ok(FileJobOutcome::Cancelled);
+                }
+                let mut bytes = files.read(path).await.map_err(|e| e.to_string())?;
+                // Move the buffer into the worker even when cancelled, so its
+                // destruction/zeroization also stays off the UI and executor.
+                worker
+                    .run(move |vault| {
+                        if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                            return Ok(FileJobOutcome::Cancelled);
+                        }
+                        vault.attach_file(entry, &name, std::mem::take(&mut *bytes), false)?;
+                        let saved = if vault.path().is_some()
+                            && vault.format_version()? != FormatVersion::V3_1
+                        {
+                            vault.save().map(|()| true).map_err(|e| e.to_string())
+                        } else {
+                            Ok(false)
+                        };
+                        Ok(FileJobOutcome::Imported { name, saved })
+                    })
+                    .await
+                    .map_err(|e| e.to_string())
+            },
+            move |result| Message::FileJobCompleted(token, result),
+        )
+    }
+
+    fn start_attachment_export(
+        &mut self,
+        token: FileJobToken,
+        name: String,
+        path: PathBuf,
+    ) -> Task<Message> {
+        let Some(entry) = token.entry else {
+            return Task::none();
+        };
+        let Some(cancelled) = self.file_jobs.cancellation() else {
+            return Task::none();
+        };
+        let finished = self.file_jobs.track_completion();
+        let worker = VaultWorker::new(Arc::clone(&self.vault));
+        let files = self.files.clone();
+        Task::perform(
+            async move {
+                let result = async {
+                    let read_name = name.clone();
+                    let read_cancelled = Arc::clone(&cancelled);
+                    let bytes = worker
+                        .run(move |vault| {
+                            if read_cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                                return Ok(None);
+                            }
+                            vault
+                                .read_attachment(entry, &read_name)
+                                .map(|attachment| Some(attachment.data.clone()))
+                        })
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let Some(bytes) = bytes else {
+                        return Ok(FileJobOutcome::Cancelled);
+                    };
+                    if files
+                        .write(path.clone(), bytes, cancelled)
+                        .await
+                        .map_err(|e| e.to_string())?
+                    {
+                        Ok(FileJobOutcome::Exported { name, path })
+                    } else {
+                        Ok(FileJobOutcome::Cancelled)
+                    }
+                }
+                .await;
+                signal_completion(&finished, &result);
+                result
+            },
+            move |result| Message::FileJobCompleted(token, result),
+        )
+    }
+
+    fn start_keyfile_generation(&mut self, token: FileJobToken, path: PathBuf) -> Task<Message> {
+        let Some(cancelled) = self.file_jobs.cancellation() else {
+            return Task::none();
+        };
+        let finished = self.file_jobs.track_completion();
+        self.unlock.error = None;
+        let files = self.files.clone();
+        Task::perform(
+            async move {
+                let result = files
+                    .generate_keyfile(path.clone(), cancelled)
+                    .await
+                    .map(|written| {
+                        if written {
+                            FileJobOutcome::KeyfileGenerated(path)
+                        } else {
+                            FileJobOutcome::Cancelled
+                        }
+                    })
+                    .map_err(|e| e.to_string());
+                signal_completion(&finished, &result);
+                result
+            },
+            move |result| Message::FileJobCompleted(token, result),
+        )
+    }
+
+    fn complete_file_job(&mut self, token: FileJobToken, result: Result<FileJobOutcome, String>) {
+        if !self.file_jobs.finish(token) {
+            return;
+        }
+        match result {
+            Ok(FileJobOutcome::Cancelled) => {}
+            Ok(FileJobOutcome::Imported { name, saved }) => {
+                self.refresh_snapshot();
+                match saved {
+                    Ok(true) => {
+                        self.notify_sync_local_change();
+                        self.set_notice(NoticeLevel::Success, format!("Attached '{name}'"));
+                    }
+                    Ok(false) => {
+                        self.set_notice(NoticeLevel::Info, format!("Attached '{name}' (unsaved)"));
+                    }
+                    Err(error) => self.set_notice(
+                        NoticeLevel::Error,
+                        format!("Attachment added; changes remain unsaved: {error}"),
+                    ),
+                }
+            }
+            Ok(FileJobOutcome::Exported { name, path }) => self.set_notice(
+                NoticeLevel::Success,
+                format!("Exported '{name}' to {}", path.display()),
+            ),
+            Ok(FileJobOutcome::KeyfileGenerated(path)) => {
+                self.unlock.keyfile_path_input = path.display().to_string();
+                self.set_notice(
+                    NoticeLevel::Success,
+                    format!("Generated XML v2.0 keyfile at {}", path.display()),
+                );
+            }
+            Err(error) if token.kind == FileJobKind::Keyfile => {
+                self.unlock.error = Some(format!("Failed to write keyfile: {error}"));
+            }
+            Err(error) => self.set_notice(
+                NoticeLevel::Error,
+                format!("File operation failed: {error}"),
+            ),
+        }
+    }
+
+    fn handle_remove_attachment(&mut self, name: &str) -> Task<Message> {
+        let Some(uuid) = self.selected_entry_uuid else {
+            return Task::none();
+        };
+        self.start_mutation(Mutation::RemoveAttachment(uuid, name.to_owned()))
+    }
+    fn handle_restore_history(&mut self, index: usize) -> Task<Message> {
+        let Some(uuid) = self.selected_entry_uuid else {
+            return Task::none();
+        };
+        self.start_mutation(Mutation::RestoreHistory(uuid, index))
+    }
+
+    fn request_save(&mut self, upgrade: bool, notice: &str) {
+        if self.is_unlocked() && !self.vault_lock_pending {
+            self.save_requested = true;
+            self.upgrade_requested |= upgrade;
+            notice.clone_into(&mut self.save_notice);
+        }
+    }
+
+    fn start_pending_save(&mut self) -> Task<Message> {
+        if !self.save_requested
+            || self.save_operation.is_some()
+            || !self.is_unlocked()
+            || self.vault_lock_pending
+        {
+            return Task::none();
+        }
+        self.save_requested = false;
+        let upgrade = std::mem::take(&mut self.upgrade_requested);
+        self.next_save_operation = self.next_save_operation.wrapping_add(1);
+        let id = self.next_save_operation;
+        self.save_operation = Some(id);
+        let worker = VaultWorker::new(Arc::clone(&self.vault));
+        let (finished, waiting) = tokio::sync::watch::channel(None);
+        self.save_finished = Some(waiting);
+        Task::perform(
+            async move {
+                let result = if upgrade {
+                    worker.upgrade_and_save().await
+                } else {
+                    worker.save().await
+                };
+                let result = result.map_err(|err| err.to_string());
+                let _ = finished.send(Some(result.as_ref().map(|_| ()).map_err(Clone::clone)));
+                result
+            },
+            move |result| Message::VaultSaveCompleted(id, result),
+        )
+    }
+
+    fn complete_save(&mut self, id: u64, result: Result<SavedRevision, String>) -> Task<Message> {
+        if self.save_operation != Some(id) {
+            return Task::none();
+        }
+        self.save_operation = None;
+        self.save_finished = None;
+        self.refresh_snapshot();
+        match result {
+            Ok(saved) => {
+                // Requests received while the worker was active need another save
+                // only if that write did not cover their revision (or an upgrade).
+                if !self.upgrade_requested
+                    && self
+                        .snapshot
+                        .as_ref()
+                        .is_some_and(|snapshot| snapshot.revision <= saved.revision)
+                {
+                    self.save_requested = false;
+                }
+                self.notify_sync_local_change();
+                // An attachment worker can have committed a newer revision
+                // whose save failed while this completion was awaiting delivery.
+                // Do not replace its error with success for an older write.
+                if !self.save_requested
+                    && self
+                        .snapshot
+                        .as_ref()
+                        .is_some_and(|snapshot| !snapshot.dirty)
+                {
+                    self.set_notice(NoticeLevel::Success, self.save_notice.clone());
+                }
+            }
+            Err(err) => {
+                // Keep dirty data in memory; an explicit save or later edit retries.
+                // Do not spin on an unavailable disk or failed backup store.
+                self.save_requested = false;
+                self.upgrade_requested = false;
+                self.set_notice(
+                    NoticeLevel::Error,
+                    format!("Save failed; changes remain unsaved: {err}"),
+                );
+            }
+        }
+        Task::none()
     }
 
     // -------------------------------------------------------------------------
     // WebDAV Sync & Settings
     // -------------------------------------------------------------------------
 
-    fn build_webdav_auth_from_modal(&self) -> Result<WebDavAuth, String> {
-        let existing = WebDavAuth::load_from_secret_store(
-            self.secret_store.as_ref(),
-            &self.config.webdav.credential_key,
-        )
-        .map_err(|e| e.to_string())?;
-
-        let secret_entered = !self.settings_modal.secret_input.is_empty();
-        let resolve_password = || -> Result<SecretString, String> {
-            if secret_entered {
-                Ok(SecretString::from(
-                    self.settings_modal.secret_input.as_str().to_owned(),
-                ))
-            } else if let Some(prev) = &existing {
-                match prev {
-                    WebDavAuth::Basic { password, .. }
-                    | WebDavAuth::Digest { password, .. }
-                    | WebDavAuth::Auto { password, .. }
-                    | WebDavAuth::Bearer(password) => Ok(password.clone()),
-                    WebDavAuth::None => Err("Please enter a WebDAV password or token".into()),
-                }
-            } else {
-                Err("Please enter a WebDAV password or token".into())
-            }
-        };
-
-        let username = self.settings_modal.username.trim().to_owned();
-        match self.settings_modal.auth_kind {
-            WebDavAuthKind::None => Ok(WebDavAuth::None),
-            WebDavAuthKind::Basic => Ok(WebDavAuth::Basic {
-                username,
-                password: resolve_password()?,
-            }),
-            WebDavAuthKind::Digest => Ok(WebDavAuth::Digest {
-                username,
-                password: resolve_password()?,
-            }),
-            WebDavAuthKind::Auto => Ok(WebDavAuth::Auto {
-                username,
-                password: resolve_password()?,
-            }),
-            WebDavAuthKind::Bearer => Ok(WebDavAuth::Bearer(resolve_password()?)),
-        }
+    /// Whether an accepted settings write is still pending.
+    #[must_use]
+    pub fn settings_save_pending(&self) -> bool {
+        self.settings_saving.is_some()
     }
 
-    fn build_webdav_client_from_config(&self) -> Result<WebDavClient, String> {
-        let webdav = &self.config.webdav;
-        if webdav.base_url.trim().is_empty() {
-            return Err("WebDAV base URL is required".into());
-        }
-        let stored_auth =
-            WebDavAuth::load_from_secret_store(self.secret_store.as_ref(), &webdav.credential_key)
-                .map_err(|e| e.to_string())?
-                .unwrap_or(WebDavAuth::None);
-
-        let strategy = match webdav.upload_strategy {
-            WebDavUploadMode::DirectPut => UploadStrategy::DirectPut,
-            WebDavUploadMode::TempPutThenMove => UploadStrategy::TempPutThenMove,
-        };
-        let mut cfg = WebDavConfig::new(webdav.base_url.trim())
-            .with_auth(stored_auth)
-            .with_upload_strategy(strategy)
-            .pin_custom_root_cas_only(webdav.pin_custom_ca_only);
-
-        if let Some(ca_path) = &webdav.custom_ca_path {
-            let pem = std::fs::read(ca_path)
-                .map_err(|e| format!("Failed to read custom root CA PEM: {e}"))?;
-            cfg = cfg.with_custom_root_ca_pem(pem);
-        }
-
-        WebDavClient::new(cfg).map_err(|e| e.to_string())
+    fn load_credential_presence(&self) -> Task<Message> {
+        let generation = self.settings_modal_generation;
+        Task::perform(
+            self.settings_worker
+                .submit(|config, secrets, _| credential_present(secrets, config)),
+            move |result| Message::SettingsCredentialsLoaded(generation, result),
+        )
     }
 
     fn handle_test_webdav_connection(&mut self) -> Task<Message> {
-        let base_url = self.settings_modal.base_url.trim().to_owned();
-        if base_url.is_empty() {
-            self.settings_modal.test_result =
-                Some((false, "Enter a WebDAV Base URL first.".into()));
+        if self.settings_modal.testing_connection
+            || self.active_modal != Some(ActiveModal::Settings)
+        {
             return Task::none();
         }
-        let auth = match self.build_webdav_auth_from_modal() {
-            Ok(a) => a,
-            Err(err) => {
-                self.settings_modal.test_result = Some((false, err));
-                return Task::none();
-            }
-        };
-        let mut cfg = WebDavConfig::new(base_url)
-            .with_auth(auth)
-            .pin_custom_root_cas_only(self.settings_modal.pin_custom_ca_only);
-        let ca_trimmed = self.settings_modal.custom_ca_path.trim();
-        if !ca_trimmed.is_empty() {
-            match std::fs::read(ca_trimmed) {
-                Ok(pem) => cfg = cfg.with_custom_root_ca_pem(pem),
-                Err(err) => {
-                    self.settings_modal.test_result =
-                        Some((false, format!("Cannot read CA PEM file: {err}")));
-                    return Task::none();
-                }
-            }
-        }
-
-        let client = match WebDavClient::new(cfg) {
-            Ok(c) => c,
-            Err(err) => {
-                self.settings_modal.test_result = Some((false, err.to_string()));
-                return Task::none();
-            }
-        };
-
+        let config = self.config_from_modal();
+        let secret = SecretString::from(self.settings_modal.secret_input.as_str().to_owned());
+        let prepared = self.settings_worker.submit(move |_, secrets, _| {
+            let auth = resolve_auth(&config, &secret, secrets)?;
+            build_client(&config, auth)
+        });
         self.settings_modal.testing_connection = true;
         self.settings_modal.test_result = None;
+        let generation = self.settings_generation;
         Task::perform(
             async move {
-                match client.test_connection().await {
-                    Ok(caps) => Ok(format!(
-                        "Connected (ETag concurrency={}, atomic MOVE={})",
-                        caps.supports_etag_concurrency, caps.supports_atomic_move
-                    )),
-                    Err(err) => Err(err.to_string()),
-                }
+                let client = prepared.await?;
+                let caps = client
+                    .0
+                    .test_connection()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(format!(
+                    "Connected (ETag concurrency={}, atomic MOVE={})",
+                    caps.supports_etag_concurrency, caps.supports_atomic_move
+                ))
             },
-            Message::SettingsTestConnectionResult,
+            move |result| Message::SettingsTestConnectionResult(generation, result),
         )
     }
 
-    fn handle_save_settings(&mut self) {
+    fn config_from_modal(&self) -> AppConfig {
+        let mut config = self.config.clone();
         let auto_lock = self
             .settings_modal
             .auto_lock_minutes_input
@@ -2359,88 +2998,196 @@ impl MyKeePassApp {
             .unwrap_or(self.config.webdav.poll_interval_secs)
             .max(15);
 
-        if self.settings_modal.webdav_enabled {
-            let auth = match self.build_webdav_auth_from_modal() {
-                Ok(a) => a,
-                Err(err) => {
-                    self.settings_modal.test_result = Some((false, err));
-                    return;
-                }
-            };
-            if let Err(err) = auth.save_to_secret_store(
-                self.secret_store.as_ref(),
-                &self.config.webdav.credential_key,
-            ) {
-                self.settings_modal.test_result = Some((
-                    false,
-                    format!("Failed to save credentials to keychain: {err}"),
-                ));
-                return;
-            }
-        }
-
-        self.config.auto_lock_minutes = auto_lock;
-        self.config.clipboard_clear_seconds = clip_secs;
-        self.config.theme = self.settings_modal.theme;
-        self.config.webdav.enabled = self.settings_modal.webdav_enabled;
-        self.config.webdav.base_url = self.settings_modal.base_url.trim().to_owned();
+        config.auto_lock_minutes = auto_lock;
+        config.clipboard_clear_seconds = clip_secs;
+        config.theme = self.settings_modal.theme;
+        config.webdav.enabled = self.settings_modal.webdav_enabled;
+        self.settings_modal
+            .base_url
+            .trim()
+            .clone_into(&mut config.webdav.base_url);
         let remote_path = self.settings_modal.remote_path.trim();
-        self.config.webdav.remote_path = if remote_path.is_empty() {
+        config.webdav.remote_path = if remote_path.is_empty() {
             "vault.kdbx".to_owned()
         } else {
             remote_path.to_owned()
         };
-        self.config.webdav.auth_kind = self.settings_modal.auth_kind;
-        self.config.webdav.username = self.settings_modal.username.trim().to_owned();
-        self.config.webdav.upload_strategy = self.settings_modal.upload_strategy;
+        config.webdav.auth_kind = self.settings_modal.auth_kind;
+        self.settings_modal
+            .username
+            .trim()
+            .clone_into(&mut config.webdav.username);
+        config.webdav.upload_strategy = self.settings_modal.upload_strategy;
         let ca_trimmed = self.settings_modal.custom_ca_path.trim();
-        self.config.webdav.custom_ca_path = if ca_trimmed.is_empty() {
+        config.webdav.custom_ca_path = if ca_trimmed.is_empty() {
             None
         } else {
             Some(PathBuf::from(ca_trimmed))
         };
-        self.config.webdav.pin_custom_ca_only = self.settings_modal.pin_custom_ca_only;
-        self.config.webdav.poll_interval_secs = poll_secs;
+        config.webdav.pin_custom_ca_only = self.settings_modal.pin_custom_ca_only;
+        config.webdav.poll_interval_secs = poll_secs;
 
-        self.idle_tracker
-            .set_timeout(self.config.auto_lock_duration());
-        let _ = self.config.save(&self.paths.config_file);
-        self.settings_modal.clear_secrets();
-        self.active_modal = None;
-
-        self.restart_sync_orchestrator_if_enabled();
-        self.update_tray_status();
-        self.set_notice(NoticeLevel::Success, "Settings saved");
+        config
     }
 
-    fn handle_toggle_quick_unlock(&mut self) {
+    fn handle_save_settings(&mut self) -> Task<Message> {
+        if self.settings_saving.is_some() || self.active_modal != Some(ActiveModal::Settings) {
+            return Task::none();
+        }
+        self.settings_generation = self.settings_generation.wrapping_add(1);
+        let generation = self.settings_generation;
+        self.settings_saving = Some(generation);
+        let mut config = self.config_from_modal();
+        let secret = SecretString::from(self.settings_modal.secret_input.as_str().to_owned());
+        let (finished, completion) = tokio::sync::watch::channel(None);
+        self.settings_finished = Some(completion);
+        Task::perform(
+            self.settings_worker.submit(move |current, secrets, file| {
+                let result = (|| {
+                    // Recent-vault commands and settings commands share one ordered writer.
+                    config.recent_vaults.clone_from(&current.recent_vaults);
+                    config.last_vault.clone_from(&current.last_vault);
+                    if config.webdav.enabled {
+                        let auth = resolve_auth(&config, &secret, secrets)?;
+                        build_client(&config, auth.clone())?;
+                        auth.save_to_secret_store(secrets, &config.webdav.credential_key)
+                            .map_err(|e| e.to_string())?;
+                    }
+                    let present = credential_present(secrets, &config)?;
+                    config.save(file).map_err(|e| e.to_string())?;
+                    *current = config.clone();
+                    Ok((config, present))
+                })();
+                let _ = finished.send(Some(result.as_ref().map(|_| ()).map_err(Clone::clone)));
+                result
+            }),
+            move |result| Message::SettingsSaved(generation, result),
+        )
+    }
+
+    fn complete_settings_save(
+        &mut self,
+        generation: u64,
+        result: Result<(AppConfig, bool), String>,
+    ) {
+        if self.settings_saving != Some(generation) {
+            return;
+        }
+        self.settings_saving = None;
+        self.settings_finished = None;
+        match result {
+            Ok((mut config, present)) => {
+                // A later unlock may already have updated the UI's recent paths.
+                config.recent_vaults.clone_from(&self.config.recent_vaults);
+                config.last_vault.clone_from(&self.config.last_vault);
+                self.config = config;
+                self.credential_present = present;
+                self.idle_tracker
+                    .set_timeout(self.config.auto_lock_duration());
+                self.restart_sync_orchestrator_if_enabled();
+                if generation == self.settings_generation
+                    && self.active_modal == Some(ActiveModal::Settings)
+                {
+                    self.settings_modal.clear_secrets();
+                    self.active_modal = None;
+                    self.set_notice(NoticeLevel::Success, "Settings saved");
+                }
+            }
+            Err(error) => {
+                if generation == self.settings_generation
+                    && self.active_modal == Some(ActiveModal::Settings)
+                {
+                    self.settings_modal.test_result = Some((false, error));
+                } else {
+                    self.set_notice(NoticeLevel::Error, format!("Settings save failed: {error}"));
+                }
+            }
+        }
+    }
+
+    /// Whether an enrollment command is still running, including a cancelled
+    /// native prompt that has not yet returned.
+    #[must_use]
+    pub fn quick_unlock_change_pending(&self) -> bool {
+        self.quick_unlock_changes.pending()
+    }
+
+    fn start_quick_unlock_change(&mut self) -> Task<Message> {
+        if self.quick_unlock_change_pending()
+            || !self.is_unlocked()
+            || self.active_modal != Some(ActiveModal::Settings)
+        {
+            return Task::none();
+        }
         let Some(key) = self.current_vault_quick_unlock_key() else {
             self.set_notice(
                 NoticeLevel::Warning,
                 "Save the vault to a file before enabling Biometric Quick-Unlock",
             );
-            return;
+            return Task::none();
         };
-        let mgr = self.quick_unlock_manager();
-        if mgr.is_enrolled(&key) {
-            match mgr.revoke(&key) {
-                Ok(()) => self.set_notice(NoticeLevel::Info, "Biometric Quick-Unlock disabled"),
-                Err(err) => self.set_notice(NoticeLevel::Error, err.to_string()),
+        let Some(Ok(status)) = self.quick_unlock_status() else {
+            return Task::none();
+        };
+        if !status.available {
+            return Task::none();
+        }
+        let enabled = !status.enrolled;
+        let Some((id, operation, finished)) = self.quick_unlock_changes.begin() else {
+            return Task::none();
+        };
+        let request = QuickUnlockEnrollment {
+            vault_key: key,
+            enabled,
+            password: if enabled {
+                self.active_password_for_enroll.clone()
+            } else {
+                None
+            },
+            keyfile_path: if enabled {
+                self.active_keyfile_for_enroll.clone()
+            } else {
+                None
+            },
+        };
+        self.quick_unlock_status.invalidate();
+        let manager = self.quick_unlock_manager();
+        Task::perform(
+            async move {
+                let result = manager
+                    .change_enrollment(request, operation)
+                    .await
+                    .map_err(|e| e.to_string());
+                let _ = finished.send(Some(result.as_ref().map(|_| ()).map_err(Clone::clone)));
+                result
+            },
+            move |result| Message::QuickUnlockChangeCompleted(id, result),
+        )
+    }
+
+    fn complete_quick_unlock_change(&mut self, id: u64, result: Result<QuickUnlockChange, String>) {
+        if !self.quick_unlock_changes.complete(id) {
+            return;
+        }
+        self.quick_unlock_status.invalidate();
+        match result {
+            Ok(QuickUnlockChange::Enabled) => {
+                self.set_notice(NoticeLevel::Success, "Biometric Quick-Unlock enabled");
             }
-        } else {
-            match mgr.enroll(
-                &key,
-                self.active_password_for_enroll.as_ref(),
-                self.active_keyfile_for_enroll.clone(),
-                "Enable Biometric Quick-Unlock for MyKeePass",
-            ) {
-                Ok(()) => self.set_notice(NoticeLevel::Success, "Biometric Quick-Unlock enabled"),
-                Err(err) => self.set_notice(NoticeLevel::Error, err.to_string()),
+            Ok(QuickUnlockChange::Disabled) => {
+                self.set_notice(NoticeLevel::Info, "Biometric Quick-Unlock disabled");
             }
+            Ok(QuickUnlockChange::Cancelled) => {
+                self.set_notice(NoticeLevel::Info, "Biometric Quick-Unlock change cancelled");
+            }
+            Err(error) => self.set_notice(NoticeLevel::Error, error),
         }
     }
 
     fn restart_sync_orchestrator_if_enabled(&mut self) {
+        self.sync_generation = self.sync_generation.wrapping_add(1);
+        self.sync_prepare_requested = false;
+        self.sync_preparing = false;
         if let Some(old) = self.sync_handle.take()
             && let Ok(rt) = tokio::runtime::Handle::try_current()
         {
@@ -2457,15 +3204,35 @@ impl MyKeePassApp {
             return;
         }
 
-        let Ok(client) = self.build_webdav_client_from_config() else {
-            self.sync_snapshot = SyncSnapshot {
-                status: mykeepass_sync::SyncStatus::Disabled,
-                last_error: Some("Invalid WebDAV configuration".into()),
-                ..SyncSnapshot::default()
-            };
-            return;
-        };
+        self.sync_prepare_requested = true;
+    }
 
+    fn prepare_sync_client(&mut self) -> Task<Message> {
+        self.sync_prepare_requested = false;
+        self.sync_preparing = true;
+        let config = self.config.clone();
+        let generation = self.sync_generation;
+        Task::perform(
+            self.settings_worker.submit(move |_, secrets, _| {
+                let auth =
+                    WebDavAuth::load_from_secret_store(secrets, &config.webdav.credential_key)
+                        .map_err(|e| e.to_string())?
+                        .unwrap_or(WebDavAuth::None);
+                build_client(&config, auth)
+            }),
+            move |result| Message::SyncClientPrepared(generation, result),
+        )
+    }
+
+    fn install_sync_client(&mut self, result: Result<PreparedClient, String>) {
+        let client = match result {
+            Ok(client) => client,
+            Err(error) => {
+                self.sync_snapshot.last_error = Some(error.clone());
+                self.set_notice(NoticeLevel::Error, error);
+                return;
+            }
+        };
         let Ok(rt) = tokio::runtime::Handle::try_current() else {
             // Headless unit test without Tokio runtime active.
             return;
@@ -2474,7 +3241,7 @@ impl MyKeePassApp {
         let mut sync_cfg = SyncConfig::new(self.config.webdav.remote_path.clone());
         sync_cfg.poll_interval = Duration::from_secs(self.config.webdav.poll_interval_secs.max(15));
 
-        let storage: Arc<dyn RemoteStorage> = Arc::new(client);
+        let storage: Arc<dyn RemoteStorage> = client.0;
         let backup: Arc<dyn BackupStore> = Arc::clone(&self.backup_store) as Arc<dyn BackupStore>;
         let vault = Arc::clone(&self.vault);
 
@@ -2501,10 +3268,7 @@ impl MyKeePassApp {
             return Task::none();
         }
         if !self.config.webdav.enabled {
-            self.active_modal = Some(ActiveModal::Settings);
-            self.settings_modal =
-                SettingsModalState::from_config(&self.config, self.secret_store.as_ref());
-            return Task::none();
+            return self.update_inner(Message::OpenSettings);
         }
 
         if let Some(handle) = self.sync_handle.as_ref().map(Arc::clone) {
@@ -2521,68 +3285,83 @@ impl MyKeePassApp {
             );
         }
 
-        let client = match self.build_webdav_client_from_config() {
-            Ok(c) => c,
-            Err(err) => {
-                self.set_notice(NoticeLevel::Error, err);
-                return Task::none();
-            }
-        };
-
-        let vault = Arc::clone(&self.vault);
-        let backup: Arc<dyn BackupStore> = Arc::clone(&self.backup_store) as Arc<dyn BackupStore>;
-        let remote_path = self.config.webdav.remote_path.clone();
-        self.sync_snapshot.status = mykeepass_sync::SyncStatus::Syncing;
-        self.update_tray_status();
-
-        Task::perform(
-            async move {
-                let mut session = mykeepass_sync::SyncSessionState::default();
-                let result = mykeepass_sync::sync_once(
-                    &vault,
-                    &client,
-                    &remote_path,
-                    &mut session,
-                    Some(backup.as_ref()),
-                    mykeepass_sync::SyncCycleOptions::default(),
-                )
-                .await;
-                match result {
-                    Ok(outcome) => Ok(format!("Sync complete: {:?}", outcome.action)),
-                    Err(err) => Err(format!("Sync failed: {err}")),
-                }
-            },
-            Message::SyncNowCompleted,
-        )
+        if !self.sync_preparing {
+            self.restart_sync_orchestrator_if_enabled();
+        }
+        self.set_notice(NoticeLevel::Info, "Preparing WebDAV sync");
+        Task::none()
     }
 
     // -------------------------------------------------------------------------
     // Clipboard, Tick, Keyboard, Tray, Snapshot Refresh
     // -------------------------------------------------------------------------
 
-    fn copy_secret_to_clipboard(&mut self, label: impl Into<String>, secret: &SecretString) {
-        let label_str = label.into();
+    fn copy_secret_to_clipboard(
+        &mut self,
+        label: impl Into<String>,
+        secret: SecretString,
+    ) -> Task<Message> {
+        self.copy_to_clipboard(label.into(), secret)
+    }
+
+    fn copy_plain_to_clipboard(&mut self, label: impl Into<String>, text: String) -> Task<Message> {
+        self.copy_to_clipboard(label.into(), SecretString::from(text))
+    }
+
+    fn copy_to_clipboard(&mut self, label: String, value: SecretString) -> Task<Message> {
+        if self.vault_lock_pending || self.quit_requested {
+            return Task::none();
+        }
         let ttl = self.config.clipboard_clear_duration();
-        match self
-            .clipboard
-            .copy_secret(&label_str, secret, ttl, self.now)
-        {
-            Ok(()) => {
-                let suffix = ttl.map_or_else(String::new, |d| {
-                    format!(" (auto-clears in {}s)", d.as_secs())
-                });
-                self.set_notice(NoticeLevel::Info, format!("Copied {label_str}{suffix}"));
-            }
-            Err(err) => self.set_notice(NoticeLevel::Error, err.to_string()),
+        if let Some(task) = self.clipboard.copy(label, value, ttl) {
+            task
+        } else {
+            self.set_notice(NoticeLevel::Info, "Clipboard is busy; try again");
+            Task::none()
         }
     }
 
-    fn copy_plain_to_clipboard(&mut self, label: impl Into<String>, text: &str) {
-        let label_str = label.into();
-        let ttl = self.config.clipboard_clear_duration();
-        match self.clipboard.copy_plain(&label_str, text, ttl, self.now) {
-            Ok(()) => self.set_notice(NoticeLevel::Info, format!("Copied {label_str}")),
-            Err(err) => self.set_notice(NoticeLevel::Error, err.to_string()),
+    fn clear_clipboard(&mut self) -> Task<Message> {
+        if self.vault_lock_pending || self.quit_requested {
+            return Task::none();
+        }
+        let (task, completion) = self.clipboard.clear(false);
+        if completion.is_none() {
+            self.set_notice(NoticeLevel::Info, "No copied clipboard text to clear");
+        }
+        task.unwrap_or_else(Task::none)
+    }
+
+    fn complete_clipboard(&mut self, id: u64, result: Result<ClipboardUpdate, String>) {
+        let Some((action, result)) = self.clipboard.complete(id, result) else {
+            return;
+        };
+        if matches!(action, ClipboardAction::LockClear) {
+            return;
+        }
+        match result {
+            Ok(ClipboardOutcome::Copied) => {
+                if let ClipboardAction::Copy { label, ttl } = action {
+                    let suffix = ttl.map_or_else(String::new, |duration| {
+                        format!(" (auto-clears in {}s)", duration.as_secs())
+                    });
+                    self.set_notice(NoticeLevel::Info, format!("Copied {label}{suffix}"));
+                }
+            }
+            Ok(ClipboardOutcome::Clear(ClipboardTickOutcome::Cleared)) => {
+                self.set_notice(NoticeLevel::Info, "Clipboard cleared");
+            }
+            Ok(ClipboardOutcome::Clear(ClipboardTickOutcome::SkippedUserModified)) => {
+                self.set_notice(NoticeLevel::Info, "Clipboard changed; left it untouched");
+            }
+            Ok(ClipboardOutcome::Clear(ClipboardTickOutcome::NoAction)) => {
+                self.set_notice(NoticeLevel::Info, "No copied clipboard text to clear");
+            }
+            Ok(ClipboardOutcome::Cancelled) => {}
+            Err(error) => self.set_notice(
+                NoticeLevel::Error,
+                format!("Clipboard operation failed: {error}"),
+            ),
         }
     }
 
@@ -2599,9 +3378,17 @@ impl MyKeePassApp {
             self.notice = None;
         }
 
-        // 2. Timed clipboard auto-clear (verifies content match before clearing).
-        if let Ok(ClipboardTickOutcome::Cleared) = self.clipboard.tick(now) {
-            self.set_notice(NoticeLevel::Info, "Clipboard auto-cleared");
+        // 2. Read worker metadata only. Expiry and ownership checks run even
+        // when the UI is not processing ticks.
+        match self.clipboard.poll() {
+            Some(Ok(ClipboardOutcome::Clear(ClipboardTickOutcome::Cleared))) => {
+                self.set_notice(NoticeLevel::Info, "Clipboard auto-cleared");
+            }
+            Some(Err(error)) => self.set_notice(
+                NoticeLevel::Error,
+                format!("Clipboard auto-clear failed: {error}"),
+            ),
+            _ => {}
         }
 
         // 3. Idle auto-lock.
@@ -2642,8 +3429,7 @@ impl MyKeePassApp {
                     }
                 }
                 TrayAction::Quit => {
-                    let _ = self.clipboard.clear_if_owned();
-                    return iced::exit();
+                    return self.update(Message::Quit);
                 }
             }
         }
@@ -2711,158 +3497,112 @@ impl MyKeePassApp {
         }
     }
 
-    /// Rebuilds the lock-free [`UiVaultSnapshot`] from [`VaultService`].
+    /// Requests a coalesced projection; database work runs on a vault worker.
     pub fn refresh_snapshot(&mut self) {
-        if self.vault_lock_pending {
+        if self.vault_lock_pending || !self.is_unlocked() {
             return;
         }
-        let Ok(guard) = self.vault.try_lock() else {
-            return;
+        self.projection_generation = self.projection_generation.wrapping_add(1);
+        self.projection_signal.store(
+            self.projection_generation,
+            std::sync::atomic::Ordering::Release,
+        );
+        self.projection_requested = true;
+    }
+
+    fn start_projection(&mut self) -> Task<Message> {
+        self.projection_requested = false;
+        let id = self.projection_generation;
+        self.projection_active = Some(id);
+        let delay = std::mem::take(&mut self.projection_debounce);
+        let signal = self.projection_signal.clone();
+        let cache = self.projection_cache.clone();
+        let request = ProjectionRequest {
+            group: self.selected_group,
+            selected: self.selected_entry_uuid,
+            query: self.search_query.clone(),
+            filter: self.entry_filter,
+            initial: false,
         };
-        let Ok(db) = guard.database() else {
-            self.snapshot = None;
-            return;
-        };
-
-        let recycle_bin_uuid = if db.meta.recycle_bin_enabled && !db.meta.recycle_bin_uuid.is_nil()
-        {
-            Some(db.meta.recycle_bin_uuid)
-        } else {
-            None
-        };
-
-        let mut groups = Vec::new();
-        flatten_groups(&db.root, 0, true, recycle_bin_uuid, &mut groups);
-
-        let is_selected_recycle_bin =
-            recycle_bin_uuid.is_some() && self.selected_group == recycle_bin_uuid;
-
-        let search_options = match self.entry_filter {
-            EntryFilter::All => {
-                if !self.search_query.trim().is_empty() {
-                    SearchOptions {
-                        scope_group: None,
-                        include_recycle_bin: false,
-                        ..SearchOptions::default()
-                    }
-                } else if is_selected_recycle_bin {
-                    SearchOptions {
-                        scope_group: recycle_bin_uuid,
-                        include_recycle_bin: true,
-                        include_unsearchable_groups: true,
-                        ..SearchOptions::default()
-                    }
-                } else {
-                    SearchOptions {
-                        scope_group: self.selected_group,
-                        include_recycle_bin: false,
-                        ..SearchOptions::default()
-                    }
+        let worker = VaultWorker::new(self.vault.clone());
+        Task::perform(
+            async move {
+                if delay {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
                 }
-            }
-            EntryFilter::Passkeys => SearchOptions {
-                only_passkeys: true,
-                ..SearchOptions::default()
+                if signal.load(std::sync::atomic::Ordering::Acquire) != id {
+                    return Ok(None);
+                }
+                worker
+                    .run(move |vault| {
+                        if signal.load(std::sync::atomic::Ordering::Acquire) != id {
+                            return Ok(None);
+                        }
+                        let mut cache = cache
+                            .lock()
+                            .map_err(|_| mykeepass_core::VaultError::WorkerFailed)?;
+                        request.build(vault, &mut cache).map(Some)
+                    })
+                    .await
+                    .map_err(|error| error.to_string())
             },
-            EntryFilter::Attachments => SearchOptions {
-                only_with_attachments: true,
-                ..SearchOptions::default()
-            },
-            EntryFilter::RecycleBin => SearchOptions {
-                scope_group: recycle_bin_uuid,
-                include_recycle_bin: true,
-                include_unsearchable_groups: true,
-                ..SearchOptions::default()
-            },
-        };
+            move |result| Message::ProjectionCompleted(id, result),
+        )
+    }
 
-        let entries = if self.entry_filter == EntryFilter::RecycleBin && recycle_bin_uuid.is_none()
-        {
-            Vec::new()
-        } else {
-            guard
-                .search(&self.search_query, &search_options)
-                .unwrap_or_default()
-        };
-
-        // Keep selected entry if it still exists in the database.
-        let selected_entry = self
-            .selected_entry_uuid
-            .and_then(|uuid| build_entry_detail(db, uuid));
-        if selected_entry.is_none() {
-            self.selected_entry_uuid = None;
+    fn complete_projection(&mut self, id: u64, result: Result<Option<UiVaultSnapshot>, String>) {
+        if self.projection_active != Some(id) {
+            return;
         }
-
-        let all_hits = guard
-            .search("", &SearchOptions::default())
-            .unwrap_or_default();
-        let total_entry_count = all_hits.len();
-        let passkey_count = all_hits.iter().filter(|h| h.has_passkey).count();
-
-        let name = if db.meta.database_name.trim().is_empty() {
-            db.root.name.clone()
-        } else {
-            db.meta.database_name.clone()
-        };
-
-        self.snapshot = Some(UiVaultSnapshot {
-            name,
-            path: guard.path().map(Path::to_path_buf),
-            format_version: db.config.version,
-            dirty: guard.is_dirty(),
-            revision: guard.revision().unwrap_or(0),
-            database_hash_hex: guard.database_hash_hex().unwrap_or_default(),
-            root_uuid: db.root.uuid,
-            recycle_bin_uuid,
-            groups,
-            entries,
-            selected_entry,
-            total_entry_count,
-            passkey_count,
-        });
+        self.projection_active = None;
+        if id != self.projection_generation || !self.is_unlocked() {
+            return;
+        }
+        match result {
+            Ok(Some(snapshot)) => {
+                self.selected_entry_uuid =
+                    snapshot.selected_entry.as_ref().map(|detail| detail.uuid);
+                self.snapshot = Some(snapshot);
+            }
+            Ok(None) => {}
+            Err(error) => self.set_notice(
+                NoticeLevel::Error,
+                format!("Could not refresh vault: {error}"),
+            ),
+        }
     }
 }
 
-fn flatten_groups(
+pub(crate) fn flatten_groups(
     group: &Group,
     depth: usize,
     is_root: bool,
     recycle_bin_uuid: Option<Uuid>,
     out: &mut Vec<GroupNodeView>,
 ) {
+    let index = out.len();
     let is_recycle_bin = recycle_bin_uuid == Some(group.uuid);
-    let total_entries = count_group_entries(group, recycle_bin_uuid, is_recycle_bin);
     out.push(GroupNodeView {
         uuid: group.uuid,
         name: group.name.clone(),
         depth,
         direct_entries: group.entries.len(),
-        total_entries,
+        total_entries: group.entries.len(),
         is_recycle_bin,
         is_root,
     });
+    let mut total = group.entries.len();
     for sub in &group.groups {
+        let child_index = out.len();
         flatten_groups(sub, depth + 1, false, recycle_bin_uuid, out);
+        if !out[child_index].is_recycle_bin {
+            total += out[child_index].total_entries;
+        }
     }
+    out[index].total_entries = total;
 }
 
-fn count_group_entries(
-    group: &Group,
-    recycle_bin_uuid: Option<Uuid>,
-    include_recycle_bin: bool,
-) -> usize {
-    if !include_recycle_bin && recycle_bin_uuid == Some(group.uuid) {
-        return 0;
-    }
-    let sub_total: usize = group
-        .groups
-        .iter()
-        .map(|g| count_group_entries(g, recycle_bin_uuid, include_recycle_bin))
-        .sum();
-    group.entries.len() + sub_total
-}
-
-fn find_entry_group_uuid(group: &Group, entry_uuid: Uuid) -> Option<Uuid> {
+pub(crate) fn find_entry_group_uuid(group: &Group, entry_uuid: Uuid) -> Option<Uuid> {
     if group.entries.iter().any(|e| e.uuid == entry_uuid) {
         return Some(group.uuid);
     }
@@ -2895,7 +3635,7 @@ fn find_entry_with_path<'a>(
     None
 }
 
-fn build_entry_detail(db: &Database, entry_uuid: Uuid) -> Option<EntryDetailView> {
+pub(crate) fn build_entry_detail(db: &Database, entry_uuid: Uuid) -> Option<EntryDetailView> {
     let mut segments = Vec::new();
     let (entry, group_uuid, group_path) =
         find_entry_with_path(&db.root, entry_uuid, &mut segments)?;
@@ -2995,7 +3735,7 @@ fn build_entry_detail(db: &Database, entry_uuid: Uuid) -> Option<EntryDetailView
     })
 }
 
-fn apply_draft_to_entry(entry: &mut Entry, draft: &EntryDraft) {
+pub(crate) fn apply_draft_to_entry(entry: &mut Entry, draft: &EntryDraft) {
     // Preserve any KPEX_PASSKEY_* attributes untouched for lossless round-tripping.
     let preserved_passkeys: Vec<EntryString> = entry
         .strings
@@ -3031,3 +3771,11 @@ fn apply_draft_to_entry(entry: &mut Entry, draft: &EntryDraft) {
 
     draft.tags.trim().clone_into(&mut entry.tags);
 }
+
+#[cfg(test)]
+#[path = "settings_tests.rs"]
+mod settings_tests;
+
+#[cfg(test)]
+#[path = "startup_tests.rs"]
+mod startup_tests;

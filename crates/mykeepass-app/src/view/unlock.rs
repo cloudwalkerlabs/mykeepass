@@ -11,6 +11,7 @@ use crate::theme::{self, Palette};
 #[allow(clippy::too_many_lines)]
 pub fn view(app: &MyKeePassApp) -> Element<'_, Message> {
     let ready = !app.unlock_pending();
+    let can_submit = ready && !app.keyfile_pending();
     let active_theme = app.theme();
     let palette = Palette::from_theme(&active_theme);
 
@@ -115,7 +116,7 @@ pub fn view(app: &MyKeePassApp) -> Element<'_, Message> {
                 text_input("/path/to/vault.kdbx", &app.unlock.vault_path_input)
                     .id(super::ids::UNLOCK_VAULT_PATH)
                     .on_input_maybe(ready.then_some(Message::UnlockVaultPathChanged))
-                    .on_submit_maybe(ready.then_some(Message::SubmitUnlockOrCreate))
+                    .on_submit_maybe(can_submit.then_some(Message::SubmitUnlockOrCreate))
                     .padding(10)
                     .width(Length::Fill)
                     .style(theme::input_style),
@@ -142,7 +143,7 @@ pub fn view(app: &MyKeePassApp) -> Element<'_, Message> {
                     .secure(!app.unlock.show_password)
                     .id(super::ids::UNLOCK_PASSWORD)
                     .on_input_maybe(ready.then_some(Message::MasterPasswordChanged))
-                    .on_submit_maybe(ready.then_some(Message::SubmitUnlockOrCreate))
+                    .on_submit_maybe(can_submit.then_some(Message::SubmitUnlockOrCreate))
                     .padding(10)
                     .width(Length::Fill)
                     .style(theme::input_style),
@@ -171,7 +172,7 @@ pub fn view(app: &MyKeePassApp) -> Element<'_, Message> {
                     .secure(!app.unlock.show_password)
                     .id(super::ids::UNLOCK_CONFIRM_PASSWORD)
                     .on_input_maybe(ready.then_some(Message::ConfirmPasswordChanged))
-                    .on_submit_maybe(ready.then_some(Message::SubmitUnlockOrCreate))
+                    .on_submit_maybe(can_submit.then_some(Message::SubmitUnlockOrCreate))
                     .padding(10)
                     .style(theme::input_style),
             ]
@@ -201,7 +202,10 @@ pub fn view(app: &MyKeePassApp) -> Element<'_, Message> {
             button(text("Generate .keyx").size(13))
                 .padding([10, 12])
                 .style(theme::secondary_button)
-                .on_press_maybe(ready.then_some(Message::GenerateKeyfilePrompt)),
+                .on_press_maybe(
+                    (ready && app.file_job_token().is_none())
+                        .then_some(Message::GenerateKeyfilePrompt),
+                ),
         );
     } else if !app.unlock.keyfile_path_input.is_empty() {
         keyfile_row = keyfile_row.push(
@@ -255,6 +259,8 @@ pub fn view(app: &MyKeePassApp) -> Element<'_, Message> {
     // Primary CTA + Optional Biometric Quick-Unlock
     let primary_label = if !ready {
         "Opening vault…"
+    } else if app.keyfile_pending() {
+        "Preparing keyfile…"
     } else if app.unlock.mode == UnlockMode::Create {
         "Create & Open Vault"
     } else {
@@ -269,7 +275,7 @@ pub fn view(app: &MyKeePassApp) -> Element<'_, Message> {
         .padding([11, 20])
         .width(Length::Fill)
         .style(theme::primary_button)
-        .on_press_maybe(ready.then_some(Message::SubmitUnlockOrCreate)),
+        .on_press_maybe(can_submit.then_some(Message::SubmitUnlockOrCreate)),
     ]
     .spacing(10);
 
@@ -285,7 +291,7 @@ pub fn view(app: &MyKeePassApp) -> Element<'_, Message> {
             )
             .padding([11, 16])
             .style(theme::secondary_button)
-            .on_press_maybe(ready.then_some(Message::BiometricQuickUnlock)),
+            .on_press_maybe(can_submit.then_some(Message::BiometricQuickUnlock)),
         );
     }
 

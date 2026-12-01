@@ -26,14 +26,123 @@ Android (Jetpack Compose) apps can share the core later via `UniFFI`.
 
 ## 2. Two-Tier Mobile-Ready System Architecture
 
-Desktop scheduling must keep synchronous portable-core operations behind
-explicit worker boundaries: wrapping crypto or disk calls in `async` does
-not offload them. Unlock/create now use a blocking worker with a private
-vault and operation-ID-checked completion so locking rejects late unlocks.
+Async service APIs make callers accommodate deferred completion and allow
+implementations to move potentially blocking work off thread without changing
+those callers. Execution placement must also be correct: the implementation
+must dispatch synchronous crypto and disk work onto workers.
+
+Unlock/create use a blocking worker with a private vault and operation-ID-checked
+completion. The portable core's async `VaultWorker` service now handles
+save/autosave/upgrade. It acquires the authoritative vault's Tokio mutex before
+`spawn_blocking`, limiting blocking-pool occupancy to one job per vault and
+serializing writes with existing sync commits. The UI coalesces pending save
+requests by revision and invalidates stale completions. Lock and quit wait for
+accepted saves before dropping secrets. See
+[ADR 0006](adr/0006-async-vault-service-and-worker-scheduling.md).
+
+Biometric availability/enrollment reads use the desktop platform's async
+`QuickUnlockManager::query_status` service, which schedules synchronous native
+and keychain calls on a blocking worker. Views read a UI-owned status cache.
+Only one query is in flight; path changes coalesce to the latest key, while
+generations reject responses from earlier paths or vault sessions. Settings
+opening, explicit retry and enrollment toggles refresh the cache. Enrollment
+and revocation use the async `QuickUnlockManager::change_enrollment` service.
+It rechecks the keychain on a blocking worker and applies the captured desired
+state, so stale cached status never reverses the user's intent. One enrollment
+command stays active until its native work returns. Status queries are suspended
+during the change and refreshed on completion, cancellation or failure.
+
+An atomic operation gate orders session cancellation against admission of a
+keychain write. Lock cancels pending lookup/prompt work; native prompts may return
+later, but cannot initiate a write after cancellation. If a write/delete was
+already admitted, it finishes with the captured vault key and lock/quit await
+its completion. Generation checks reject old-session UI results. Temporary
+credentials stay in secrecy/zeroize containers; serialized password payloads
+zeroize on drop.
+
+The desktop's async `FileService` wraps injectable synchronous file adapters
+on blocking workers. Attachment dialogs capture the entry and vault session
+before picking, and only one file operation is active at a time. Import reads
+hold no vault lock; bytes remain zeroized in the worker pipeline. A cancelled
+import is discarded before mutation. Attachment mutation and save execute
+under the shared vault mutex, so a commit already running finishes before
+lock can drop the database. Exports copy attachment bytes on the vault worker
+and perform atomic output writes on the file worker. Keyfiles are generated
+and written on the file worker; only metadata reaches the UI. Unlock/create
+submission waits for a keyfile requested by the current form so it cannot
+silently proceed without that credential.
+
+Lock/quit cancel uncommitted file work and wait for exports/keyfile writes
+already dispatched. A started atomic write completes at its selected path,
+even if its form/session is later invalidated; stale completion cannot replace
+newer form input. Async native pickers are retained, with directory metadata
+checks moved onto workers. See UI-05 in the blocking-work audit.
+
+The async `ClipboardService` uses a dedicated thread for native handle creation,
+all clipboard IPC and handle destruction. It serializes a bounded command queue
+and owns the expiry timer, so clearing does not depend on UI ticks. UI state
+allows one outstanding copy and one clear and renders only cached metadata.
+Queued values use `SecretString`; native reads and ownership hashes zeroize.
+
+Lock/manual clear revoke copy sessions before dispatching cleanup. Unpolled or
+queued copies from those sessions cannot write; an already-running native copy
+is followed by ownership-checked clearing on the same worker. Generation and
+worker sequence checks reject stale UI receipts. Lock drops decrypted vault
+data after its persistence/commit barriers, then awaits clipboard cleanup before
+reporting full completion or quitting. A slow native clipboard call can delay
+cleanup without retaining the decrypted vault or blocking UI/executor threads.
+
+Failed reads/clears retain ownership and are retried by the worker. A failed
+native write may have changed the clipboard, so the manager retains previous
+and attempted ownership hashes (at most eight) until a successful copy or
+verified clear resolves them. At the cap it must resolve ownership before
+attempting another write. Content comparisons remain constant-time, and
+unrelated user contents are preserved. See UI-07 in the blocking-work audit.
+
+Desktop settings use a dedicated `SettingsWorker` with a bounded nonblocking
+command queue and async completion receivers. It owns the latest persisted
+configuration and orders settings saves with recent-vault updates, preventing
+older snapshots from overwriting newer settings. Commands are admitted before
+their returned futures are polled. The worker performs keychain reads/writes,
+custom CA reads, PEM parsing, HTTP client construction and config persistence;
+HTTP requests continue on async transport. Passwords/tokens remain in secrecy
+containers and only credential-presence metadata reaches the form.
+
+One settings save freezes its draft until completion; failures preserve input
+for retry. Modal/form and sync generations discard stale status, test, picker
+and client completions. Accepted settings writes are global, survive vault lock,
+and update current configuration even when their originating modal is gone.
+Lock drops decrypted vault data before awaiting settings persistence; quit also
+flushes queued configuration work. Startup loading has its own initialization worker boundary.
+
+Initial vault projections are built during unlock on its worker. Subsequent
+projections use the authoritative vault worker, permit one active job, coalesce
+new input and discard stale generations before work and on completion. Search
+input has a 120ms debounce. Revision caches retain shared immutable group,
+result and selected-detail projections; changed queries reuse counts and groups,
+and selection changes reuse results. Group subtree counts use one traversal.
+Entry and group lists use fixed-height viewport windows with overscan and spacer
+rows; search/filter changes reset entry scrolling. No full result list is
+constructed during rendering.
+
+Boot builds a loading screen without disk/keychain access. A worker reads
+configuration; successful completion seeds the ordered settings writer and
+recent-vault UI, while malformed/unreadable files remain untouched behind an
+explicit Retry action. Unlock/settings writes are gated until initialization
+succeeds. Window/tray PNGs decode on workers; Linux tray/D-Bus setup also runs
+there. macOS/Windows native tray and window operations retain main-thread setup.
+A main-thread `ThemeQuery` registers native observation without waiting; its
+initial result uses an async timeout. Test dependencies inject the theme and
+never create owner tray/clipboard/keychain state.
+
 UI surfaces use borders without blurred shadows for tiny-skia redraws.
-The [desktop blocking-work audit](UI_BLOCKING_AUDIT.md) records unresolved
-save, platform, projection and sync executor paths; this scheduling boundary
-is not yet consistently implemented across the app.
+The [desktop blocking-work audit](UI_BLOCKING_AUDIT.md) records the fixes and
+regressions for all audited desktop paths. Sync runs synchronous core primitives
+through the shared async vault worker and bounds off-lock merge/comparison jobs
+with a semaphore. UI mutations also run through that worker. A single captured
+command includes its autosave, cancels before admission on lock, and completes before lock/quit
+once admitted. UI generations preserve newer drafts and reject stale receipts;
+further edits to a newly inserted entry retain its UUID.
 
 To allow future native iOS (SwiftUI + AutoFill/Passkey Credential Provider) and
 Android (Jetpack Compose + AutofillService + Credential Manager) apps to reuse

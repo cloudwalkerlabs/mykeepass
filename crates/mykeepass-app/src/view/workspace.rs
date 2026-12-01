@@ -259,7 +259,16 @@ fn group_tree_pane<'a>(app: &'a MyKeePassApp, snap: &'a UiVaultSnapshot) -> Elem
         );
     }
 
-    for node in &snap.groups {
+    let forms = tree_col;
+    let mut tree_col = column![].spacing(0);
+    let group_window = row_window(
+        snap.groups.len(),
+        app.group_list_offset,
+        app.group_list_height,
+        36.0,
+    );
+    tree_col = tree_col.push(space::vertical().height(row_span(group_window.start, 36.0)));
+    for node in &snap.groups[group_window.clone()] {
         let selected = app.selected_group == Some(node.uuid);
         let indent = u16::try_from(node.depth.min(6) * 14).unwrap_or(0);
         let icon = if node.is_recycle_bin {
@@ -277,7 +286,9 @@ fn group_tree_pane<'a>(app: &'a MyKeePassApp, snap: &'a UiVaultSnapshot) -> Elem
         let row_content = row![
             space::horizontal().width(Length::Fixed(f32::from(indent))),
             icon,
-            text(&node.name).size(13),
+            text(&node.name)
+                .size(13)
+                .wrapping(iced::widget::text::Wrapping::None),
             space::horizontal(),
             text(node.total_entries.to_string())
                 .size(11)
@@ -287,13 +298,21 @@ fn group_tree_pane<'a>(app: &'a MyKeePassApp, snap: &'a UiVaultSnapshot) -> Elem
         .align_y(Alignment::Center);
 
         tree_col = tree_col.push(
-            button(row_content)
-                .width(Length::Fill)
-                .padding([7, 8])
-                .style(theme::list_row_button(selected))
-                .on_press(Message::SelectGroup(node.uuid)),
+            container(
+                button(row_content)
+                    .height(32)
+                    .clip(true)
+                    .width(Length::Fill)
+                    .padding([7, 8])
+                    .style(theme::list_row_button(selected))
+                    .on_press(Message::SelectGroup(node.uuid)),
+            )
+            .height(36),
         );
     }
+
+    tree_col = tree_col
+        .push(space::vertical().height(row_span(snap.groups.len() - group_window.end, 36.0)));
 
     // Quick Filters section
     let filters = column![
@@ -315,19 +334,14 @@ fn group_tree_pane<'a>(app: &'a MyKeePassApp, snap: &'a UiVaultSnapshot) -> Elem
         ),
         filter_row(
             "Attachments",
-            snap.entries
-                .iter()
-                .filter(|e| e.attachment_count > 0)
-                .count(),
+            snap.attachment_count,
             app.entry_filter == EntryFilter::Attachments,
             Message::SetEntryFilter(EntryFilter::Attachments),
             &palette,
         ),
         filter_row(
             "Recycle Bin",
-            snap.recycle_bin_uuid
-                .and_then(|id| snap.groups.iter().find(|g| g.uuid == id))
-                .map_or(0, |g| g.total_entries),
+            snap.recycle_bin_count,
             app.entry_filter == EntryFilter::RecycleBin,
             Message::SetEntryFilter(EntryFilter::RecycleBin),
             &palette,
@@ -335,12 +349,25 @@ fn group_tree_pane<'a>(app: &'a MyKeePassApp, snap: &'a UiVaultSnapshot) -> Elem
     ]
     .spacing(4);
 
-    container(column![header, scrollable(tree_col).height(Length::Fill), filters,].spacing(10))
-        .padding(12)
-        .width(Length::Fixed(240.0))
-        .height(Length::Fill)
-        .style(theme::sidebar_style)
-        .into()
+    container(
+        column![
+            header,
+            forms,
+            scrollable(tree_col)
+                .on_scroll(|viewport| Message::GroupListScrolled(
+                    viewport.absolute_offset().y,
+                    viewport.bounds().height
+                ))
+                .height(Length::Fill),
+            filters,
+        ]
+        .spacing(10),
+    )
+    .padding(12)
+    .width(Length::Fixed(240.0))
+    .height(Length::Fill)
+    .style(theme::sidebar_style)
+    .into()
 }
 
 fn filter_row<'a>(
@@ -396,7 +423,7 @@ fn entry_list_pane<'a>(app: &'a MyKeePassApp, snap: &'a UiVaultSnapshot) -> Elem
         );
     }
 
-    let mut list_col = column![].spacing(4);
+    let mut list_col = column![].spacing(0);
 
     if snap.entries.is_empty() {
         list_col = list_col.push(
@@ -416,7 +443,13 @@ fn entry_list_pane<'a>(app: &'a MyKeePassApp, snap: &'a UiVaultSnapshot) -> Elem
             .center_x(Length::Fill),
         );
     } else {
-        for hit in &snap.entries {
+        let window = entry_window(
+            snap.entries.len(),
+            app.entry_list_offset,
+            app.entry_list_height,
+        );
+        list_col = list_col.push(space::vertical().height(row_span(window.start, 68.0)));
+        for hit in &snap.entries[window.clone()] {
             let selected = app.selected_entry_uuid == Some(hit.entry_uuid);
             let title = if hit.title.is_empty() {
                 "(Untitled)"
@@ -456,29 +489,57 @@ fn entry_list_pane<'a>(app: &'a MyKeePassApp, snap: &'a UiVaultSnapshot) -> Elem
             };
 
             let card = column![
-                row![text(title).size(14), space::horizontal(), badges]
-                    .spacing(6)
-                    .align_y(Alignment::Center),
-                text(subtitle).size(12).color(palette.text_muted),
+                row![
+                    text(title)
+                        .size(14)
+                        .wrapping(iced::widget::text::Wrapping::None),
+                    space::horizontal(),
+                    badges
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+                text(subtitle)
+                    .size(12)
+                    .wrapping(iced::widget::text::Wrapping::None)
+                    .color(palette.text_muted),
             ]
             .spacing(3);
 
             list_col = list_col.push(
-                button(card)
-                    .width(Length::Fill)
-                    .padding([9, 10])
-                    .style(theme::list_row_button(selected))
-                    .on_press(Message::SelectEntry(hit.entry_uuid)),
+                container(
+                    button(card)
+                        .height(Length::Fixed(64.0))
+                        .clip(true)
+                        .width(Length::Fill)
+                        .padding([9, 10])
+                        .style(theme::list_row_button(selected))
+                        .on_press(Message::SelectEntry(hit.entry_uuid)),
+                )
+                .height(Length::Fixed(68.0)),
             );
         }
+        list_col = list_col
+            .push(space::vertical().height(row_span(snap.entries.len() - window.end, 68.0)));
     }
 
-    container(column![header, scrollable(list_col).height(Length::Fill)].spacing(10))
-        .padding(12)
-        .width(Length::Fixed(320.0))
-        .height(Length::Fill)
-        .style(theme::canvas_style)
-        .into()
+    container(
+        column![
+            header,
+            scrollable(list_col)
+                .id(iced::widget::Id::new("entry-list"))
+                .on_scroll(|viewport| Message::EntryListScrolled(
+                    viewport.absolute_offset().y,
+                    viewport.bounds().height
+                ))
+                .height(Length::Fill)
+        ]
+        .spacing(10),
+    )
+    .padding(12)
+    .width(Length::Fixed(320.0))
+    .height(Length::Fill)
+    .style(theme::canvas_style)
+    .into()
 }
 
 fn status_bar<'a>(app: &'a MyKeePassApp, snap: &'a UiVaultSnapshot) -> Element<'a, Message> {
@@ -586,4 +647,33 @@ fn status_bar<'a>(app: &'a MyKeePassApp, snap: &'a UiVaultSnapshot) -> Element<'
     .width(Length::Fill)
     .style(theme::bar_style)
     .into()
+}
+
+// Pixel/index conversions are clamped to the actual in-memory result length.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss
+)]
+fn row_window(len: usize, offset: f32, height: f32, stride: f32) -> std::ops::Range<usize> {
+    let first = if offset.is_finite() {
+        (offset.max(0.0) / stride).floor() as usize
+    } else {
+        0
+    };
+    let rows = if height.is_finite() {
+        (height.clamp(0.0, 16_384.0) / stride).ceil() as usize
+    } else {
+        12
+    };
+    let start = first.min(len.saturating_sub(rows)).saturating_sub(4);
+    start..start.saturating_add(rows + 8).min(len)
+}
+#[allow(clippy::cast_precision_loss)]
+fn row_span(rows: usize, stride: f32) -> f32 {
+    rows as f32 * stride
+}
+
+pub(crate) fn entry_window(len: usize, offset: f32, height: f32) -> std::ops::Range<usize> {
+    row_window(len, offset, height, 68.0)
 }

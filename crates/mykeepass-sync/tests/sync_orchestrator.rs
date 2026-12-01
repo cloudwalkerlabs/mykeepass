@@ -335,7 +335,7 @@ async fn conflict_412_retry_merges_concurrent_edits_and_writes_pre_merge_backup(
         remote.as_ref(),
         "shared.kdbx",
         &mut session,
-        Some(backup_store.as_ref()),
+        Some(backup_store.clone()),
         mykeepass_sync::SyncCycleOptions::default(),
     )
     .await?;

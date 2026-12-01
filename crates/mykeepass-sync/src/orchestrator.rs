@@ -386,7 +386,7 @@ impl OrchestratorRunner {
             self.storage.as_ref(),
             &self.config.remote_path,
             &mut self.session,
-            self.backup_store.as_deref(),
+            self.backup_store.clone(),
             cycle_options,
         )
         .await;

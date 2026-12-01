@@ -13,6 +13,7 @@ use mykeepass_kdbx::{
 use secrecy::SecretString;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use crate::error::VaultError;
 use crate::platform::{BackupStore, ChallengeResponseAdapter, ChallengeResponseProvider};
@@ -108,6 +109,10 @@ impl UnlockedVault {
 }
 
 /// Stateful portable vault service managing an unlocked KDBX vault session.
+///
+/// These are synchronous engine primitives. Async callers should use
+/// [`crate::VaultWorker`] for persistence and other potentially blocking work;
+/// its async contract and worker scheduling keep callers responsive.
 ///
 /// Locking via [`VaultService::lock`] drops the decrypted database and master
 /// credentials immediately so all `SecretString` / `SecretBox` / `Zeroizing`
@@ -770,12 +775,16 @@ impl VaultService {
         data: Vec<u8>,
         protected: bool,
     ) -> Result<usize, VaultError> {
+        let mut data = Zeroizing::new(data);
         let unlocked = self.state.as_mut().ok_or(VaultError::Locked)?;
         if unlocked.database.find_entry(entry_uuid).is_none() {
             return Err(VaultError::EntryNotFound(entry_uuid));
         }
 
-        let ref_id = unlocked.database.binaries.add(data, protected);
+        let ref_id = unlocked
+            .database
+            .binaries
+            .add(std::mem::take(&mut *data), protected);
         let max_items = unlocked.database.meta.history_max_items;
         let max_size = unlocked.database.meta.history_max_size;
         let name = attachment_name.into();

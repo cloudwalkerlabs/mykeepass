@@ -66,20 +66,61 @@ hard invariants.
   and KDBX composite-key support remain available for future adapters. Vaults
   requiring a hardware token must be opened with a compatible password
   manager. See [ADR 0005](adr/0005-defer-desktop-hardware-token-support.md).
-  CI now checks Clippy and workspace tests on macOS as well as Linux. Desktop
-  theme detection runs during native dependency setup so headless tests can
-  inject a preference without calling macOS main-thread-only APIs.
+  Pull-request CI runs Clippy and workspace tests on Linux; macOS validation
+  runs locally to avoid slow hosted macOS queues. macOS release packaging
+  remains in the build workflow. Headless tests inject the theme preference
+  without calling macOS main-thread-only APIs.
 
 ## Ground rules
 
 Desktop responsiveness follow-up: see [the blocking-work audit](UI_BLOCKING_AUDIT.md).
 Cards and modals now use borders without software-rendered shadows. Password,
 keyfile and biometric unlock/create run on blocking workers, reject duplicate
-submissions, and discard late results after lock. **The remaining desktop is
-not yet fully nonblocking:** autosave/save/upgrade, view-time biometric/keychain
-queries, attachments, settings, clipboard and sync CPU/disk work remain open
-findings. Prioritize autosave and view-time platform calls next. Do not treat
-the earlier Phase 3 functional completion as responsiveness acceptance.
+submissions, and discard late results after lock. Save/autosave/upgrade now use
+the portable async `VaultWorker` service with serialized writes, revision-based
+request coalescing and explicit save errors. Lock, window close and tray quit
+wait for accepted saves; late completions are invalidated. CRUD commands now queue asynchronously with captured targets and autosave in
+the same serialized worker job. Newer editor input survives completion; pending
+commands cancel on lock and admitted commands finish before lock/quit. Biometric availability
+and enrollment reads now use an async platform service with one in-flight
+query, cached view state and path/session generation checks. Settings supports
+status retry; enrollment/revocation refreshes the cache. Attachment import/export
+and keyfile generation now use async file workers with captured dialog targets,
+session cancellation, one active operation and zeroized buffers. Attachment
+commits/save serialize with sync; lock/quit order in-progress writes and reject
+stale completions. Directory checks around pickers also run on workers.
+Biometric enrollment/revocation now use explicit async commands with busy state,
+fresh keychain lookup and session cancellation. Pending prompts cannot write
+after lock; admitted keychain writes finish before lock/quit, and old-session
+completions cannot update the UI. Completion/failure refreshes cached status.
+Clipboard copy, ownership checks, clearing and autonomous expiry now run on one
+native worker. The UI caches countdown metadata and bounds outstanding requests.
+Lock/manual clear revoke late copies; lock/quit await cleanup while dropping
+decrypted vault data independently of clipboard IPC. Ownership survives clear
+failures for retry, and failed native writes retain bounded candidate hashes.
+Settings open/save/test and sync client preparation now use a dedicated worker
+with a bounded queue. Credential access, CA loading, client construction and
+config writes run there; recent-vault saves share the same ordered config owner.
+Views cache credential presence and generations reject stale modal, picker, test
+and sync-startup completions. Accepted global settings writes finish across lock;
+quit flushes pending config work, and errors remain visible for retry.
+Sync now schedules crypto, snapshots, backup/disk commits and revision checks
+through the same async vault worker; off-lock merge/comparison work has a bounded
+blocking queue. HTTP transport stays async, and concurrent edits/conflict retry
+semantics remain covered by memory and loopback tests.
+Vault projections now run on workers with revision caches, coalesced search
+requests, cancellation generations and a short search debounce. Group counts
+use one traversal; entry/group views render only viewport rows plus overscan.
+A synthetic 10,000-entry regression covers cache reuse and invalidation.
+Startup now loads configuration and decodes icons on workers behind a loading
+screen with safe config-error retry. Theme setup registers on main and awaits
+metadata asynchronously. Native tray/window setup retains required thread
+placement; Linux tray setup runs on a worker. Uncontended lock drops large vault
+data on the worker too. All findings UI-01 through UI-12 in the responsiveness
+audit now have fixes and regression coverage.
+Keep the responsiveness regression suite as an acceptance requirement for
+future desktop features. See
+[ADR 0006](adr/0006-async-vault-service-and-worker-scheduling.md).
 
 1. **Follow `cloudwalkerlabs/ferryapp` conventions** for GitHub Actions CI
    (`.github/workflows/ci.yml`), release/packaging automation

@@ -4,3 +4,4 @@
 /THIRD_PARTY_LICENSES.html
 __pycache__/
 *.pyc
+.envrc
