@@ -796,6 +796,59 @@
         }
       ],
       "expectation": "Reply only after worker and native cleanup barriers finish."
+    },
+    {
+      "name": "scoped-file-selection",
+      "messages": [
+        {
+          "jsonrpc": "2.0",
+          "id": "pick",
+          "method": "files.select",
+          "params": {
+            "mode": "open",
+            "purpose": "vault"
+          }
+        },
+        {
+          "jsonrpc": "2.0",
+          "method": "platform.request",
+          "params": {
+            "sequence": "1",
+            "payload": {
+              "operationId": "synthetic_operation_001",
+              "session": null,
+              "operation": "file.open",
+              "purpose": "vault",
+              "deadlineMs": 30000
+            }
+          }
+        },
+        {
+          "jsonrpc": "2.0",
+          "id": "reply",
+          "method": "platform.reply",
+          "params": {
+            "operationId": "synthetic_operation_001",
+            "outcome": "ok",
+            "fileHandle": "synthetic_file_handle_001"
+          }
+        },
+        {
+          "jsonrpc": "2.0",
+          "id": "reply",
+          "result": {
+            "accepted": true
+          }
+        },
+        {
+          "jsonrpc": "2.0",
+          "id": "pick",
+          "result": {
+            "fileHandle": "synthetic_file_handle_001"
+          }
+        }
+      ],
+      "expectation": "Injected FileAccess resolver validates adapter-owned capability; no raw paths enter JSON."
     }
   ],
   "invalidMessages": [

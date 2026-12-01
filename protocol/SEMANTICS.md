@@ -4,7 +4,8 @@
 
 UTF-8 JSON-RPC 2.0 objects only; no batches, duplicate object keys, BOM, non-finite
 numbers or client notifications. Every request has a nonempty string ID unique
-for the engine lifetime. Unknown fields fail validation. Counter values are u64
+for the engine lifetime (client obligation); the engine rejects duplicate active
+IDs using its bounded pending table. Unknown fields fail validation. Counter values are u64
 encoded as decimal strings (never JSON numbers). Entry/group IDs are canonical
 lowercase UUID strings. Session, mutation, operation, cursor, file and transfer
 handles are distinct opaque namespaces, generated with at least 128 random bits.
@@ -128,7 +129,8 @@ completed with exactly one receipt or error, or unknown. Unknown is not permissi
 to blindly retry. `vault.unlock` is not a retryable mutation.
 
 Search returns at most 200 metadata rows, never passwords/protected custom values.
-Details include notes and unprotected fields; protected fields omit value entirely.
+Details include only unprotected notes and unprotected fields; protected fields
+(including protected notes) omit value entirely.
 Only negotiated entry.reveal exposes a requested protected field. Treat **all**
 vault-scoped results as sensitive. Cursor binds session/revision/query/filter/
 group, expires after 30s or mutation/lock, at most 8 live cursors per engine. Reject
@@ -159,7 +161,16 @@ before accepting reply; duplicate/late reply returns accepted=false and disposes
 returned capabilities. Cancellation emits platform.cancel, releases scoped access
 and prevents late side effects. If a platform.request is lost to overflow, cancel
 the operation and fail its parent; reconciliation never silently reopens a picker.
-V1 native operations only choose/create scoped files. Credentials stay Rust-owned;
+`files.select` is the parent request for V1 scoped file selection: it emits
+platform.request and awaits a reply without holding the writer. The injected
+native FileAccess resolver registers adapter-owned handles, with explicit
+read/create permissions and engine generation, before returning them in
+platform.reply. Never resolve client-invented tokens or paths. Successful reply
+requires fileHandle; cancelled/failed replies must omit it. The select result
+returns that validated token to unlock/create; opening a vault retains its file
+access for subsequent saves until lock. Unused handles expire after 120s; at most
+8 handles live per engine. Selection cancellation fails the parent with
+platformCancelled. V1 native operations only choose/create scoped files. Credentials stay Rust-owned;
 biometrics/clipboard need separate DTOs before their capabilities are introduced.
 
 Binary bytes never enter JSON/base64. transfer.begin reserves at most 32 MiB per

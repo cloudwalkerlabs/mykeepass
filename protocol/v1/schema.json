@@ -180,7 +180,6 @@
       },
       "required": [
         "summary",
-        "notes",
         "fields"
       ],
       "additionalProperties": false
@@ -1254,6 +1253,40 @@
         }
       ]
     },
+    "files.select.params": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "enum": [
+            "open",
+            "create"
+          ]
+        },
+        "purpose": {
+          "enum": [
+            "vault",
+            "keyfile"
+          ]
+        }
+      },
+      "required": [
+        "mode",
+        "purpose"
+      ],
+      "additionalProperties": false
+    },
+    "files.select.result": {
+      "type": "object",
+      "properties": {
+        "fileHandle": {
+          "$ref": "#/$defs/Token"
+        }
+      },
+      "required": [
+        "fileHandle"
+      ],
+      "additionalProperties": false
+    },
     "platform.reply.params": {
       "type": "object",
       "properties": {
@@ -1275,7 +1308,30 @@
         "operationId",
         "outcome"
       ],
-      "additionalProperties": false
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "outcome": {
+                "const": "ok"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "fileHandle"
+            ]
+          },
+          "else": {
+            "not": {
+              "required": [
+                "fileHandle"
+              ]
+            }
+          }
+        }
+      ]
     },
     "platform.reply.result": {
       "type": "object",
@@ -1319,7 +1375,26 @@
         "direction",
         "bytes"
       ],
-      "additionalProperties": false
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "purpose": {
+                "enum": [
+                  "attachmentImport",
+                  "attachmentExport"
+                ]
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "session"
+            ]
+          }
+        }
+      ]
     },
     "transfer.begin.result": {
       "type": "object",
@@ -1769,6 +1844,32 @@
               "maxLength": 128
             },
             "method": {
+              "const": "files.select"
+            },
+            "params": {
+              "$ref": "#/$defs/files.select.params"
+            }
+          },
+          "required": [
+            "jsonrpc",
+            "id",
+            "method",
+            "params"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "jsonrpc": {
+              "const": "2.0"
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "method": {
               "const": "platform.reply"
             },
             "params": {
@@ -1919,6 +2020,9 @@
                 },
                 {
                   "$ref": "#/$defs/mutation.status.result"
+                },
+                {
+                  "$ref": "#/$defs/files.select.result"
                 },
                 {
                   "$ref": "#/$defs/platform.reply.result"

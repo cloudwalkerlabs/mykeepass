@@ -139,6 +139,16 @@
     "lane": "normal",
     "capability": "vault.basic"
   },
+  "files.select": {
+    "params": {
+      "$ref": "#/$defs/files.select.params"
+    },
+    "result": {
+      "$ref": "#/$defs/files.select.result"
+    },
+    "lane": "normal",
+    "capability": "platform.files"
+  },
   "platform.reply": {
     "params": {
       "$ref": "#/$defs/platform.reply.params"

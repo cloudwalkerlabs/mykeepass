@@ -22,6 +22,7 @@ def main():
         schema['$defs']['Error']['properties']['data']['properties']['kind']['enum'],
     ))
     count = 0
+    exercised = set()
     for case in load('fixtures/cases.json')['scenarios']:
         pending = {}
         for message in case['messages']:
@@ -30,6 +31,7 @@ def main():
             if 'id' in message and 'method' in message:
                 assert message['id'] not in pending, case['name']
                 pending[message['id']] = message['method']
+                exercised.add(message['method'])
             elif 'id' in message:
                 method = pending.pop(message['id'])
                 if 'result' in message:
@@ -46,7 +48,7 @@ def main():
     for case in load('fixtures/cases.json')['invalidMessages']:
         assert list(validator.iter_errors(case['message'])), case['name']
     request_methods = {branch['properties']['method']['const'] for branch in schema['$defs']['Request']['oneOf']}
-    assert request_methods == methods.keys()
+    assert request_methods == methods.keys() == exercised
     for method, spec in methods.items():
         assert spec['lane'] in ('normal', 'control'), method
         for field in ('params', 'result'):
