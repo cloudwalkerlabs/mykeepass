@@ -23,12 +23,12 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
-      - name: Install Linux desktop build dependencies
+      - name: Install Linux desktop build and smoke test dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             pkg-config libxkbcommon-dev libwayland-dev libdbus-1-dev \
-            dbus-x11 xauth x11-utils xvfb
+            dbus-x11 libxkbcommon-x11-0 xauth x11-utils xvfb
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
