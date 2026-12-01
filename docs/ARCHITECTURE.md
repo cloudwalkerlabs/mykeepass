@@ -8,8 +8,11 @@ an embedded Rust JSON-RPC service, and
 [ADR 0008](adr/0008-minimal-audited-ffi-bridge.md) adopts a minimal audited C
 ABI + JNI shell-tier bridge (`crates/mykeepass-bridge`) with a narrowly scoped
 `unsafe` exception. The portable dispatcher (`mykeepass-service`), native bridge
-(`mykeepass-bridge`) and typed KMP client (`kmp/client`) are implemented;
-Compose UI screens remain planned starting in M3;
+(`mykeepass-bridge`), typed KMP client (`kmp/client`), and M3 shared Compose
+Multiplatform vertical slice (`kmp/compose-ui`, `kmp/desktop-app`,
+`kmp/android-app`, `kmp/ios-app`) are implemented and verified across Desktop
+JVM, Android emulator, and iOS Simulator; desktop parity (M4) and mobile
+credential providers (M5) are next while Iced remains the default application;
 see [phases M0–M7](COMPOSE_MIGRATION.md).
 
 ---

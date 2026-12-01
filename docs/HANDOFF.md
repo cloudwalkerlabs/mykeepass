@@ -6,7 +6,7 @@ hard invariants.
 
 ## Current status
 
-- **Compose migration M2 implemented; M0 native baseline still open:**
+- **Compose migration M3 implemented (Conditional GO into M4); Iced remains default:**
   [ADR 0007](adr/0007-compose-multiplatform-and-embedded-json-rpc.md) adopts
   shared Compose screens over an embedded Rust JSON-RPC service, and
   [ADR 0008](adr/0008-minimal-audited-ffi-bridge.md) adopts a minimal audited C
@@ -15,39 +15,45 @@ hard invariants.
   to `src/c_abi.rs` and `src/jni_abi.rs` (all Portable Core and existing desktop
   crates stay strictly `unsafe_code = "forbid"`).
 
-  `mykeepass-service` (M1) now also exposes pure-Rust `receive_blocking()` and
-  `begin_destroy()` wakeups without polling. `crates/mykeepass-bridge` exposes
-  the fixed ~10-function transport behind opaque handle tables with `catch_unwind`
-  guards, deterministic Rust `Zeroizing<Vec<u8>>` buffer erasure on release, and
-  live handle diagnostics (`live_counts`). `kmp/client` supplies the strict
-  Kotlin v1 DTOs, redaction, schema/fixture drift verification, suspending
-  `MyKeePassClient`, event/reconciliation streams, main-thread `PlatformFileHandler`,
-  bounded binary keyfile uploads with automatic `transfer.abort` cleanup, and
-  platform scoped-file adapters (`DesktopScopedFile`, `AndroidScopedFile`,
-  `IosScopedFile`).
+  `kmp/compose-ui` delivers the shared responsive Compose Multiplatform vertical
+  slice (`VaultAppController`, dark/light MyKeePass theme, compact/medium/expanded
+  navigation, keyboard shortcuts, accessibility semantics, and immediate
+  presentation-secret wipe on lock) over `kmp/client` (`MyKeePassClient`) and
+  strictly frozen Protocol v1 methods. Small platform launchers wire native
+  scoped file access in `kmp/desktop-app` (AWT `FileDialog` -> `DesktopScopedFile`
+  + `jpackage` DMG), `kmp/android-app` (SAF `ContentResolver` -> `AndroidScopedFile`),
+  and `kmp/ios-app` (`UIDocumentPickerViewController` -> `IosScopedFile` +
+  `MyKeePassComposeApp.xcframework`).
 
-  Real-Rust verification passed across all three platforms:
-  - **Desktop JVM (`aarch64-apple-darwin`, release bridge):** 14/14 tests passed,
-    including real KeePassXC v4.1 + XML v2.0 keyfile conformance scenarios,
-    private-key export denial, packaged JAR loading in a fresh child JVM
-    (`client-jvm.jar` 1.3 MiB; `libmykeepass_bridge.dylib` 2.2 MiB), 60-cycle
-    lifecycle/cancellation stress tests with zero leaked handles, and
-    `engine.status` round-trip latency of **0.109 ms median / 0.165 ms p95**
-    (n=200, well below the 10 ms M0 budget).
-  - **Android (`aarch64-linux-android`, `Pixel_8` AVD Android 17):** 5/5
-    connected instrumentation tests passed (`AndroidBridgeSmokeTest` +
-    `ProtocolCodecTest`) over packaged release `libmykeepass_bridge.so` (2.5 MiB;
-    `client.aar` 1.4 MiB) with zero leaked handles.
-  - **iOS (`aarch64-apple-ios` + `aarch64-apple-ios-sim`):** Debug and Release
-    `MyKeePassClient.xcframework` built for Xcode with device and simulator
-    slices, and 5/5 real-Rust `iosSimulatorArm64Test` tests passed over
-    `cinterop` (`IosBridgeSmokeTest` + `ProtocolCodecTest`) with zero leaked
-    handles.
+  Real-Rust M3 verification passed across all three platforms:
+  - **Desktop JVM (`aarch64-apple-darwin`, release Rust):** 14/14 `:client:jvmTest`,
+    6/6 `:compose-ui:jvmTest`, and `:desktop-app:test` passed, covering
+    disposable vault create/lock/reopen, KeePassXC 4.1 lossless edit/save/reopen
+    with private-key export denial, XML v2.0 keyfile binary transfer,
+    lock-during-in-flight secret clearance, compact phone navigation + `Ctrl+L`
+    shortcut, and 10,000-entry search/pagination (**7.84 ms median / 9.23 ms p95**,
+    n=20).
+  - **Android (`aarch64-linux-android`, `Pixel_8` AVD):** Connected
+    `AndroidComposeVerticalSliceTest` passed (`OK (1 test)`, 3.12 s,
+    `LiveBridgeCounts(0, 0, 0)`) over packaged `libmykeepass_bridge.so`, plus
+    visual unlock & KeePassXC 4.1 workspace verification (`android-app-release-unsigned.apk`
+    = **11 MiB**).
+  - **iOS (`aarch64-apple-ios` + `aarch64-apple-ios-sim`, `iPhone 17 Pro` Simulator):**
+    `MyKeePassComposeApp.xcframework` built for device and simulator slices,
+    linked into `kmp/ios-app` via `xcodebuild`, and verified live on Simulator
+    for unlock and KeePassXC 4.1 workspace against real `libmykeepass_bridge.a`.
+  - **Paired macOS arm64 native baseline & M3 budgets ([`protocol/BUDGETS.md`](../protocol/BUDGETS.md)):**
+    Cold startup (992.49 ms p95 vs 321.27 ms Iced), input-to-visible 10k search
+    (110.14 ms p95 vs 130.89 ms Iced), peak unlock RSS (411.27 MiB vs 325.25 MiB
+    Iced), installed app size (117.29 MiB vs 16.91 MiB Iced), and DMG size
+    (60.20 MiB vs 7.20 MiB Iced) all **PASS**. Two memory items stay **OPEN**
+    for M4 without weakening budgets: unlocked open-window steady RSS on macOS
+    Retina (426.69 MiB vs 350 MiB abs / +127.1 MiB paired over 299.62 MiB Iced)
+    and tray-only hidden-window locked RSS (not yet wired in M3). Linux/Windows
+    native baselines and physical mobile devices remain open M4/M5/M6 gates.
 
-  Iced remains the working default application. M3's shared Compose vertical
-  slice is next, alongside finishing M0's [open isolated native Iced baseline](../protocol/BUDGETS.md#open-native-baseline-gate)
-  before M3's performance gate decision. Physical Android/iOS device coverage
-  remains an open M5/M6 release gate.
+  Iced remains the working default application until M4 parity, memory/tray-hide
+  gates, and M6 qualification pass.
 
 - **Completed:**
   - GitHub repository setup (`cloudwalkerlabs/mykeepass`, default branch
@@ -197,20 +203,21 @@ Every PR must pass all of the following before merge:
     `mykeepass-proxy`
 - [ ] `cargo about generate --locked --fail about.hbs -o THIRD_PARTY_LICENSES.html`
 - [ ] `python3 tools/check_protocol.py` (install `protocol/requirements.txt` in a virtual environment)
-- [ ] `./kmp/gradlew -p kmp :client:jvmTest --no-daemon` (Kotlin v1 schema drift, packaged JAR, conformance and stress tests)
+- [ ] `./kmp/gradlew -p kmp :client:jvmTest :compose-ui:jvmTest :desktop-app:test --no-daemon` (Kotlin v1 schema drift, packaged JAR, conformance/stress, and Compose vertical-slice UI tests)
 - [ ] Relevant docs (`docs/HANDOFF.md`, `docs/ARCHITECTURE.md`, ADRs) updated
 
 ## What to build next
 
-Start [M3's shared Compose vertical slice](COMPOSE_MIGRATION.md#m3--deliver-the-shared-vertical-slice-and-feasibility-decision)
-over `kmp/client` (`MyKeePassClient`), and finish the
-[isolated native Iced baseline](../protocol/BUDGETS.md#open-native-baseline-gate)
-before making M3's performance gate decision. M2 completion does not close that
-M0 native baseline gate. Keep Iced as the working default application until M3,
-M4 and M6 qualification gates pass. Do not advertise native clipboard/biometrics
-or new parity methods without extending the frozen v1 contract and testing their
-owners.
+Start [M4 desktop feature parity](COMPOSE_MIGRATION.md#m4--reach-desktop-feature-parity)
+following M3's Conditional GO gate decision. Extend the frozen protocol contract
+first (before screen work) for M4 parity features (groups, entry CRUD/move,
+generators, attachments, history, WebDAV settings/sync, clipboard, biometrics,
+tray lifecycle). Resolve M3's two open memory gates in M4: measure tray-only
+hidden-window locked RSS (`<= 200 MiB` target) when disposing the Compose window
+on tray minimize, and review macOS/Linux/Windows paired open-window steady RSS
+against the 350 MiB absolute target before M6/M7 cutover. Keep Iced as the
+working default application until M4 and M6 qualification gates pass.
 
 [Product Phase 4 — Browser Integration & Passkeys](PLAN.md#phase-4--browser-integration--passkeys)
-can continue for portable protocol/engine work. Coordinate its approval UI with
-the Compose migration; see the sequencing rules in the migration plan.
+can continue for portable protocol/engine work; new approval UI now targets
+Compose per M3's Conditional GO.
