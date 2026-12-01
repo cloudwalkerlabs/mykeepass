@@ -23,7 +23,11 @@ kotlin {
 
     android {
         namespace = "com.cloudwalkerlabs.mykeepass.ui"
-        compileSdk = 36
+        compileSdk {
+            version = release(37) {
+                minorApiLevel = 1
+            }
+        }
         minSdk = 26
     }
 

@@ -63,6 +63,10 @@ class MainActivity : ComponentActivity() {
         val fileHandler = PlatformFileHandler { request: PlatformRequestPayload ->
             if (demoVaultPath != null) {
                 val file = File(demoVaultPath)
+                if (request.operation == PlatformOperation.FILE_CREATE && !file.exists()) {
+                    file.parentFile?.mkdirs()
+                    file.createNewFile()
+                }
                 lastLabel.set(file.name)
                 return@PlatformFileHandler PlatformSelectionOutcome.Selected(
                     AndroidScopedFile(contentResolver, Uri.fromFile(file)),

@@ -6,6 +6,7 @@ import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
+import androidx.lifecycle.Lifecycle
 import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -33,7 +34,7 @@ class AndroidComposeVerticalSliceTest {
             putExtra(MainActivity.EXTRA_DEMO_DARK_THEME, true)
         }
 
-        ActivityScenario.launch<MainActivity>(intent).use {
+        ActivityScenario.launch<MainActivity>(intent).use { scenario ->
             composeRule.waitUntil(10_000) {
                 runCatching { composeRule.onNodeWithTag("mode_create").assertIsDisplayed() }.isSuccess
             }
@@ -52,6 +53,7 @@ class AndroidComposeVerticalSliceTest {
             composeRule.waitUntil(10_000) {
                 runCatching { composeRule.onNodeWithTag("submit_locked_button").assertIsDisplayed() }.isSuccess
             }
+            scenario.moveToState(Lifecycle.State.DESTROYED)
         }
 
         tempFile.delete()

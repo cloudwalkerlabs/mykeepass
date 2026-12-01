@@ -5,7 +5,11 @@ plugins {
 
 android {
     namespace = "com.cloudwalkerlabs.mykeepass.android"
-    compileSdk = 36
+    compileSdk {
+        version = release(37) {
+            minorApiLevel = 1
+        }
+    }
 
     defaultConfig {
         applicationId = "com.cloudwalkerlabs.mykeepass.compose"
