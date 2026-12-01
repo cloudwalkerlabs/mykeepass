@@ -33,6 +33,7 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::cli::LaunchOptions;
 use crate::clipboard_state::{ClipboardAction, ClipboardState};
 use crate::file_job::{FileJobKind, FileJobOutcome, FileJobToken, FileJobs, signal_completion};
+use crate::mutation_job::{Mutation, MutationEffect, MutationJobs, MutationReceipt};
 use crate::settings_job::{
     PreparedClient, SettingsWorker, build_client, credential_present, resolve_auth,
 };
@@ -615,6 +616,8 @@ pub enum Message {
     CancelEditEntry,
     /// Save the active [`EntryDraft`] to the vault.
     SaveEntryDraft,
+    /// A captured mutation and its autosave completed on the shared vault worker.
+    MutationCompleted(u64, Result<Option<MutationReceipt>, String>),
     /// Update draft title.
     DraftTitleChanged(String),
     /// Update draft username.
@@ -888,6 +891,9 @@ pub struct MyKeePassApp {
     file_jobs: FileJobs,
     quick_unlock_changes: crate::quick_unlock_change::QuickUnlockChanges,
     settings_worker: SettingsWorker,
+    mutations: MutationJobs,
+    form_generation: u64,
+    editor_generation: u64,
     settings_generation: u64,
     settings_modal_generation: u64,
     settings_saving: Option<u64>,
@@ -927,6 +933,9 @@ impl MyKeePassApp {
         );
         let mut app = Self {
             settings_worker,
+            mutations: MutationJobs::default(),
+            form_generation: 0,
+            editor_generation: 0,
             settings_generation: 0,
             settings_modal_generation: 0,
             settings_saving: None,
@@ -1134,6 +1143,42 @@ impl MyKeePassApp {
 
     #[allow(clippy::too_many_lines, clippy::match_same_arms)]
     fn update_inner(&mut self, message: Message) -> Task<Message> {
+        if matches!(
+            message,
+            Message::StartNewEntry
+                | Message::StartEditEntry
+                | Message::CancelEditEntry
+                | Message::SelectEntry(_)
+        ) {
+            self.editor_generation = self.editor_generation.wrapping_add(1);
+        }
+        if matches!(
+            message,
+            Message::DraftTitleChanged(_)
+                | Message::DraftUsernameChanged(_)
+                | Message::DraftPasswordChanged(_)
+                | Message::DraftUrlChanged(_)
+                | Message::DraftTagsChanged(_)
+                | Message::DraftNotesChanged(_)
+                | Message::DraftGroupChanged(_)
+                | Message::DraftNewFieldKeyChanged(_)
+                | Message::DraftNewFieldValueChanged(_)
+                | Message::DraftNewFieldProtectedToggled(_)
+                | Message::DraftAddCustomField
+                | Message::DraftRemoveCustomField(_)
+                | Message::SelectGroup(_)
+                | Message::SelectEntry(_)
+                | Message::StartNewEntry
+                | Message::StartEditEntry
+                | Message::CancelEditEntry
+                | Message::ToggleNewGroupForm
+                | Message::NewGroupNameChanged(_)
+                | Message::StartRenameGroup
+                | Message::RenameGroupNameChanged(_)
+                | Message::CancelGroupForm
+        ) {
+            self.form_generation = self.form_generation.wrapping_add(1);
+        }
         if self.settings_saving.is_some()
             && matches!(
                 message,
@@ -1217,6 +1262,7 @@ impl MyKeePassApp {
                 | Message::SyncNowCompleted(_)
                 | Message::VaultLockCompleted(_, _)
                 | Message::ClipboardCompleted(_, _)
+                | Message::MutationCompleted(_, _)
                 | Message::VaultSaveCompleted(_, _)
                 | Message::QuickUnlockStatusCompleted(_, _)
                 | Message::QuickUnlockChangeCompleted(_, _)
@@ -1394,10 +1440,7 @@ impl MyKeePassApp {
                 self.new_group_input = Some(name);
                 Task::none()
             }
-            Message::CreateGroupConfirm => {
-                self.handle_create_group();
-                Task::none()
-            }
+            Message::CreateGroupConfirm => self.handle_create_group(),
             Message::StartRenameGroup => {
                 self.new_group_input = None;
                 if let (Some(snap), Some(group_uuid)) = (&self.snapshot, self.selected_group)
@@ -1413,19 +1456,13 @@ impl MyKeePassApp {
                 self.rename_group_input = Some(name);
                 Task::none()
             }
-            Message::ConfirmRenameGroup => {
-                self.handle_rename_group();
-                Task::none()
-            }
+            Message::ConfirmRenameGroup => self.handle_rename_group(),
             Message::CancelGroupForm => {
                 self.new_group_input = None;
                 self.rename_group_input = None;
                 Task::none()
             }
-            Message::DeleteSelectedGroup => {
-                self.handle_delete_group();
-                Task::none()
-            }
+            Message::DeleteSelectedGroup => self.handle_delete_group(),
 
             // --- Search & entry selection ---
             Message::SearchQueryChanged(query) => {
@@ -1475,10 +1512,7 @@ impl MyKeePassApp {
                 self.entry_draft = None;
                 Task::none()
             }
-            Message::SaveEntryDraft => {
-                self.handle_save_entry_draft();
-                Task::none()
-            }
+            Message::SaveEntryDraft => self.handle_save_entry_draft(),
             Message::DraftTitleChanged(v) => {
                 if let Some(d) = &mut self.entry_draft {
                     d.title = v;
@@ -1626,10 +1660,7 @@ impl MyKeePassApp {
                 }
                 Task::none()
             }
-            Message::DeleteSelectedEntry { permanent } => {
-                self.handle_delete_entry(permanent);
-                Task::none()
-            }
+            Message::DeleteSelectedEntry { permanent } => self.handle_delete_entry(permanent),
 
             // --- Attachments ---
             Message::AttachFilePrompt => {
@@ -1677,20 +1708,14 @@ impl MyKeePassApp {
                 };
                 self.start_attachment_export(token, name, path)
             }
-            Message::RemoveAttachment(name) => {
-                self.handle_remove_attachment(&name);
-                Task::none()
-            }
+            Message::RemoveAttachment(name) => self.handle_remove_attachment(&name),
 
             // --- History ---
             Message::ToggleHistoryExpanded => {
                 self.history_expanded = !self.history_expanded;
                 Task::none()
             }
-            Message::RestoreHistorySnapshot(idx) => {
-                self.handle_restore_history(idx);
-                Task::none()
-            }
+            Message::RestoreHistorySnapshot(idx) => self.handle_restore_history(idx),
 
             // --- Vault save / upgrade / lock ---
             Message::SaveVault => {
@@ -1702,6 +1727,10 @@ impl MyKeePassApp {
                     true,
                     "Upgraded database to KDBX 4.1 (Argon2id + ChaCha20) and saved",
                 );
+                Task::none()
+            }
+            Message::MutationCompleted(id, result) => {
+                self.complete_mutation(id, result);
                 Task::none()
             }
             Message::VaultSaveCompleted(id, result) => self.complete_save(id, result),
@@ -2148,6 +2177,7 @@ impl MyKeePassApp {
         let save_finished = self.save_finished.take();
         let enrollment_finished = self.quick_unlock_changes.invalidate();
         let file_finished = self.file_jobs.barrier();
+        let mutation_finished = self.mutations.invalidate();
         let settings_finished = self.settings_finished.clone();
         let settings_flush = (self.quit_requested && self.settings_worker.pending())
             .then(|| self.settings_worker.submit(|_, _, _| Ok(())));
@@ -2155,6 +2185,7 @@ impl MyKeePassApp {
         let upgrade_pending = std::mem::take(&mut self.upgrade_requested);
         let lock_task = if save_finished.is_none()
             && file_finished.is_none()
+            && mutation_finished.is_none()
             && enrollment_finished.is_none()
             && clipboard_finished.is_none()
             && settings_finished.is_none()
@@ -2170,6 +2201,7 @@ impl MyKeePassApp {
                 vault: Arc::clone(&self.vault),
                 save_finished,
                 file_finished,
+                mutation_finished,
                 enrollment_finished,
                 clipboard_finished,
                 save_pending,
@@ -2240,176 +2272,133 @@ impl MyKeePassApp {
     // Group & Entry CRUD
     // -------------------------------------------------------------------------
 
-    fn handle_create_group(&mut self) {
-        let Some(name) = self.new_group_input.clone() else {
-            return;
-        };
-        let trimmed = name.trim();
-        if trimmed.is_empty() {
-            return;
+    fn start_mutation(&mut self, mutation: Mutation) -> Task<Message> {
+        if !self.is_unlocked() || self.vault_lock_pending || self.quit_requested {
+            return Task::none();
         }
-        let Some(parent_uuid) = self
+        if let Some(task) = self.mutations.start(
+            self.vault.clone(),
+            mutation,
+            self.form_generation,
+            self.editor_generation,
+        ) {
+            task
+        } else {
+            self.set_notice(
+                NoticeLevel::Info,
+                "A vault command is pending; try again when it finishes",
+            );
+            Task::none()
+        }
+    }
+
+    fn handle_create_group(&mut self) -> Task<Message> {
+        let Some(name) = self
+            .new_group_input
+            .as_ref()
+            .map(|name| name.trim().to_owned())
+            .filter(|name| !name.is_empty())
+        else {
+            return Task::none();
+        };
+        let Some(parent) = self
             .selected_group
             .or_else(|| self.snapshot.as_ref().map(|s| s.root_uuid))
         else {
-            return;
+            return Task::none();
         };
-        let created = {
-            let Ok(mut guard) = self.vault.try_lock() else {
-                self.set_notice(
-                    NoticeLevel::Warning,
-                    "Vault is busy saving or syncing; try again",
-                );
-                return;
-            };
-            guard.create_group(parent_uuid, trimmed)
-        };
-        match created {
-            Ok(uuid) => {
-                self.new_group_input = None;
-                self.selected_group = Some(uuid);
-                self.after_local_mutation("Group created");
-            }
-            Err(err) => self.set_notice(NoticeLevel::Error, err.to_string()),
-        }
+        self.start_mutation(Mutation::CreateGroup(parent, name))
     }
-
-    fn handle_rename_group(&mut self) {
-        let Some(name) = self.rename_group_input.clone() else {
-            return;
+    fn handle_rename_group(&mut self) -> Task<Message> {
+        let Some(name) = self
+            .rename_group_input
+            .as_ref()
+            .map(|name| name.trim().to_owned())
+            .filter(|name| !name.is_empty())
+        else {
+            return Task::none();
         };
-        let trimmed = name.trim();
-        let Some(group_uuid) = self.selected_group else {
-            return;
+        let Some(uuid) = self.selected_group else {
+            return Task::none();
         };
-        if trimmed.is_empty() {
-            return;
-        }
-        let res = {
-            let Ok(mut guard) = self.vault.try_lock() else {
-                self.set_notice(
-                    NoticeLevel::Warning,
-                    "Vault is busy saving or syncing; try again",
-                );
-                return;
-            };
-            guard.rename_group(group_uuid, trimmed)
-        };
-        match res {
-            Ok(()) => {
-                self.rename_group_input = None;
-                self.after_local_mutation("Group renamed");
-            }
-            Err(err) => self.set_notice(NoticeLevel::Error, err.to_string()),
-        }
+        self.start_mutation(Mutation::RenameGroup(uuid, name))
     }
-
-    fn handle_delete_group(&mut self) {
-        let Some(group_uuid) = self.selected_group else {
-            return;
+    fn handle_delete_group(&mut self) -> Task<Message> {
+        let (Some(uuid), Some(root)) = (
+            self.selected_group,
+            self.snapshot.as_ref().map(|s| s.root_uuid),
+        ) else {
+            return Task::none();
         };
-        let root_uuid = self.snapshot.as_ref().map(|s| s.root_uuid);
-        if root_uuid == Some(group_uuid) {
+        if uuid == root {
             self.set_notice(NoticeLevel::Warning, "Cannot delete the root group");
-            return;
+            return Task::none();
         }
-        let res = {
-            let Ok(mut guard) = self.vault.try_lock() else {
-                self.set_notice(
-                    NoticeLevel::Warning,
-                    "Vault is busy saving or syncing; try again",
-                );
-                return;
-            };
-            guard.delete_group(group_uuid, false)
-        };
-        match res {
-            Ok(()) => {
-                self.selected_group = root_uuid;
-                self.after_local_mutation("Group deleted");
-            }
-            Err(err) => self.set_notice(NoticeLevel::Error, err.to_string()),
-        }
+        self.start_mutation(Mutation::DeleteGroup(uuid, root))
     }
-
-    fn handle_save_entry_draft(&mut self) {
+    fn handle_save_entry_draft(&mut self) -> Task<Message> {
         let Some(draft) = self.entry_draft.clone() else {
-            return;
+            return Task::none();
         };
         if draft.title.trim().is_empty() {
             self.set_notice(NoticeLevel::Warning, "Entry title cannot be empty");
-            return;
+            return Task::none();
         }
-
-        let outcome = {
-            let Ok(mut guard) = self.vault.try_lock() else {
-                self.set_notice(
-                    NoticeLevel::Warning,
-                    "Vault is busy saving or syncing; try again",
-                );
-                return;
-            };
-
-            if let Some(uuid) = draft.editing_uuid {
-                let current_group = guard
-                    .database()
-                    .ok()
-                    .and_then(|db| find_entry_group_uuid(&db.root, uuid));
-
-                let update_res = guard.update_entry(uuid, |entry| {
-                    apply_draft_to_entry(entry, &draft);
-                });
-                if let Err(err) = update_res {
-                    Err(err)
-                } else {
-                    if current_group != Some(draft.group_uuid) {
-                        let _ = guard.move_entry(uuid, draft.group_uuid);
-                    }
-                    Ok(uuid)
-                }
-            } else {
-                let mut entry = Entry::new();
-                apply_draft_to_entry(&mut entry, &draft);
-                guard.add_entry(draft.group_uuid, entry)
-            }
-        };
-
-        match outcome {
-            Ok(uuid) => {
-                self.entry_draft = None;
-                self.selected_entry_uuid = Some(uuid);
-                self.inspector_reveal_password = false;
-                self.after_local_mutation("Entry saved");
-            }
-            Err(err) => self.set_notice(NoticeLevel::Error, err.to_string()),
-        }
+        self.start_mutation(Mutation::SaveEntry(Box::new(draft)))
     }
-
-    fn handle_delete_entry(&mut self, permanent: bool) {
-        let Some(entry_uuid) = self.selected_entry_uuid else {
+    fn handle_delete_entry(&mut self, permanent: bool) -> Task<Message> {
+        let Some(uuid) = self.selected_entry_uuid else {
+            return Task::none();
+        };
+        self.start_mutation(Mutation::DeleteEntry(uuid, permanent))
+    }
+    fn complete_mutation(&mut self, id: u64, result: Result<Option<MutationReceipt>, String>) {
+        let Some((form, editor)) = self.mutations.complete(id) else {
             return;
         };
-        let res = {
-            let Ok(mut guard) = self.vault.try_lock() else {
-                self.set_notice(
-                    NoticeLevel::Warning,
-                    "Vault is busy saving or syncing; try again",
-                );
-                return;
-            };
-            guard.delete_entry(entry_uuid, permanent)
-        };
-        match res {
-            Ok(()) => {
-                self.entry_draft = None;
-                self.selected_entry_uuid = None;
-                self.after_local_mutation(if permanent {
-                    "Entry permanently deleted"
-                } else {
-                    "Entry moved to Recycle Bin"
-                });
+        match result {
+            Ok(Some(receipt)) => {
+                let message = receipt.effect.notice();
+                if form == self.form_generation {
+                    match receipt.effect {
+                        MutationEffect::GroupCreated(uuid) => {
+                            self.new_group_input = None;
+                            self.selected_group = Some(uuid);
+                        }
+                        MutationEffect::GroupRenamed => self.rename_group_input = None,
+                        MutationEffect::GroupDeleted(root) => self.selected_group = Some(root),
+                        MutationEffect::EntrySaved(uuid) => {
+                            self.entry_draft = None;
+                            self.selected_entry_uuid = Some(uuid);
+                            self.inspector_reveal_password = false;
+                        }
+                        MutationEffect::EntryDeleted(_) => {
+                            self.entry_draft = None;
+                            self.selected_entry_uuid = None;
+                        }
+                        MutationEffect::AttachmentRemoved(_) | MutationEffect::HistoryRestored => {}
+                    }
+                } else if let MutationEffect::EntrySaved(uuid) = receipt.effect
+                    && editor == self.editor_generation
+                    && let Some(draft) = &mut self.entry_draft
+                    && draft.editing_uuid.is_none()
+                {
+                    // Further edits to a newly inserted draft update that same entry.
+                    draft.editing_uuid = Some(uuid);
+                }
+                self.refresh_snapshot();
+                self.notify_sync_local_change();
+                match receipt.saved {
+                    Ok(true) => self.set_notice(NoticeLevel::Success, message),
+                    Ok(false) => self.set_notice(NoticeLevel::Info, format!("{message} (unsaved)")),
+                    Err(error) => self.set_notice(
+                        NoticeLevel::Error,
+                        format!("Save failed; changes remain unsaved: {error}"),
+                    ),
+                }
             }
-            Err(err) => self.set_notice(NoticeLevel::Error, err.to_string()),
+            Ok(None) => {}
+            Err(error) => self.set_notice(NoticeLevel::Error, error),
         }
     }
 
@@ -2612,44 +2601,17 @@ impl MyKeePassApp {
         }
     }
 
-    fn handle_remove_attachment(&mut self, name: &str) {
-        let Some(entry_uuid) = self.selected_entry_uuid else {
-            return;
+    fn handle_remove_attachment(&mut self, name: &str) -> Task<Message> {
+        let Some(uuid) = self.selected_entry_uuid else {
+            return Task::none();
         };
-        let res = {
-            let Ok(mut guard) = self.vault.try_lock() else {
-                self.set_notice(
-                    NoticeLevel::Warning,
-                    "Vault is busy saving or syncing; try again",
-                );
-                return;
-            };
-            guard.remove_attachment(entry_uuid, name)
-        };
-        match res {
-            Ok(()) => self.after_local_mutation(&format!("Removed attachment '{name}'")),
-            Err(err) => self.set_notice(NoticeLevel::Error, err.to_string()),
-        }
+        self.start_mutation(Mutation::RemoveAttachment(uuid, name.to_owned()))
     }
-
-    fn handle_restore_history(&mut self, history_index: usize) {
-        let Some(entry_uuid) = self.selected_entry_uuid else {
-            return;
+    fn handle_restore_history(&mut self, index: usize) -> Task<Message> {
+        let Some(uuid) = self.selected_entry_uuid else {
+            return Task::none();
         };
-        let res = {
-            let Ok(mut guard) = self.vault.try_lock() else {
-                self.set_notice(
-                    NoticeLevel::Warning,
-                    "Vault is busy saving or syncing; try again",
-                );
-                return;
-            };
-            guard.restore_entry_history(entry_uuid, history_index)
-        };
-        match res {
-            Ok(()) => self.after_local_mutation("Restored entry from history snapshot"),
-            Err(err) => self.set_notice(NoticeLevel::Error, err.to_string()),
-        }
+        self.start_mutation(Mutation::RestoreHistory(uuid, index))
     }
 
     fn request_save(&mut self, upgrade: bool, notice: &str) {
@@ -2734,19 +2696,6 @@ impl MyKeePassApp {
             }
         }
         Task::none()
-    }
-
-    fn after_local_mutation(&mut self, message: &str) {
-        self.refresh_snapshot();
-        let autosave = self.snapshot.as_ref().is_some_and(|snapshot| {
-            snapshot.path.is_some() && snapshot.format_version != FormatVersion::V3_1
-        });
-        if autosave {
-            self.request_save(false, message);
-            self.set_notice(NoticeLevel::Info, format!("{message} (saving…)"));
-        } else {
-            self.set_notice(NoticeLevel::Info, format!("{message} (unsaved)"));
-        }
     }
 
     // -------------------------------------------------------------------------
@@ -3472,7 +3421,7 @@ fn count_group_entries(
     group.entries.len() + sub_total
 }
 
-fn find_entry_group_uuid(group: &Group, entry_uuid: Uuid) -> Option<Uuid> {
+pub(crate) fn find_entry_group_uuid(group: &Group, entry_uuid: Uuid) -> Option<Uuid> {
     if group.entries.iter().any(|e| e.uuid == entry_uuid) {
         return Some(group.uuid);
     }
@@ -3605,7 +3554,7 @@ fn build_entry_detail(db: &Database, entry_uuid: Uuid) -> Option<EntryDetailView
     })
 }
 
-fn apply_draft_to_entry(entry: &mut Entry, draft: &EntryDraft) {
+pub(crate) fn apply_draft_to_entry(entry: &mut Entry, draft: &EntryDraft) {
     // Preserve any KPEX_PASSKEY_* attributes untouched for lossless round-tripping.
     let preserved_passkeys: Vec<EntryString> = entry
         .strings

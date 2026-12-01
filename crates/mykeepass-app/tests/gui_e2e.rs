@@ -837,21 +837,16 @@ async fn save_worker_allows_executor_and_ui_progress_and_coalesces_requests() ->
     assert_eq!(gui.app.now, now);
     assert!(task::into_stream(gui.app.update(Message::SaveVault)).is_none());
     assert!(task::into_stream(gui.app.update(Message::SaveVault)).is_none());
-    // A mutation that cannot acquire the vault must preserve the user's form.
+    // Capture a queued command without blocking the UI or losing its draft.
     gui.app.new_group_input = Some("Keep this input".into());
-    gui.send(Message::CreateGroupConfirm);
+    let command = gui.app.update(Message::CreateGroupConfirm);
+    let queued = tokio::spawn(async move { next_output(command).await.map_err(|e| e.to_string()) });
     assert_eq!(gui.app.new_group_input.as_deref(), Some("Keep this input"));
-    assert!(
-        gui.app
-            .notice
-            .as_ref()
-            .is_some_and(|n| n.text.contains("busy"))
-    );
+    assert!(task::into_stream(gui.app.update(Message::CreateGroupConfirm)).is_none());
     release.send(())?;
-    let completion = running.await??;
-    gui.send(completion);
-    assert_eq!(backup.calls.load(Ordering::SeqCst), 1);
-    gui.send(Message::CreateGroupConfirm);
+    gui.send(running.await??);
+    gui.send(queued.await??);
+    assert!(backup.calls.load(Ordering::SeqCst) >= 2);
     assert!(gui.app.new_group_input.is_none());
     assert!(gui.app.snapshot.as_ref().is_some_and(|s| !s.dirty));
     Ok(())
@@ -899,8 +894,8 @@ async fn mutation_after_saved_revision_schedules_another_autosave() -> TestResul
     // Finish writing, but withhold delivery of its completion to the UI.
     let completion = next_output(save).await?;
     gui.app.new_group_input = Some("Newer revision".into());
-    assert!(task::into_stream(gui.app.update(Message::CreateGroupConfirm)).is_none());
-    assert!(gui.app.snapshot.as_ref().is_some_and(|s| s.dirty));
+    gui.send(Message::CreateGroupConfirm);
+    assert!(gui.app.snapshot.as_ref().is_some_and(|s| !s.dirty));
     gui.send(completion);
     assert!(gui.app.snapshot.as_ref().is_some_and(|s| !s.dirty));
     gui.send(Message::LockVault);
@@ -991,7 +986,7 @@ async fn quit_flushes_coalesced_newer_edits_before_exit() -> TestResult {
     let save = gui.app.update(Message::SaveVault);
     let completion = next_output(save).await?;
     gui.app.new_group_input = Some("Saved before exit".into());
-    assert!(task::into_stream(gui.app.update(Message::CreateGroupConfirm)).is_none());
+    gui.send(Message::CreateGroupConfirm);
     let quit = gui.app.update(Message::Quit);
     assert!(!gui.app.is_unlocked());
     let locked = next_output(quit).await?;
@@ -2559,5 +2554,123 @@ async fn clipboard_quit_waits_for_native_clear_before_exit_and_ignores_late_copy
     gui.send(delayed);
     assert_eq!(gui.app.notice.as_ref().map(|n| n.text.clone()), notice);
     assert!(gui.app.clipboard.active_countdown(Instant::now()).is_none());
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn mutation_worker_preserves_newer_editor_input_and_lock_waits_for_admitted_save()
+-> TestResult {
+    let mut gui = Gui::new()?;
+    gui.create("Commands")?;
+    let (entered, mut started) = tokio::sync::mpsc::unbounded_channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    install_backup(
+        &mut gui,
+        Arc::new(ControlledBackup {
+            entered,
+            release: std::sync::Mutex::new(Some(wait)),
+            fail: false.into(),
+            calls: 0.into(),
+        }),
+    )?;
+    gui.send(Message::StartNewEntry);
+    gui.send(Message::DraftTitleChanged("Captured title".into()));
+    let command = gui.app.update(Message::SaveEntryDraft);
+    let running =
+        tokio::spawn(async move { next_output(command).await.map_err(|e| e.to_string()) });
+    let worker = tokio::time::timeout(Duration::from_secs(5), started.recv())
+        .await?
+        .ok_or("command did not start")?;
+    assert_ne!(worker, std::thread::current().id());
+    assert!(task::into_stream(gui.app.update(Message::SaveEntryDraft)).is_none());
+    gui.send(Message::DraftTitleChanged("Further edits".into()));
+    gui.send(Message::Tick(Instant::now()));
+    release.send(())?;
+    gui.send(running.await??);
+    let draft = gui
+        .app
+        .entry_draft
+        .as_ref()
+        .ok_or("newer draft was discarded")?;
+    assert_eq!(draft.title, "Further edits");
+    assert!(draft.editing_uuid.is_some());
+    gui.send(Message::SaveEntryDraft);
+    assert!(gui.app.entry_draft.is_none());
+    assert_eq!(gui.app.vault.lock().await.database()?.root.entries.len(), 1);
+    gui.send(Message::LockVault);
+    gui.unlock(PASSWORD)?;
+    gui.contains("Further edits")?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn lock_cancels_unpolled_mutations_and_discards_old_session_receipts() -> TestResult {
+    let mut gui = Gui::new()?;
+    gui.create("Command cancellation")?;
+    gui.send(Message::NewGroupNameChanged("Cancelled group".into()));
+    let command = gui.app.update(Message::CreateGroupConfirm);
+    gui.send(Message::LockVault);
+    gui.unlock(PASSWORD)?;
+    gui.send(Message::NewGroupNameChanged("Current form".into()));
+    let stale = next_output(command).await?;
+    gui.send(stale);
+    assert_eq!(gui.app.new_group_input.as_deref(), Some("Current form"));
+    assert!(
+        !gui.app
+            .snapshot
+            .as_ref()
+            .ok_or("missing snapshot")?
+            .groups
+            .iter()
+            .any(|group| group.name == "Cancelled group")
+    );
+    gui.send(Message::CreateGroupConfirm);
+    assert!(gui.app.new_group_input.is_none());
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn quit_waits_for_admitted_mutation_and_its_autosave() -> TestResult {
+    let mut gui = Gui::new()?;
+    gui.create("Command quit")?;
+    let (entered, mut started) = tokio::sync::mpsc::unbounded_channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    install_backup(
+        &mut gui,
+        Arc::new(ControlledBackup {
+            entered,
+            release: std::sync::Mutex::new(Some(wait)),
+            fail: false.into(),
+            calls: 0.into(),
+        }),
+    )?;
+    gui.send(Message::NewGroupNameChanged("Accepted before quit".into()));
+    let command = gui.app.update(Message::CreateGroupConfirm);
+    let running =
+        tokio::spawn(async move { next_output(command).await.map_err(|e| e.to_string()) });
+    tokio::time::timeout(Duration::from_secs(5), started.recv())
+        .await?
+        .ok_or("mutation save did not start")?;
+    let quit = gui.app.update(Message::Quit);
+    let locking = tokio::spawn(async move { next_output(quit).await.map_err(|e| e.to_string()) });
+    tokio::task::yield_now().await;
+    assert!(!locking.is_finished());
+    release.send(())?;
+    gui.send(running.await??);
+    let mut exit = task::into_stream(gui.app.update(locking.await??)).ok_or("missing exit")?;
+    assert!(matches!(exit.next().await, Some(Action::Exit)));
+    let mut reopened = mykeepass_core::VaultService::new();
+    reopened.open_file(
+        gui.path("vault.kdbx"),
+        mykeepass_core::MasterCredentials::from_password(PASSWORD),
+    )?;
+    assert!(
+        reopened
+            .database()?
+            .root
+            .groups
+            .iter()
+            .any(|group| group.name == "Accepted before quit")
+    );
     Ok(())
 }

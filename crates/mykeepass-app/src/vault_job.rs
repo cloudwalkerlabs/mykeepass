@@ -13,6 +13,7 @@ use tokio::sync::Mutex;
 pub(crate) struct LockRequest {
     pub vault: Arc<Mutex<VaultService>>,
     pub save_finished: Option<tokio::sync::watch::Receiver<Option<Result<(), String>>>>,
+    pub mutation_finished: Option<crate::file_job::FileBarrier>,
     pub file_finished: Option<crate::file_job::FileBarrier>,
     pub enrollment_finished: Option<crate::quick_unlock_change::ChangeBarrier>,
     pub clipboard_finished: Option<crate::clipboard_state::ClipboardBarrier>,
@@ -28,6 +29,11 @@ impl LockRequest {
                 .borrow()
                 .clone()
                 .unwrap_or_else(|| Err("Save task ended before returning a result".into()))
+        } else {
+            Ok(())
+        };
+        let previous_mutation = if let Some(barrier) = self.mutation_finished {
+            crate::file_job::wait_for_file_job(barrier).await
         } else {
             Ok(())
         };
@@ -55,7 +61,10 @@ impl LockRequest {
                 } else {
                     previous_save
                 };
-                let result = result.and(previous_file).and(previous_enrollment);
+                let result = result
+                    .and(previous_file)
+                    .and(previous_enrollment)
+                    .and(previous_mutation);
                 vault.lock();
                 Ok(result)
             })

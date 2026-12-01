@@ -119,7 +119,10 @@ UI surfaces use borders without blurred shadows for tiny-skia redraws.
 The [desktop blocking-work audit](UI_BLOCKING_AUDIT.md) records unresolved
 mutation, startup and projection paths. Sync runs synchronous core primitives
 through the shared async vault worker and bounds off-lock merge/comparison jobs
-with a semaphore. UI mutation migration is the next step.
+with a semaphore. UI mutations also run through that worker. A single captured command includes
+its autosave, cancels before admission on lock, and completes before lock/quit
+once admitted. UI generations preserve newer drafts and reject stale receipts;
+further edits to a newly inserted entry retain its UUID.
 
 To allow future native iOS (SwiftUI + AutoFill/Passkey Credential Provider) and
 Android (Jetpack Compose + AutofillService + Credential Manager) apps to reuse

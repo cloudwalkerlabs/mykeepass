@@ -78,8 +78,9 @@ keyfile and biometric unlock/create run on blocking workers, reject duplicate
 submissions, and discard late results after lock. Save/autosave/upgrade now use
 the portable async `VaultWorker` service with serialized writes, revision-based
 request coalescing and explicit save errors. Lock, window close and tray quit
-wait for accepted saves; late completions are invalidated. CRUD contention
-preserves form input and reports that retry is needed. Biometric availability
+wait for accepted saves; late completions are invalidated. CRUD commands now queue asynchronously with captured targets and autosave in
+the same serialized worker job. Newer editor input survives completion; pending
+commands cancel on lock and admitted commands finish before lock/quit. Biometric availability
 and enrollment reads now use an async platform service with one in-flight
 query, cached view state and path/session generation checks. Settings supports
 status retry; enrollment/revocation refreshes the cache. Attachment import/export
@@ -106,9 +107,8 @@ Sync now schedules crypto, snapshots, backup/disk commits and revision checks
 through the same async vault worker; off-lock merge/comparison work has a bounded
 blocking queue. HTTP transport stays async, and concurrent edits/conflict retry
 semantics remain covered by memory and loopback tests.
-**The remaining desktop is not yet fully nonblocking:** queued mutation
-commands, startup loading and projections remain open findings. Prioritize
-migrating CRUD onto the async service next.
+**The remaining desktop is not yet fully nonblocking:** startup loading and
+projections/rendering remain open findings. Address UI-10 and UI-11 next.
 Do not treat the earlier Phase 3 functional completion as responsiveness
 acceptance. See
 [ADR 0006](adr/0006-async-vault-service-and-worker-scheduling.md).

@@ -38,8 +38,9 @@ direct core dependency, as it already is for portable sync. Callers of the async
 service require a Tokio runtime. Acquiring the mutex bounds active blocking
 jobs, but does not bound the duration of an individual save or lock's wait for it.
 
-This is an incremental migration. UI CRUD still uses `try_lock` and now reports
-contention while preserving form input. Sync now uses the service for crypto, snapshots and revision-checked commits,
+UI CRUD now runs as captured worker commands with autosave in the same job.
+Pending commands cancel at lock; admitted commands finish before lock/quit.
+Completions preserve newer form input and reject stale sessions. Sync now uses the service for crypto, snapshots and revision-checked commits,
 with semaphore-bounded off-lock merge/comparison jobs and async transport. Both must continue sharing the same vault
 mutex; snapshots, commits, queued mutations and lock ordering require regression
 coverage as migration proceeds. Platform services and large UI projections
