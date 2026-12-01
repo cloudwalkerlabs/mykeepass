@@ -17,7 +17,7 @@ Android (Jetpack Compose) apps can share the core later via `UniFFI`.
 | **KDBX Engine** | Lossless pure-Rust KDBX 4.0/4.1 read/write (+ KDBX 3.1 read) built on RustCrypto + `quick-xml` |
 | **Browser Integration** | Direct hook into `keepassxc-browser` via `mykeepass-proxy` + `interprocess` IPC + pure-Rust NaCl `crypto_box`, including **Passkeys/WebAuthn** (`KPEX_PASSKEY_*`) |
 | **Remote Sync** | Modular `RemoteStorage` async trait + day-one WebDAV (`reqwest` + `rustls`), automatic entry-level background merge **while unlocked**, sync credentials in **OS Keychain** |
-| **v0.1 Feature Set** | Core CRUD & search, password/passphrase generator, Keyfiles, File attachments (`<Binaries>`), Browser login autofill + Passkeys/WebAuthn, System tray + auto-lock + timed clipboard auto-clear, OS Biometric quick-unlock, YubiKey HMAC-SHA1 challenge-response |
+| **v0.1 Feature Set** | Core CRUD & search, password/passphrase generator, Keyfiles, File attachments (`<Binaries>`), Browser login autofill + Passkeys/WebAuthn, System tray + auto-lock + timed clipboard auto-clear, OS Biometric quick-unlock |
 | **Localization & Signing** | English-only for v0.1 (Fluent `i18n-embed` post-v0.1); macOS signed with org `MACOS_CERT_P12` + `LAContext` Touch ID quick-unlock |
 | **Deferred (Post-v0.1)** | TOTP 2FA, additional `RemoteStorage` providers (S3/SFTP/OpenDAL), native iOS & Android apps (`mykeepass-ffi` via `UniFFI`) |
 | **Distribution Channels** | Full `cloudwalkerlabs/ferryapp` parity: GitHub Releases (GPG-signed `SHA256SUMS.asc`), GitHub Pages + signed APT repo (`debian:12`/`13`), Homebrew tap, Arch AUR (`mykeepass-bin`), Windows NSIS installer |
@@ -25,6 +25,15 @@ Android (Jetpack Compose) apps can share the core later via `UniFFI`.
 ---
 
 ## 2. Two-Tier Mobile-Ready System Architecture
+
+Desktop scheduling must keep synchronous portable-core operations behind
+explicit worker boundaries: wrapping crypto or disk calls in `async` does
+not offload them. Unlock/create now use a blocking worker with a private
+vault and operation-ID-checked completion so locking rejects late unlocks.
+UI surfaces use borders without blurred shadows for tiny-skia redraws.
+The [desktop blocking-work audit](UI_BLOCKING_AUDIT.md) records unresolved
+save, platform, projection and sync executor paths; this scheduling boundary
+is not yet consistently implemented across the app.
 
 To allow future native iOS (SwiftUI + AutoFill/Passkey Credential Provider) and
 Android (Jetpack Compose + AutofillService + Credential Manager) apps to reuse
@@ -44,14 +53,14 @@ strict two-tier boundary:
      desktop crates and renders the UI with `iced` (`tiny-skia`).
    - **Future Mobile (`mykeepass-ffi` via `UniFFI`):** Thin facade exposing
      `VaultController`, `SyncController`, and `PasskeyController` to Swift and
-     Kotlin, with native platform callbacks for Keychain/Keystore, biometrics,
-     and NFC YubiKey challenge-response.
+     Kotlin, with native platform callbacks for Keychain/Keystore and biometrics.
+     Optional hardware-token callbacks are deferred.
 
 ```mermaid
 flowchart TB
     subgraph Desktop["Desktop Shell Tier (Linux / macOS / Windows)"]
         UI["mykeepass-app (Iced tiny-skia GUI + Tray + Clipboard)"]
-        DesktopOS["mykeepass-platform-desktop (Keychain / Biometrics / YubiKey USB)"]
+        DesktopOS["mykeepass-platform-desktop (Keychain / Biometrics / Clipboard)"]
         BrowserSrv["mykeepass-browser (keepassxc-browser NaCl Server)"]
         Proxy["mykeepass-proxy (Browser Native Messaging Binary)"]
         Ext["keepassxc-browser Extension"]
@@ -121,7 +130,7 @@ mykeepass/
 │   ├── mykeepass-sync/                  # [Core] RemoteStorage trait, background sync orchestrator
 │   ├── mykeepass-sync-webdav/           # [Core] WebDAV provider (PROPFIND, ETag If-Match, Basic/Digest/Bearer)
 │   ├── mykeepass-core/                  # [Core] Vault service, platform traits, search, password generator
-│   ├── mykeepass-platform-desktop/      # [Desktop] OS Keychain, Biometrics, YubiKey HMAC-SHA1
+│   ├── mykeepass-platform-desktop/      # [Desktop] OS Keychain, Biometrics, Clipboard
 │   ├── mykeepass-browser/               # [Desktop] keepassxc-browser NaCl server + interprocess IPC
 │   ├── mykeepass-proxy/                 # [Desktop] Minimal standalone Native Messaging proxy binary
 │   └── mykeepass-app/                   # [Desktop] Iced tiny-skia GUI, tray, clipboard, manifest installer
@@ -133,7 +142,7 @@ mykeepass/
 
 - `SecretStore`: Read/write/delete named secrets (WebDAV credentials, sealed quick-unlock keys) in the platform keychain.
 - `BiometricGate`: Prompt native OS biometrics (macOS Touch ID via `LAContext`, Windows Hello, Linux polkit/Secret Service; future iOS Face ID / Android BiometricPrompt) to unseal a session quick-unlock key.
-- `ChallengeResponseProvider`: Execute HMAC-SHA1 challenge-response (desktop USB via `challenge_response` crate; future mobile NFC/USB-C via Swift/Kotlin callback).
+- `ChallengeResponseProvider`: Retained portable HMAC-SHA1 challenge-response interface for future adapters; no desktop USB implementation is shipped.
 - `BackupStore`: Atomic local file write + rolling pre-merge backup snapshots (desktop directory vs future iOS App Groups container / Android app-private storage).
 
 ---
@@ -143,7 +152,7 @@ mykeepass/
 ### 4.1 Lossless KDBX 4.0/4.1 Codec (`mykeepass-kdbx`)
 
 - **Formats:** Full KDBX 4.0/4.1 read/write (Argon2d, Argon2id, AES-256-CBC, ChaCha20, Twofish; inner stream ChaCha20 & Salsa20; GZip compression); KDBX 3.1 read and safe upgrade to 4.1.
-- **Composite keys:** Master Password + Keyfiles (v1/v2 XML with SHA-256 verification, 32-byte raw, 64-byte hex, arbitrary file hash) + Hardware HMAC-SHA1 Challenge-Response.
+- **Composite keys:** Master Password + Keyfiles (v1/v2 XML with SHA-256 verification, 32-byte raw, 64-byte hex, arbitrary file hash). The codec also retains Hardware HMAC-SHA1 Challenge-Response hooks for future adapters; the desktop does not supply a hardware-token backend.
 - **Lossless round-tripping:** Preserves unrecognized XML elements/attributes, `CustomData` (`KeePassXC-Browser Settings`), `KPEX_PASSKEY_*`, custom icons, `History`, and `DeletedObjects`.
 - **File attachments (`<Binaries>`):** Inner header binary pool with SHA-256 deduplication and unreferenced-blob GC on save.
 - **Atomic disk writes:** Write to sibling temp file + `sync_all` + atomic rename.
@@ -191,7 +200,7 @@ mykeepass/
   - macOS: `LAContext` (`evaluatePolicy`) gating a sealed quick-unlock key (works cleanly with the org's self-signed `MACOS_CERT_P12` without Apple Developer ID Data Protection Keychain entitlements).
   - Windows: Windows Hello (`UserConsentVerifier`) + DPAPI / Credential Manager.
   - Linux: Secret Service (`zbus`) / polkit session gate with graceful master-password fallback.
-- **YubiKey Challenge-Response:** `challenge_response` crate (pure-Rust `nusb` on Linux/macOS, `rusb` fallback on Windows) behind `ChallengeResponseProvider`.
+- **Hardware-token support (deferred):** Desktop YubiKey controls and USB dependencies are removed. Portable `ChallengeResponseProvider`/`ChallengeResponseKey` interfaces and KDBX composite-key support remain. The desktop supports password/keyfile vaults; vaults requiring hardware challenge-response need a compatible password manager. Legacy hardware-bound biometric enrollments return an explicit unsupported error. See [ADR 0005](adr/0005-defer-desktop-hardware-token-support.md).
 - **Tray, Auto-Lock & Clipboard:** `ksni`+`zbus` (Linux), `tray-icon`+`mundy` (macOS/Windows), idle/sleep auto-lock, timed clipboard auto-clear (`arboard` with `wayland-data-control`) verifying clipboard content before clearing.
 
 ---
@@ -204,8 +213,9 @@ Modeled directly on `cloudwalkerlabs/ferryapp`:
 - `cargo fmt --all --check`
 - `cargo audit --deny unsound`
 - `cargo tree` boundary checks (no `lru`/`wgpu`, no `iced`/desktop crates in Portable Core or `mykeepass-proxy`)
-- `cargo clippy --workspace --all-targets --locked -- -D warnings`
-- `cargo test --workspace --all-targets --locked` in a private D-Bus and Xvfb session.
+- `cargo clippy --workspace --all-targets --locked -- -D warnings` on Linux and macOS.
+- `cargo test --workspace --all-targets --locked` on Linux (in a private D-Bus
+  and Xvfb session) and macOS (with injected desktop services).
   The headless `iced_test` scenarios use temporary data directories and a loopback WebDAV server.
 - `packaging/linux/check_gui.sh` verifies the X11 `WM_CLASS` and `_NET_WM_ICON`
   of the desktop binary in CI and after installing the Debian package.

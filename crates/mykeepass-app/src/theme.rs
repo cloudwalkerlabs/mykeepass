@@ -5,7 +5,7 @@
 
 use iced::border::Radius;
 use iced::widget::{button, container, text_input};
-use iced::{Background, Border, Color, Shadow, Theme, Vector};
+use iced::{Background, Border, Color, Theme};
 use mykeepass_sync::SyncStatus;
 
 /// Semantic palette derived from the active Iced [`Theme`].
@@ -145,7 +145,7 @@ pub fn sidebar_style(theme: &Theme) -> container::Style {
     }
 }
 
-/// Elevated rounded card style (unlock card, inspector sections).
+/// Bordered card style. Avoid shadows: tiny-skia regenerates them on redraw.
 #[must_use]
 pub fn card_style(theme: &Theme) -> container::Style {
     let p = Palette::from_theme(theme);
@@ -156,11 +156,6 @@ pub fn card_style(theme: &Theme) -> container::Style {
             color: p.border,
             width: 1.0,
             radius: Radius::new(10.0),
-        },
-        shadow: Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.0, if is_dark(theme) { 0.35 } else { 0.08 }),
-            offset: Vector::new(0.0, 4.0),
-            blur_radius: 16.0,
         },
         ..Default::default()
     }
@@ -182,7 +177,7 @@ pub fn subtle_box_style(theme: &Theme) -> container::Style {
     }
 }
 
-/// Modal dialog container style with strong drop shadow.
+/// Bordered modal surface, keeping partial software redraws inexpensive.
 #[must_use]
 pub fn modal_card_style(theme: &Theme) -> container::Style {
     let p = Palette::from_theme(theme);
@@ -193,11 +188,6 @@ pub fn modal_card_style(theme: &Theme) -> container::Style {
             color: p.border,
             width: 1.0,
             radius: Radius::new(12.0),
-        },
-        shadow: Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.0, 0.55),
-            offset: Vector::new(0.0, 10.0),
-            blur_radius: 32.0,
         },
         ..Default::default()
     }

@@ -265,8 +265,6 @@ pub struct UnsealedQuickCredentials {
     pub password: Option<SecretString>,
     /// Optional keyfile path associated with this vault.
     pub keyfile_path: Option<PathBuf>,
-    /// Optional YubiKey challenge-response slot.
-    pub yubikey_slot: Option<u8>,
 }
 
 impl std::fmt::Debug for UnsealedQuickCredentials {
@@ -274,7 +272,6 @@ impl std::fmt::Debug for UnsealedQuickCredentials {
         f.debug_struct("UnsealedQuickCredentials")
             .field("has_password", &self.password.is_some())
             .field("keyfile_path", &self.keyfile_path)
-            .field("yubikey_slot", &self.yubikey_slot)
             .finish()
     }
 }
@@ -283,6 +280,8 @@ impl std::fmt::Debug for UnsealedQuickCredentials {
 struct SealedPayload {
     password: Option<String>,
     keyfile_path: Option<PathBuf>,
+    // Retained only to reject legacy hardware-bound enrollments explicitly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     yubikey_slot: Option<u8>,
 }
 
@@ -332,7 +331,6 @@ impl QuickUnlockManager {
         vault_key: &str,
         password: Option<&SecretString>,
         keyfile_path: Option<PathBuf>,
-        yubikey_slot: Option<u8>,
         reason: &str,
     ) -> Result<(), PlatformError> {
         self.biometric_gate.verify(reason)?;
@@ -340,7 +338,7 @@ impl QuickUnlockManager {
         let payload = SealedPayload {
             password: password.map(|s| s.expose_secret().to_owned()),
             keyfile_path,
-            yubikey_slot,
+            yubikey_slot: None,
         };
         let plaintext =
             Zeroizing::new(serde_json::to_vec(&payload).map_err(|e| {
@@ -407,10 +405,16 @@ impl QuickUnlockManager {
             PlatformError::Backend(format!("corrupt quick-unlock payload JSON: {e}"))
         })?;
 
+        let password = payload.password.map(SecretString::from);
+        if payload.yubikey_slot.is_some() {
+            return Err(PlatformError::Unavailable(
+                "YubiKey quick-unlock is no longer supported; use a compatible password manager for this vault".into(),
+            ));
+        }
+
         Ok(UnsealedQuickCredentials {
-            password: payload.password.map(SecretString::from),
+            password,
             keyfile_path: payload.keyfile_path,
-            yubikey_slot: payload.yubikey_slot,
         })
     }
 
@@ -434,6 +438,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn legacy_quick_unlock_preserves_passwords_and_rejects_hardware_slots()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = Arc::new(MemorySecretStore::new());
+        let gate = Arc::new(MockBiometricGate {
+            available: true,
+            approve: true,
+        });
+        let mgr = QuickUnlockManager::new(Arc::clone(&store) as Arc<dyn SecretStore>, gate);
+        let key = Zeroizing::new([42u8; 32]);
+        let nonce = [7u8; 12];
+        let cipher = ChaCha20Poly1305::new(Key::from_slice(&*key));
+
+        for slot in [None, Some(1), Some(2)] {
+            let plaintext = Zeroizing::new(serde_json::to_vec(&serde_json::json!({
+                "password": "legacy-password",
+                "keyfile_path": null,
+                "yubikey_slot": slot,
+            }))?);
+            let ciphertext = cipher
+                .encrypt(Nonce::from_slice(&nonce), plaintext.as_ref())
+                .map_err(|_| PlatformError::Backend("test encryption failed".into()))?;
+            let mut envelope = Zeroizing::new(ENVELOPE_MAGIC.to_vec());
+            envelope.extend_from_slice(&*key);
+            envelope.extend_from_slice(&nonce);
+            envelope.extend_from_slice(&ciphertext);
+            store.set_secret(&storage_key("legacy"), &envelope)?;
+
+            let result = mgr.unseal("legacy", "Unlock");
+            if slot.is_some() {
+                assert!(matches!(result, Err(PlatformError::Unavailable(message))
+                    if message.contains("YubiKey")));
+            } else {
+                assert_eq!(
+                    result?.password.as_ref().map(ExposeSecret::expose_secret),
+                    Some("legacy-password")
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn quick_unlock_enrolls_unseals_and_respects_biometric_cancellation()
     -> Result<(), PlatformError> {
         let store = Arc::new(MemorySecretStore::new());
@@ -451,7 +497,6 @@ mod tests {
             "vault-1",
             Some(&pw),
             Some(PathBuf::from("/tmp/key.keyx")),
-            Some(2),
             "Enable Quick Unlock",
         )?;
         assert!(mgr.is_enrolled("vault-1"));
@@ -475,7 +520,6 @@ mod tests {
             Some("my-master-secret")
         );
         assert_eq!(unsealed.keyfile_path, Some(PathBuf::from("/tmp/key.keyx")));
-        assert_eq!(unsealed.yubikey_slot, Some(2));
 
         // Revoke removes stored secret.
         mgr.revoke("vault-1")?;

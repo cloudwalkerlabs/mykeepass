@@ -39,6 +39,14 @@ new ADRs under `docs/adr/`.
 6. **Secret memory hygiene.** Wrap passwords, master keys, protected XML
    values, passkey private keys, and NaCl secret keys in `secrecy` / `zeroize`
    types so they redact in logs and zeroize on drop.
+7. **UI and executor responsiveness.** Never perform filesystem I/O, keychain
+   or clipboard IPC, biometric waits, KDFs, vault codecs, or database-sized
+   computation in Iced `view`/`update` callbacks. `async` and `try_lock` do
+   not make synchronous work nonblocking. Use explicit workers, serialize
+   writes, and reject stale completions after lock or vault changes. Keep
+   thread-affine native window/tray setup on its required thread. Follow
+   [`docs/UI_BLOCKING_AUDIT.md`](docs/UI_BLOCKING_AUDIT.md) for existing debt.
+   Use bordered surfaces without blurred shadows under tiny-skia.
 
 ## Isolate every run
 

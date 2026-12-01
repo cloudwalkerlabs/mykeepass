@@ -10,7 +10,6 @@ pub mod config;
 pub mod dialogs;
 pub mod keychain;
 pub mod tray;
-pub mod yubikey;
 
 pub use crate::biometrics::{
     DesktopBiometricGate, MockBiometricGate, QuickUnlockManager, UnavailableBiometricGate,
@@ -31,7 +30,6 @@ pub use crate::tray::{
     DecodedIcon, TRAY_ICON_PNG, TRAY_ICON_TEMPLATE_PNG, TrayAction, TrayController, TrayStatus,
     WINDOW_ICON_PNG, decode_png_rgba, detect_system_dark_mode,
 };
-pub use crate::yubikey::YubiKeyChallengeResponse;
 
 #[cfg(test)]
 mod tests {

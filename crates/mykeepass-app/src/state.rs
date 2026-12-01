@@ -8,9 +8,9 @@ use chrono::{DateTime, Utc};
 use iced::keyboard::{self, Key, Modifiers};
 use iced::{Subscription, Task, Theme, time, window};
 use mykeepass_core::{
-    BackupStore, BiometricGate, Capitalization, ChallengeResponseProvider, GeneratedSecret,
-    LocalBackupStore, MasterCredentials, PassphraseConfig, PasswordConfig, SearchHit,
-    SearchOptions, SecretStore, VaultService, generate_passphrase, generate_password,
+    BackupStore, BiometricGate, Capitalization, GeneratedSecret, LocalBackupStore,
+    PassphraseConfig, PasswordConfig, SearchHit, SearchOptions, SecretStore, VaultService,
+    generate_passphrase, generate_password,
 };
 use mykeepass_kdbx::{
     Database, DatabaseConfig, Entry, EntryString, EntryValue, FIELD_NOTES, FIELD_PASSWORD,
@@ -19,8 +19,8 @@ use mykeepass_kdbx::{
 use mykeepass_platform_desktop::{
     AppConfig, AppPaths, ClipboardBackend, ClipboardManager, ClipboardTickOutcome,
     DesktopBiometricGate, DesktopFileDialog, IdleTracker, QuickUnlockManager, ThemePreference,
-    TrayAction, TrayController, TrayStatus, WebDavAuthKind, WebDavUploadMode,
-    YubiKeyChallengeResponse, build_secret_store, detect_system_dark_mode,
+    TrayAction, TrayController, TrayStatus, WebDavAuthKind, WebDavUploadMode, build_secret_store,
+    detect_system_dark_mode,
 };
 use mykeepass_sync::{RemoteStorage, SyncConfig, SyncHandle, SyncOrchestrator, SyncSnapshot};
 use mykeepass_sync_webdav::{UploadStrategy, WebDavAuth, WebDavClient, WebDavConfig};
@@ -40,12 +40,12 @@ pub struct AppDependencies {
     pub secret_store: Arc<dyn SecretStore>,
     /// Biometric verification backend.
     pub biometric_gate: Arc<dyn BiometricGate>,
-    /// Hardware `YubiKey` challenge-response backend.
-    pub challenge_response: Arc<dyn ChallengeResponseProvider>,
     /// Clipboard backend (`arboard` or `MemoryClipboard` in tests).
     pub clipboard_backend: Arc<dyn ClipboardBackend>,
     /// Optional system tray controller (`None` in headless tests).
     pub tray: Option<TrayController>,
+    /// System theme preference, detected on the desktop's main thread.
+    pub system_dark_mode: bool,
     /// Use fast Argon2id parameters when creating vaults (tests only).
     pub use_fast_test_kdf: bool,
 }
@@ -57,19 +57,17 @@ impl AppDependencies {
         let paths = AppPaths::resolve(launch.data_dir.clone());
         let secret_store = build_secret_store(&paths);
         let biometric_gate: Arc<dyn BiometricGate> = Arc::new(DesktopBiometricGate::new());
-        let challenge_response: Arc<dyn ChallengeResponseProvider> =
-            Arc::new(YubiKeyChallengeResponse::new());
         let clipboard_backend: Arc<dyn ClipboardBackend> =
             Arc::new(mykeepass_platform_desktop::ArboardClipboard::new());
-        let tray = TrayController::spawn(TrayStatus::default()).ok().flatten();
+        let tray = TrayController::spawn(&TrayStatus::default()).ok().flatten();
 
         Self {
             paths,
             secret_store,
             biometric_gate,
-            challenge_response,
             clipboard_backend,
             tray,
+            system_dark_mode: detect_system_dark_mode().unwrap_or(true),
             use_fast_test_kdf: false,
         }
     }
@@ -387,12 +385,6 @@ pub struct UnlockScreenState {
     pub show_password: bool,
     /// Optional keyfile path text input.
     pub keyfile_path_input: String,
-    /// Enable `YubiKey` HMAC-SHA1 challenge-response.
-    pub use_yubikey: bool,
-    /// Selected `YubiKey` slot (`1` or `2`).
-    pub yubikey_slot: u8,
-    /// Number of currently detected USB `YubiKey` devices (cached).
-    pub detected_yubikeys: usize,
     /// Inline error banner text.
     pub error: Option<String>,
 }
@@ -568,16 +560,14 @@ pub enum Message {
     GenerateKeyfilePrompt,
     /// Save dialog returned a destination for generated keyfile.
     GenerateKeyfileAt(Option<PathBuf>),
-    /// Toggle `YubiKey` challenge-response.
-    ToggleUseYubiKey(bool),
-    /// Select `YubiKey` slot (`1` or `2`).
-    SetYubiKeySlot(u8),
-    /// Re-probe USB bus for connected `YubiKey` devices.
-    RefreshYubiKeys,
     /// Submit unlock or create vault action.
     SubmitUnlockOrCreate,
     /// Trigger Biometric Quick-Unlock for the selected vault path.
     BiometricQuickUnlock,
+    /// Blocking vault worker finished; stale operation IDs are discarded.
+    UnlockCompleted(u64, Result<crate::vault_job::UnlockedVault, String>),
+    /// Recent-vault configuration was persisted on a worker.
+    RecentVaultSaved(Result<(), String>),
 
     // --- Workspace navigation & group CRUD ---
     /// Select a group in the left sidebar.
@@ -799,8 +789,6 @@ pub struct MyKeePassApp {
     pub secret_store: Arc<dyn SecretStore>,
     /// Biometric verification gate.
     pub biometric_gate: Arc<dyn BiometricGate>,
-    /// Hardware `YubiKey` challenge-response provider.
-    pub challenge_response: Arc<dyn ChallengeResponseProvider>,
     /// Rolling backup store.
     pub backup_store: Arc<LocalBackupStore>,
     /// Authoritative vault service shared with background [`SyncOrchestrator`].
@@ -860,10 +848,10 @@ pub struct MyKeePassApp {
     active_password_for_enroll: Option<SecretString>,
     /// Active keyfile path while unlocked (for quick-unlock enrollment).
     active_keyfile_for_enroll: Option<PathBuf>,
-    /// Active `YubiKey` slot while unlocked (for quick-unlock enrollment).
-    active_yubikey_slot_for_enroll: Option<u8>,
     /// The workspace is hidden while a contended vault lock completes.
     vault_lock_pending: bool,
+    unlock_operation: Option<u64>,
+    next_unlock_operation: u64,
 }
 
 impl MyKeePassApp {
@@ -875,8 +863,7 @@ impl MyKeePassApp {
         ));
 
         let vault_service = VaultService::new()
-            .with_backup_store(Arc::clone(&backup_store) as Arc<dyn BackupStore>)
-            .with_challenge_response(Arc::clone(&deps.challenge_response));
+            .with_backup_store(Arc::clone(&backup_store) as Arc<dyn BackupStore>);
 
         let initial_vault_path = launch
             .vault_path
@@ -887,14 +874,13 @@ impl MyKeePassApp {
         let now = Instant::now();
         let idle_tracker = IdleTracker::new(now, config.auto_lock_duration());
         let settings_modal = SettingsModalState::from_config(&config, deps.secret_store.as_ref());
-        let system_dark_mode = detect_system_dark_mode().unwrap_or(true);
+        let system_dark_mode = deps.system_dark_mode;
 
         let app = Self {
             paths: deps.paths,
             config,
             secret_store: deps.secret_store,
             biometric_gate: deps.biometric_gate,
-            challenge_response: deps.challenge_response,
             backup_store,
             vault: Arc::new(AsyncMutex::new(vault_service)),
             sync_handle: None,
@@ -911,9 +897,6 @@ impl MyKeePassApp {
                 confirm_password: Zeroizing::new(String::new()),
                 show_password: false,
                 keyfile_path_input: String::new(),
-                use_yubikey: false,
-                yubikey_slot: 2,
-                detected_yubikeys: 0,
                 error: None,
             },
             snapshot: None,
@@ -935,8 +918,9 @@ impl MyKeePassApp {
             system_dark_mode,
             active_password_for_enroll: None,
             active_keyfile_for_enroll: None,
-            active_yubikey_slot_for_enroll: None,
             vault_lock_pending: false,
+            unlock_operation: None,
+            next_unlock_operation: 0,
         };
 
         (app, Task::none())
@@ -1026,6 +1010,31 @@ impl MyKeePassApp {
     /// Main Iced state transition handler.
     #[allow(clippy::too_many_lines, clippy::match_same_arms)]
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        // Freeze the request's form while its worker runs. This also rejects
+        // delayed picker/input events, not just disabled widget clicks.
+        if self.unlock_pending()
+            && matches!(
+                message,
+                Message::SetUnlockMode(_)
+                    | Message::UnlockVaultPathChanged(_)
+                    | Message::SelectRecentVault(_)
+                    | Message::BrowseVaultPath
+                    | Message::VaultPathPicked(_)
+                    | Message::NewVaultNameChanged(_)
+                    | Message::MasterPasswordChanged(_)
+                    | Message::ConfirmPasswordChanged(_)
+                    | Message::ToggleShowMasterPassword
+                    | Message::KeyfilePathChanged(_)
+                    | Message::BrowseKeyfilePath
+                    | Message::KeyfilePathPicked(_)
+                    | Message::ClearKeyfilePath
+                    | Message::GenerateKeyfilePrompt
+                    | Message::GenerateKeyfileAt(_)
+                    | Message::OpenSettings
+            )
+        {
+            return Task::none();
+        }
         // Any interactive message resets the idle auto-lock clock.
         if !matches!(
             message,
@@ -1148,28 +1157,16 @@ impl MyKeePassApp {
                 Task::none()
             }
             Message::GenerateKeyfileAt(None) => Task::none(),
-            Message::ToggleUseYubiKey(enabled) => {
-                self.unlock.use_yubikey = enabled;
-                if enabled {
-                    self.unlock.detected_yubikeys =
-                        YubiKeyChallengeResponse::detected_device_count();
+            Message::SubmitUnlockOrCreate => self.start_unlock(false),
+            Message::BiometricQuickUnlock => self.start_unlock(true),
+            Message::UnlockCompleted(id, result) => self.complete_unlock(id, result),
+            Message::RecentVaultSaved(result) => {
+                if let Err(err) = result {
+                    self.set_notice(
+                        NoticeLevel::Warning,
+                        format!("Could not save recent vault: {err}"),
+                    );
                 }
-                Task::none()
-            }
-            Message::SetYubiKeySlot(slot) => {
-                self.unlock.yubikey_slot = if slot == 1 { 1 } else { 2 };
-                Task::none()
-            }
-            Message::RefreshYubiKeys => {
-                self.unlock.detected_yubikeys = YubiKeyChallengeResponse::detected_device_count();
-                Task::none()
-            }
-            Message::SubmitUnlockOrCreate => {
-                self.handle_unlock_or_create();
-                Task::none()
-            }
-            Message::BiometricQuickUnlock => {
-                self.handle_biometric_quick_unlock();
                 Task::none()
             }
 
@@ -1720,171 +1717,111 @@ impl MyKeePassApp {
     // Unlock / Create / Lock
     // -------------------------------------------------------------------------
 
-    fn handle_unlock_or_create(&mut self) {
+    /// Whether an unlock/create worker is in flight.
+    #[must_use]
+    pub const fn unlock_pending(&self) -> bool {
+        self.unlock_operation.is_some()
+    }
+
+    fn start_unlock(&mut self, biometric: bool) -> Task<Message> {
+        if self.unlock_pending() || self.is_unlocked() {
+            return Task::none();
+        }
         if self.vault_lock_pending {
             self.unlock.error = Some("Vault is still locking. Please try again.".into());
-            return;
+            return Task::none();
         }
-        let vault_path_str = self.unlock.vault_path_input.trim().to_owned();
-        if vault_path_str.is_empty() {
+        let path = self.unlock.vault_path_input.trim();
+        if path.is_empty() {
             self.unlock.error = Some("Please enter or browse for a .kdbx vault file path.".into());
-            return;
+            return Task::none();
         }
-        let vault_path = PathBuf::from(&vault_path_str);
-
-        let keyfile_path = {
-            let trimmed = self.unlock.keyfile_path_input.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(PathBuf::from(trimmed))
-            }
-        };
-
-        let parsed_keyfile = match &keyfile_path {
-            Some(p) => match KeyFile::from_file(p) {
-                Ok(kf) => Some(kf),
-                Err(err) => {
-                    self.unlock.error = Some(format!("Invalid keyfile: {err}"));
-                    return;
-                }
-            },
-            None => None,
-        };
-
-        if self.unlock.mode == UnlockMode::Create {
-            if self.unlock.password.is_empty() && parsed_keyfile.is_none() {
+        let path = PathBuf::from(path);
+        let keyfile = (!self.unlock.keyfile_path_input.trim().is_empty())
+            .then(|| PathBuf::from(self.unlock.keyfile_path_input.trim()));
+        let create = !biometric && self.unlock.mode == UnlockMode::Create;
+        if create {
+            if self.unlock.password.is_empty() && keyfile.is_none() {
                 self.unlock.error =
                     Some("Provide a master password or keyfile for the new vault.".into());
-                return;
+                return Task::none();
             }
             if *self.unlock.password != *self.unlock.confirm_password {
                 self.unlock.error = Some("Master passwords do not match.".into());
-                return;
+                return Task::none();
             }
         }
-
-        let password_opt = if self.unlock.password.is_empty() {
-            None
-        } else {
-            Some(SecretString::from(self.unlock.password.as_str().to_owned()))
-        };
-        let yk_slot = self.unlock.use_yubikey.then_some(self.unlock.yubikey_slot);
-
-        let mut creds = MasterCredentials::new();
-        if let Some(pw) = &password_opt {
-            creds = creds.with_password(pw.clone());
-        }
-        if let Some(kf) = parsed_keyfile {
-            creds = creds.with_key_file(kf);
-        }
-        if let Some(slot) = yk_slot {
-            creds = creds.with_challenge_response_slot(slot);
-        }
-
-        let create_mode = self.unlock.mode == UnlockMode::Create;
-        let db_name = if self.unlock.new_vault_name.trim().is_empty() {
-            "MyKeePass Vault".to_owned()
-        } else {
-            self.unlock.new_vault_name.trim().to_owned()
-        };
-
-        let result = {
-            let Ok(mut guard) = self.vault.try_lock() else {
-                self.unlock.error = Some("Vault service is busy; please try again.".into());
-                return;
-            };
-            if create_mode {
-                let db_config = if self.use_fast_test_kdf {
-                    DatabaseConfig::fast_test_v4_1()
-                } else {
-                    DatabaseConfig::default_v4_1()
-                };
-                guard.create_with_config(db_name, db_config, creds);
-                guard.save_as(&vault_path)
+        let password = (!self.unlock.password.is_empty())
+            .then(|| SecretString::from(self.unlock.password.as_str().to_owned()));
+        let create = create.then(|| {
+            let name = if self.unlock.new_vault_name.trim().is_empty() {
+                "MyKeePass Vault".to_owned()
             } else {
-                guard.open_file(&vault_path, creds)
-            }
+                self.unlock.new_vault_name.trim().to_owned()
+            };
+            let config = if self.use_fast_test_kdf {
+                DatabaseConfig::fast_test_v4_1()
+            } else {
+                DatabaseConfig::default_v4_1()
+            };
+            (name, config)
+        });
+        let request = crate::vault_job::UnlockRequest {
+            path,
+            password,
+            keyfile,
+            create,
+            biometric: biometric.then(|| self.quick_unlock_manager()),
+            backup: Arc::clone(&self.backup_store) as Arc<dyn BackupStore>,
         };
-
-        match result {
-            Ok(()) => {
-                self.active_password_for_enroll = password_opt;
-                self.active_keyfile_for_enroll = keyfile_path;
-                self.active_yubikey_slot_for_enroll = yk_slot;
-                self.unlock.clear_secrets();
-                self.unlock.error = None;
-                self.config.record_recent_vault(vault_path);
-                let _ = self.config.save(&self.paths.config_file);
-                self.finish_unlock_transition(if create_mode {
-                    "New KDBX 4.1 vault created and saved"
-                } else {
-                    "Vault unlocked"
-                });
-            }
-            Err(err) => {
-                self.unlock.error = Some(err.to_string());
-            }
-        }
+        self.next_unlock_operation = self.next_unlock_operation.wrapping_add(1);
+        let id = self.next_unlock_operation;
+        self.unlock_operation = Some(id);
+        self.unlock.error = None;
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || request.run())
+                    .await
+                    .unwrap_or_else(|_| Err("Vault worker failed; please try again.".into()))
+            },
+            move |result| Message::UnlockCompleted(id, result),
+        )
     }
 
-    fn handle_biometric_quick_unlock(&mut self) {
-        if self.vault_lock_pending {
-            self.unlock.error = Some("Vault is still locking. Please try again.".into());
-            return;
+    fn complete_unlock(
+        &mut self,
+        id: u64,
+        result: Result<crate::vault_job::UnlockedVault, String>,
+    ) -> Task<Message> {
+        if self.unlock_operation != Some(id) {
+            return Task::none();
         }
-        let vault_path_str = self.unlock.vault_path_input.trim().to_owned();
-        if vault_path_str.is_empty() {
-            self.unlock.error = Some("Select a vault first.".into());
-            return;
-        }
-        let mgr = self.quick_unlock_manager();
-        let unsealed = match mgr.unseal(&vault_path_str, "Unlock MyKeePass vault") {
-            Ok(u) => u,
+        self.unlock_operation = None;
+        let opened = match result {
+            Ok(opened) => opened,
             Err(err) => {
-                self.unlock.error = Some(err.to_string());
-                return;
+                self.unlock.error = Some(err);
+                return Task::none();
             }
         };
-
-        let mut creds = MasterCredentials::new();
-        if let Some(pw) = &unsealed.password {
-            creds = creds.with_password(pw.clone());
-        }
-        if let Some(kf_path) = &unsealed.keyfile_path {
-            match KeyFile::from_file(kf_path) {
-                Ok(kf) => creds = creds.with_key_file(kf),
-                Err(err) => {
-                    self.unlock.error = Some(format!("Quick-unlock keyfile failed: {err}"));
-                    return;
-                }
-            }
-        }
-        if let Some(slot) = unsealed.yubikey_slot {
-            creds = creds.with_challenge_response_slot(slot);
-        }
-
-        let open_res = {
-            let Ok(mut guard) = self.vault.try_lock() else {
-                self.unlock.error = Some("Vault is busy; try again.".into());
-                return;
-            };
-            guard.open_file(PathBuf::from(&vault_path_str), creds)
-        };
-
-        match open_res {
-            Ok(()) => {
-                self.active_password_for_enroll = unsealed.password;
-                self.active_keyfile_for_enroll = unsealed.keyfile_path;
-                self.active_yubikey_slot_for_enroll = unsealed.yubikey_slot;
-                self.unlock.clear_secrets();
-                self.unlock.error = None;
-                self.finish_unlock_transition("Vault unlocked with biometrics");
-            }
-            Err(err) => {
-                self.unlock.error = Some(format!("Quick-unlock failed: {err}"));
-            }
-        }
+        self.vault = opened.vault;
+        self.active_password_for_enroll = opened.password;
+        self.active_keyfile_for_enroll = opened.keyfile;
+        self.unlock.clear_secrets();
+        self.unlock.error = None;
+        self.config.record_recent_vault(opened.path);
+        self.now = Instant::now();
+        self.finish_unlock_transition(opened.notice);
+        let config = self.config.clone();
+        let path = self.paths.config_file.clone();
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || config.save(&path).map_err(|e| e.to_string()))
+                    .await
+                    .unwrap_or_else(|_| Err("Configuration worker failed".into()))
+            },
+            Message::RecentVaultSaved,
+        )
     }
 
     fn finish_unlock_transition(&mut self, msg: &str) {
@@ -1912,6 +1849,8 @@ impl MyKeePassApp {
     /// Clears the workspace and locks the vault as soon as the sync engine
     /// releases its current access to the shared vault.
     pub fn lock_vault(&mut self, reason: Option<&str>) -> Task<Message> {
+        // Invalidate any in-flight unlock. Its private vault is dropped on completion.
+        self.unlock_operation = None;
         if self.vault_lock_pending {
             return Task::none();
         }
@@ -1954,7 +1893,6 @@ impl MyKeePassApp {
         self.settings_modal.clear_secrets();
         self.active_password_for_enroll = None;
         self.active_keyfile_for_enroll = None;
-        self.active_yubikey_slot_for_enroll = None;
         self.unlock.clear_secrets();
         if let Some(msg) = reason {
             self.set_notice(NoticeLevel::Warning, msg);
@@ -2494,7 +2432,6 @@ impl MyKeePassApp {
                 &key,
                 self.active_password_for_enroll.as_ref(),
                 self.active_keyfile_for_enroll.clone(),
-                self.active_yubikey_slot_for_enroll,
                 "Enable Biometric Quick-Unlock for MyKeePass",
             ) {
                 Ok(()) => self.set_notice(NoticeLevel::Success, "Biometric Quick-Unlock enabled"),
@@ -2767,7 +2704,7 @@ impl MyKeePassApp {
                 mykeepass_sync::SyncStatus::MasterKeyMismatch => "Key Mismatch",
                 mykeepass_sync::SyncStatus::AuthError => "Auth Error",
             };
-            tray.update_status(TrayStatus {
+            tray.update_status(&TrayStatus {
                 unlocked: self.is_unlocked(),
                 sync_label: sync_label.to_owned(),
             });

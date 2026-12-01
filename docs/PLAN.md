@@ -78,13 +78,16 @@ packaging skeleton so every subsequent phase ships with green CI from day one.
 
 - Implement desktop platform adapters: OS Keychain (`keyring`), Biometric
   Quick-Unlock (`LAContext` on macOS, Windows Hello on Windows, Secret Service
-  on Linux), YubiKey HMAC-SHA1 challenge-response (`challenge_response` crate),
+  on Linux),
   system tray (`ksni`+`zbus` on Linux, `tray-icon`+`mundy` on macOS/Windows),
   timed clipboard auto-clear (`arboard`), and file dialogs (`rfd`).
 - Build the Iced (`tiny-skia`) UI: Unlock/Create screen, 3-pane workspace
   (Group Tree, Searchable Entry List, Entry Inspector with file attachments and
   history viewer/restore), Password Generator modal, WebDAV Sync settings +
   live status indicator, and auto-lock.
+- **Deferred:** Desktop YubiKey support and USB dependencies were removed;
+  retain the portable challenge-response interfaces for possible future
+  adapters ([ADR 0005](adr/0005-defer-desktop-hardware-token-support.md)).
 - **Acceptance criteria:** Headless `iced_test` E2E tests and `Xvfb` smoke
   tests pass; resident memory stays lightweight with zero `wgpu` dependency.
 

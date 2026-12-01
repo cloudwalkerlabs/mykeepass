@@ -6,9 +6,11 @@
 pub mod cli;
 pub mod state;
 pub mod theme;
+mod vault_job;
 pub mod view;
 
 use iced::{Size, window};
+#[cfg(target_os = "linux")]
 use mykeepass_core::APP_ID;
 use mykeepass_platform_desktop::{WINDOW_ICON_PNG, decode_png_rgba};
 
