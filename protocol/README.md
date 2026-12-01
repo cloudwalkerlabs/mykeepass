@@ -47,3 +47,12 @@ are **not frozen v1 methods**. Their feature task must extend this contract befo
 implementation, with capabilities and shared fixtures. They cannot be called by
 inventing arbitrary JSON in a screen. M0 freezes the M1 slice and the extension
 rules, rather than guessing DTOs for unfinished product Phase 4.
+
+## Executable M1 implementation
+
+[`mykeepass-service`](../crates/mykeepass-service/README.md) implements the frozen
+v1 slice. Its transport-free conformance runner executes all 23 scenarios against
+real engine operations, with explicit native/file/failure/race preconditions and
+bindings for synthetic handles and setup-relative counters. The corpus includes
+private-key export denial. Native bridge and Kotlin conformance remain M2 work;
+M0's native baseline remains open for the M3 performance gate.

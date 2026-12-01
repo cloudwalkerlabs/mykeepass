@@ -4,8 +4,8 @@
 engine (`edition = "2024"`, `#![forbid(unsafe_code)]`). The current desktop UI
 uses Iced on Linux, macOS and Windows. [ADR 0007](adr/0007-compose-multiplatform-and-embedded-json-rpc.md)
 selects shared Compose Multiplatform screens for desktop, Android and iOS over
-an embedded Rust JSON-RPC service. Its portable dispatcher foundation is
-implemented; vault integration, native bridging and Compose UI remain planned;
+an embedded Rust JSON-RPC service. Its portable dispatcher is implemented;
+native bridging, the Kotlin client and Compose UI remain planned;
 see [phases M0–M7](COMPOSE_MIGRATION.md).
 
 ---
@@ -153,8 +153,10 @@ The current and target shells share a strict two-tier boundary:
 1. **Portable Headless Core Tier (Zero desktop deps, Zero C FFI):** existing
    Rust KDBX, passkey, merge, sync and core crates retain their boundaries and
    RustCrypto/rustls dependencies. `mykeepass-service` adds strict typed JSON-RPC
-   request decoding and bounded engine controls without native exports or desktop
-   dependencies. Authoritative vault worker integration remains M1 follow-up.
+   request decoding, bounded routing and the M1 vault slice without native
+   exports or desktop dependencies. One authoritative `VaultWorker` serializes
+   edits, autosave and Rust-internal sync commits; lifecycle controls revoke
+   delivery independently and await persistence plus injected native cleanup.
 2. **Platform Shell Tier:** the working Iced desktop and native adapters remain
    during migration. Planned Compose desktop/Android/iOS shells use a typed
    Kotlin client and minimal engine lifecycle/message bridge. Native exports
@@ -166,13 +168,13 @@ there is no localhost listener or mandatory subprocess. Session/revision checks,
 lock barriers and secret delivery rules apply across the transport. The iOS app
 and credential extension embed independent engines and require cross-process
 storage coordination. See ADR 0007 for the contract and security decisions;
-the service foundation is in the workspace, while the bridge is still planned.
+the portable service is in the workspace, while the bridge is still planned.
 The [versioned M0 contract](../protocol/README.md) now defines the initial M1
 methods, ownership, lifecycle barriers and bounded routing/transfer semantics.
 [Performance budgets](../protocol/BUDGETS.md) include measured headless Iced
-diagnostics; native packaged startup/window/tray baselines remain open. These
-contracts and engine controls do not constitute a completed vault dispatcher or
-a passed feasibility gate.
+diagnostics; native packaged startup/window/tray baselines remain open.
+M1 passes transport-free correctness gates; actual native adapters, Kotlin clients
+and Compose feasibility/performance remain separately gated.
 
 ```mermaid
 flowchart TB
@@ -250,7 +252,7 @@ mykeepass/
 │   ├── mykeepass-sync/                  # [Core] RemoteStorage trait, background sync orchestrator
 │   ├── mykeepass-sync-webdav/           # [Core] WebDAV provider (PROPFIND, ETag If-Match, Basic/Digest/Bearer)
 │   ├── mykeepass-core/                  # [Core] Vault service, platform traits, search, password generator
-│   ├── mykeepass-service/               # [Core] Typed JSON-RPC requests, bounded engine controls (M1 foundation)
+│   ├── mykeepass-service/               # [Core] Portable JSON-RPC vault dispatcher, scoped capabilities, lifecycle barriers
 │   ├── mykeepass-platform-desktop/      # [Desktop] OS Keychain, Biometrics, Clipboard
 │   ├── mykeepass-browser/               # [Desktop] keepassxc-browser NaCl server + interprocess IPC
 │   ├── mykeepass-proxy/                 # [Desktop] Minimal standalone Native Messaging proxy binary

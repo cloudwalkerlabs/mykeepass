@@ -1,8 +1,8 @@
 # Compose and embedded Rust service migration
 
 Status: M0 contract/parity/budgets committed with measured headless evidence;
-native Iced baseline still open. M1 dispatcher foundation implemented; vault
-integration, native bridge and Compose screens remain outstanding.
+native Iced baseline still open. M1 portable dispatcher implemented and covered by executable fixtures; native
+bridge/Kotlin client and Compose screens remain outstanding.
 Decision: [ADR 0007](adr/0007-compose-multiplatform-and-embedded-json-rpc.md).
 
 ## Scope and sequencing
@@ -84,20 +84,27 @@ contract is reviewed/merged while M0's isolated native baseline is outstanding.
 M0 remains partially complete and M3 must not pass the performance gate without
 that baseline. M1 must execute the fixture scenarios, not merely validate JSON.
 
-**Scope:** proposed `crates/mykeepass-service`, existing core worker adapters,
+**Scope:** `crates/mykeepass-service`, existing core worker adapters,
 contract fixtures. No native exports or UI dependencies in portable crates.
 
-**Progress:** `mykeepass-service` now owns a transport-free runtime, bounded
-request/result lanes, strict v1 request DTOs, engine controls, queued cancellation,
-an already-locked barrier and bounded lifecycle events with reconciliation.
-Nine tests decode the shared request corpus, execute the unsupported-version and
-shutdown traces, and exercise invalid input, saturation, duplicate active IDs,
-cancellation, shutdown drain and event overflow. CI includes the service in the
-portable dependency boundary. No domain capabilities are advertised. This is
-the first M1 task, **not M1 acceptance**: authoritative vault worker integration,
-sessions/revisions and delivery revocation, save recovery/idempotency, scoped
-file/platform ownership, binary transfers and the remaining executable fixture
-scenarios are next. M2 remains blocked on the real M1 vault slice.
+**Progress:** M1 is implemented. The service owns the authoritative vault worker,
+explicit runtime, strict typed parsing, bounded control/normal/result/event lanes,
+scoped file grants/platform replies and bounded keyfile uploads. It implements
+create/unlock, metadata search/details, negotiated reveal, update/autosave/save,
+mutation status/idempotency, opaque sessions, revision checks and delivery-time
+revocation. Lock/shutdown await admitted persistence and injected cleanup, retain
+failed dirty saves for lock retry, and drop decrypted data before slow native
+cleanup. Rust-internal sync commits use that same writer and reject stale revisions.
+
+Twenty-five focused tests execute all 23 shared scenarios with explicit
+preconditions and symbolic-handle/counter bindings, plus bounds, cleanup/recovery,
+secret redaction, cursor pagination and real KDBX keyfile/create/unlock tests.
+The shared corpus now explicitly denies private-key export; imported unprotected
+password/private-key values also wipe in memory and cannot leak through search
+or details. CI enforces the service's portable boundary. M2 may begin; actual
+native file/cleanup adapters, generated bridge code and Kotlin behavior still
+require M2 evidence. Attachment purposes, clipboard and biometric DTOs are not
+advertised. M0's native baseline remains an independent prerequisite for M3.
 
 **Tasks:** implement typed parsing/validation, dispatch, opaque sessions, bounded
 request/result/event routing and explicit worker/runtime integration. Start with

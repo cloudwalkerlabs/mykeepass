@@ -107,3 +107,20 @@ messages/transfers and platform capabilities. JSON-RPC is not an isolation or
 authentication boundary. Native platform buffers also need an explicit lifetime
 review. See migration M0–M6 for verification gates, including iOS cross-process
 writer coordination and mobile credential-provider entry points.
+
+## M1 portable service secret boundary
+
+`mykeepass-service` remains pure Rust with zero native exports/desktop adapters.
+Owned JSON buffers, typed strings and result values wipe on drop; output uses
+bounded writers without plaintext reallocations. Parser/codec scratch and future
+managed client strings retain the ADR 0007 limitations. Correlation IDs are only
+trusted after envelope validation, and errors never contain input or OS text.
+
+Imported XML may omit `Protected` on a password or private-key value. KDBX
+`EntryValue::Plain` now uses `Zeroizing<String>` and redacts Debug while preserving
+its original XML protection flag and canonical merge encoding. V1 search does
+not match password/private-key values, details classifies passwords and passkey
+attributes as protected, and reveal rejects the passkey namespace. Passkey
+private keys stay Rust-owned regardless of the stored XML flag. The shared
+private-key denial scenario and real-engine regression tests enforce this.
+No unsafe, renderer, TLS, crypto or dependency-policy exception is introduced.
