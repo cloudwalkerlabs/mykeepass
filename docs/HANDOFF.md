@@ -102,9 +102,13 @@ config writes run there; recent-vault saves share the same ordered config owner.
 Views cache credential presence and generations reject stale modal, picker, test
 and sync-startup completions. Accepted global settings writes finish across lock;
 quit flushes pending config work, and errors remain visible for retry.
+Sync now schedules crypto, snapshots, backup/disk commits and revision checks
+through the same async vault worker; off-lock merge/comparison work has a bounded
+blocking queue. HTTP transport stays async, and concurrent edits/conflict retry
+semantics remain covered by memory and loopback tests.
 **The remaining desktop is not yet fully nonblocking:** queued mutation
-commands, startup loading, projections and sync CPU/disk work remain open
-findings. Prioritize migrating CRUD/sync onto the async service next.
+commands, startup loading and projections remain open findings. Prioritize
+migrating CRUD onto the async service next.
 Do not treat the earlier Phase 3 functional completion as responsiveness
 acceptance. See
 [ADR 0006](adr/0006-async-vault-service-and-worker-scheduling.md).

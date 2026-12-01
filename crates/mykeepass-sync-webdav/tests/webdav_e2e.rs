@@ -585,7 +585,7 @@ async fn e2e_concurrent_edits_real_http_412_retry_and_history_preservation()
         &client,
         "vault.kdbx",
         &mut session_a,
-        Some(backup_store.as_ref()),
+        Some(backup_store.clone()),
         SyncCycleOptions::default(),
     )
     .await?;
@@ -631,7 +631,7 @@ async fn e2e_concurrent_edits_real_http_412_retry_and_history_preservation()
         &client,
         "vault.kdbx",
         &mut session_a,
-        Some(backup_store.as_ref()),
+        Some(backup_store.clone()),
         SyncCycleOptions::default(),
     )
     .await?;
