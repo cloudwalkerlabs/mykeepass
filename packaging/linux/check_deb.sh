@@ -4,9 +4,6 @@
 #
 #   check_deb.sh PACKAGE
 #
-# Phase 3 will extend this script with an Xvfb GUI window, WM_CLASS, and
-# _NET_WM_ICON smoke test once the Iced desktop window is implemented.
-#
 # Needs root (apt). Meant for a throwaway container, as the Build workflow
 # runs it.
 set -eu
@@ -20,7 +17,7 @@ package=$(realpath "$1")
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 apt-get install -y -qq --no-install-recommends "$package" \
-  desktop-file-utils >/dev/null
+  desktop-file-utils dbus-x11 xauth x11-utils xvfb >/dev/null
 
 test -x /usr/bin/mykeepass
 test -x /usr/bin/mykeepass-proxy
@@ -36,5 +33,6 @@ test -s /usr/share/doc/mykeepass/THIRD_PARTY_LICENSES.html
 test -s /usr/share/doc/mykeepass/copyright
 mykeepass --version
 mykeepass-proxy --version
+"$(dirname "$0")/check_gui.sh" /usr/bin/mykeepass
 
 echo "check_deb.sh: $package installs and passes smoke checks"

@@ -1,32 +1,46 @@
-//! Desktop OS capability adapters implementing [`mykeepass_core`] traits.
+//! Desktop OS capability adapters implementing [`mykeepass_core`] traits and
+//! desktop shell services (Linux, macOS, Windows).
 //!
-//! Part of the Desktop Shell tier (Linux, macOS, Windows).
+//! Part of the Desktop Shell tier — never imported by Portable Core crates or
+//! `mykeepass-proxy`.
 
-use mykeepass_core::{BiometricGate, PlatformError};
+pub mod biometrics;
+pub mod clipboard;
+pub mod config;
+pub mod dialogs;
+pub mod keychain;
+pub mod tray;
+pub mod yubikey;
 
-/// Placeholder biometric gate until Phase 3 wires `LAContext`, Windows Hello,
-/// and Linux Secret Service / polkit.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct UnavailableBiometricGate;
-
-impl BiometricGate for UnavailableBiometricGate {
-    fn is_available(&self) -> bool {
-        false
-    }
-
-    fn verify(&self, _reason: &str) -> Result<(), PlatformError> {
-        Err(PlatformError::Unavailable(
-            "biometric unlock is not yet configured".to_owned(),
-        ))
-    }
-}
+pub use crate::biometrics::{
+    DesktopBiometricGate, MockBiometricGate, QuickUnlockManager, UnavailableBiometricGate,
+    UnsealedQuickCredentials,
+};
+pub use crate::clipboard::{
+    ArboardClipboard, ClipboardBackend, ClipboardManager, ClipboardTickOutcome, MemoryClipboard,
+};
+pub use crate::config::{
+    AppConfig, AppPaths, DEFAULT_AUTO_LOCK_MINUTES, DEFAULT_CLIPBOARD_CLEAR_SECONDS, IdleTracker,
+    MAX_RECENT_VAULTS, ThemePreference, WebDavAuthKind, WebDavSyncSettings, WebDavUploadMode,
+};
+pub use crate::dialogs::DesktopFileDialog;
+pub use crate::keychain::{
+    FileSecretStore, MemorySecretStore, OsKeychainSecretStore, build_secret_store,
+};
+pub use crate::tray::{
+    DecodedIcon, TRAY_ICON_PNG, TRAY_ICON_TEMPLATE_PNG, TrayAction, TrayController, TrayStatus,
+    WINDOW_ICON_PNG, decode_png_rgba, detect_system_dark_mode,
+};
+pub use crate::yubikey::YubiKeyChallengeResponse;
 
 #[cfg(test)]
 mod tests {
+    use mykeepass_core::{BiometricGate, PlatformError};
+
     use super::*;
 
     #[test]
-    fn placeholder_biometric_gate_reports_unavailable() {
+    fn unavailable_biometric_gate_reports_unavailable() {
         let gate = UnavailableBiometricGate;
         assert!(!gate.is_available());
         assert!(matches!(
