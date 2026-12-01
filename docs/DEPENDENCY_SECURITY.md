@@ -64,7 +64,12 @@ enabled (matching `cloudwalkerlabs/ferryapp`):
 - Drop and zeroize the decrypted vault immediately upon lock.
 - Clipboard auto-clear must verify that the clipboard still holds our copied
   secret before clearing it, and set OS concealed/transient hints where
-  supported.
+  supported. Clipboard IPC and expiry run on a dedicated worker; queued values
+  are `SecretString` and UI receipts contain metadata only. Session revocation
+  and ordered cleanup prevent late copies after lock/quit. Read/clear failures
+  retain ownership for retry. Failed writes retain up to eight possible
+  ownership hashes; further copies first resolve that uncertainty rather than
+  dropping a possibly owned secret.
 
 ## 4. Automated Audit & License Gates
 

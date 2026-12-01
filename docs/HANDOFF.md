@@ -91,10 +91,16 @@ Biometric enrollment/revocation now use explicit async commands with busy state,
 fresh keychain lookup and session cancellation. Pending prompts cannot write
 after lock; admitted keychain writes finish before lock/quit, and old-session
 completions cannot update the UI. Completion/failure refreshes cached status.
+Clipboard copy, ownership checks, clearing and autonomous expiry now run on one
+native worker. The UI caches countdown metadata and bounds outstanding requests.
+Lock/manual clear revoke late copies; lock/quit await cleanup while dropping
+decrypted vault data independently of clipboard IPC. Ownership survives clear
+failures for retry, and failed native writes retain bounded candidate hashes.
 **The remaining desktop is not yet fully nonblocking:** queued mutation
-commands, settings load/save, clipboard, projections and sync CPU/disk work
-remain open findings. Prioritize UI-07 and UI-08 and migrating CRUD/sync onto
-the async service next. Do not treat the earlier Phase 3 functional completion as responsiveness acceptance. See
+commands, settings load/save, projections and sync CPU/disk work remain open
+findings. Prioritize UI-08 and migrating CRUD/sync onto the async service next.
+Do not treat the earlier Phase 3 functional completion as responsiveness
+acceptance. See
 [ADR 0006](adr/0006-async-vault-service-and-worker-scheduling.md).
 
 1. **Follow `cloudwalkerlabs/ferryapp` conventions** for GitHub Actions CI

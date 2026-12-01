@@ -2089,3 +2089,467 @@ async fn quit_surfaces_admitted_keychain_failure_instead_of_exiting() -> TestRes
     assert!(control.backend.inner.get_secret(&control.key)?.is_some());
     Ok(())
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClipboardStep {
+    Read = 1,
+    Write = 2,
+    Clear = 3,
+}
+
+struct ControlledClipboard {
+    inner: MemoryClipboard,
+    pause: std::sync::atomic::AtomicU8,
+    entered: tokio::sync::mpsc::UnboundedSender<(ClipboardStep, std::thread::ThreadId)>,
+    release: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    threads: std::sync::Mutex<Vec<std::thread::ThreadId>>,
+    writes: std::sync::atomic::AtomicUsize,
+    clears: std::sync::atomic::AtomicUsize,
+    fail_read: std::sync::atomic::AtomicBool,
+    fail_write: std::sync::atomic::AtomicBool,
+    fail_clear: std::sync::atomic::AtomicBool,
+    write_before_error: std::sync::atomic::AtomicBool,
+}
+
+impl ControlledClipboard {
+    fn step(&self, step: ClipboardStep) -> Result<(), mykeepass_core::PlatformError> {
+        use mykeepass_core::PlatformError;
+        self.threads
+            .lock()
+            .map_err(|e| PlatformError::Backend(e.to_string()))?
+            .push(std::thread::current().id());
+        if self.pause.load(std::sync::atomic::Ordering::SeqCst) != step as u8 {
+            return Ok(());
+        }
+        if let Some(wait) = self
+            .release
+            .lock()
+            .map_err(|e| PlatformError::Backend(e.to_string()))?
+            .take()
+        {
+            self.entered
+                .send((step, std::thread::current().id()))
+                .map_err(|e| PlatformError::Backend(e.to_string()))?;
+            wait.recv_timeout(Duration::from_secs(5))
+                .map_err(|e| PlatformError::Backend(e.to_string()))?;
+        }
+        Ok(())
+    }
+}
+
+impl mykeepass_platform_desktop::ClipboardBackend for ControlledClipboard {
+    fn get_text(
+        &self,
+    ) -> Result<Option<zeroize::Zeroizing<String>>, mykeepass_core::PlatformError> {
+        self.step(ClipboardStep::Read)?;
+        if self.fail_read.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(mykeepass_core::PlatformError::Backend(
+                "controlled clipboard read failure".into(),
+            ));
+        }
+        self.inner.get_text()
+    }
+    fn set_text(&self, text: &str) -> Result<(), mykeepass_core::PlatformError> {
+        use std::sync::atomic::Ordering;
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        self.step(ClipboardStep::Write)?;
+        if self.fail_write.load(Ordering::SeqCst) {
+            if self.write_before_error.load(Ordering::SeqCst) {
+                self.inner.set_text(text)?;
+            }
+            return Err(mykeepass_core::PlatformError::Backend(
+                "controlled clipboard write failure".into(),
+            ));
+        }
+        self.inner.set_text(text)
+    }
+    fn clear(&self) -> Result<(), mykeepass_core::PlatformError> {
+        self.clears
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.step(ClipboardStep::Clear)?;
+        if self.fail_clear.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(mykeepass_core::PlatformError::Backend(
+                "controlled clipboard clear failure".into(),
+            ));
+        }
+        self.inner.clear()
+    }
+}
+
+struct ClipboardControl {
+    backend: Arc<ControlledClipboard>,
+    started: tokio::sync::mpsc::UnboundedReceiver<(ClipboardStep, std::thread::ThreadId)>,
+    release: std::sync::mpsc::Sender<()>,
+}
+
+impl ClipboardControl {
+    fn new(gui: &mut Gui) -> Self {
+        let control = Self::isolated();
+        gui.app.clipboard = mykeepass_app::ClipboardState::new(control.backend.clone());
+        control
+    }
+    fn isolated() -> Self {
+        let (entered, started) = tokio::sync::mpsc::unbounded_channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let backend = Arc::new(ControlledClipboard {
+            inner: MemoryClipboard::default(),
+            pause: 0.into(),
+            entered,
+            release: std::sync::Mutex::new(Some(wait)),
+            threads: std::sync::Mutex::new(Vec::new()),
+            writes: 0.into(),
+            clears: 0.into(),
+            fail_read: false.into(),
+            fail_write: false.into(),
+            fail_clear: false.into(),
+            write_before_error: false.into(),
+        });
+        Self {
+            backend,
+            started,
+            release,
+        }
+    }
+    fn pause_at(&self, step: ClipboardStep) {
+        self.backend
+            .pause
+            .store(step as u8, std::sync::atomic::Ordering::SeqCst);
+    }
+    async fn wait(&mut self, expected: ClipboardStep) -> TestResult {
+        let (step, thread) = tokio::time::timeout(Duration::from_secs(5), self.started.recv())
+            .await?
+            .ok_or("clipboard worker did not start")?;
+        assert_eq!(step, expected);
+        assert_ne!(thread, std::thread::current().id());
+        Ok(())
+    }
+}
+
+async fn all_outputs(task: iced::Task<Message>) -> TestResult<Vec<Message>> {
+    let mut stream = task::into_stream(task).ok_or("missing task")?;
+    tokio::time::timeout(Duration::from_secs(5), async move {
+        let mut messages = Vec::new();
+        while let Some(action) = stream.next().await {
+            let Action::Output(message) = action else {
+                return Err("unexpected task action".into());
+            };
+            messages.push(message);
+        }
+        Ok(messages)
+    })
+    .await?
+}
+
+fn clipboard_entry(gui: &mut Gui) -> TestResult {
+    gui.create("Clipboard isolation")?;
+    gui.add_entry("Entry", "clipboard-user")?;
+    gui.send(Message::StartEditEntry);
+    gui.send(Message::DraftPasswordChanged(
+        "clipboard-test-secret".into(),
+    ));
+    gui.send(Message::SaveEntryDraft);
+    Ok(())
+}
+
+#[tokio::test]
+async fn clipboard_copy_keeps_ui_responsive_and_lock_clears_late_native_write() -> TestResult {
+    use mykeepass_platform_desktop::ClipboardBackend as _;
+    use std::sync::atomic::Ordering;
+    let mut gui = Gui::new()?;
+    clipboard_entry(&mut gui)?;
+    let mut control = ClipboardControl::new(&mut gui);
+    control.pause_at(ClipboardStep::Write);
+    let copy = gui.app.update(Message::CopyPassword);
+    let copying = tokio::spawn(async move { next_output(copy).await.map_err(|e| e.to_string()) });
+    control.wait(ClipboardStep::Write).await?;
+    let now = gui.app.now + Duration::from_secs(1);
+    gui.send(Message::Tick(now));
+    assert_eq!(gui.app.now, now);
+    let _ = gui.simulator((1240.0, 1000.0));
+    assert!(task::into_stream(gui.app.update(Message::CopyPassword)).is_none());
+    let lock = gui.app.update(Message::LockVault);
+    assert!(!gui.app.is_unlocked());
+    let locking = tokio::spawn(async move { all_outputs(lock).await.map_err(|e| e.to_string()) });
+    tokio::task::yield_now().await;
+    assert!(!locking.is_finished());
+    control.release.send(())?;
+    gui.send(copying.await??);
+    for message in locking.await?? {
+        gui.send(message);
+    }
+    assert!(!gui.app.is_unlocked());
+    assert!(control.backend.inner.get_text()?.is_none());
+    assert_eq!(control.backend.writes.load(Ordering::SeqCst), 1);
+    assert!(gui.app.clipboard.active_countdown(Instant::now()).is_none());
+    let threads = control.backend.threads.lock().map_err(|e| e.to_string())?;
+    assert!(threads.len() >= 3);
+    assert!(threads.iter().all(|thread| *thread == threads[0]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn clipboard_manual_clear_cancels_an_unpolled_copy_and_allows_retry() -> TestResult {
+    use mykeepass_platform_desktop::ClipboardBackend as _;
+    use std::sync::atomic::Ordering;
+    let mut gui = Gui::new()?;
+    clipboard_entry(&mut gui)?;
+    let control = ClipboardControl::new(&mut gui);
+    let copy = gui.app.update(Message::CopyPassword);
+    gui.send(Message::ClearClipboardNow);
+    let notice = gui.app.notice.as_ref().map(|n| n.text.clone());
+    let completion = next_output(copy).await?;
+    gui.send(completion);
+    assert_eq!(control.backend.writes.load(Ordering::SeqCst), 0);
+    assert!(control.backend.inner.get_text()?.is_none());
+    assert_eq!(gui.app.notice.as_ref().map(|n| n.text.clone()), notice);
+    gui.send(Message::CopyUsername);
+    assert_eq!(
+        control
+            .backend
+            .inner
+            .get_text()?
+            .as_deref()
+            .map(String::as_str),
+        Some("clipboard-user")
+    );
+    gui.send(Message::ClearClipboardNow);
+    assert!(control.backend.inner.get_text()?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn clipboard_ownership_read_keeps_ui_responsive_and_preserves_user_content() -> TestResult {
+    use mykeepass_platform_desktop::ClipboardBackend as _;
+    use std::sync::atomic::Ordering;
+    let mut gui = Gui::new()?;
+    clipboard_entry(&mut gui)?;
+    let mut control = ClipboardControl::new(&mut gui);
+    gui.send(Message::CopyPassword);
+    control.backend.inner.set_text("unrelated user notes")?;
+    control.pause_at(ClipboardStep::Read);
+    let clear = gui.app.update(Message::ClearClipboardNow);
+    let clearing = tokio::spawn(async move { next_output(clear).await.map_err(|e| e.to_string()) });
+    control.wait(ClipboardStep::Read).await?;
+    let now = gui.app.now + Duration::from_secs(1);
+    gui.send(Message::Tick(now));
+    assert_eq!(gui.app.now, now);
+    let _ = gui.simulator((1240.0, 1000.0));
+    control.release.send(())?;
+    gui.send(clearing.await??);
+    assert_eq!(
+        control
+            .backend
+            .inner
+            .get_text()?
+            .as_deref()
+            .map(String::as_str),
+        Some("unrelated user notes")
+    );
+    assert_eq!(control.backend.clears.load(Ordering::SeqCst), 0);
+    assert!(gui.app.clipboard.active_countdown(Instant::now()).is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn clipboard_cleanup_wait_does_not_keep_the_vault_decrypted() -> TestResult {
+    use mykeepass_platform_desktop::ClipboardBackend as _;
+    let mut gui = Gui::new()?;
+    clipboard_entry(&mut gui)?;
+    let mut control = ClipboardControl::new(&mut gui);
+    gui.send(Message::CopyPassword);
+    control.pause_at(ClipboardStep::Read);
+    let lock = gui.app.update(Message::LockVault);
+    let locking = tokio::spawn(async move { all_outputs(lock).await.map_err(|e| e.to_string()) });
+    control.wait(ClipboardStep::Read).await?;
+    assert!(!gui.app.vault.lock().await.is_unlocked());
+    assert!(!locking.is_finished());
+    let now = gui.app.now + Duration::from_secs(1);
+    gui.send(Message::Tick(now));
+    assert_eq!(gui.app.now, now);
+    control.release.send(())?;
+    for message in locking.await?? {
+        gui.send(message);
+    }
+    assert!(control.backend.inner.get_text()?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn clipboard_copy_completion_from_an_old_session_cannot_restore_countdown_or_notice()
+-> TestResult {
+    use mykeepass_platform_desktop::ClipboardBackend as _;
+    let mut gui = Gui::new()?;
+    clipboard_entry(&mut gui)?;
+    let control = ClipboardControl::new(&mut gui);
+    let copy = gui.app.update(Message::CopyPassword);
+    let delayed = next_output(copy).await?;
+    gui.send(Message::LockVault);
+    gui.unlock(PASSWORD)?;
+    let notice = gui.app.notice.as_ref().map(|n| n.text.clone());
+    gui.send(delayed);
+    assert_eq!(gui.app.notice.as_ref().map(|n| n.text.clone()), notice);
+    assert!(gui.app.clipboard.active_countdown(Instant::now()).is_none());
+    assert!(control.backend.inner.get_text()?.is_none());
+    gui.send(Message::CopyPassword);
+    assert_eq!(
+        control
+            .backend
+            .inner
+            .get_text()?
+            .as_deref()
+            .map(String::as_str),
+        Some("clipboard-test-secret")
+    );
+    gui.send(Message::ClearClipboardNow);
+    Ok(())
+}
+
+#[tokio::test]
+async fn clipboard_expiry_runs_without_ui_ticks_and_metadata_never_contains_contents() -> TestResult
+{
+    use mykeepass_platform_desktop::{
+        ClipboardBackend as _, ClipboardEvent, ClipboardOutcome, ClipboardService,
+        ClipboardSession, ClipboardTickOutcome,
+    };
+    let control = ClipboardControl::isolated();
+    let service = ClipboardService::new(control.backend.clone());
+    let mut updates = service.subscribe();
+    let copied = service
+        .copy(
+            ClipboardSession::default(),
+            "Password".into(),
+            secrecy::SecretString::from("expires-without-ui-ticks"),
+            Some(Duration::ZERO),
+        )
+        .await?;
+    assert!(!format!("{copied:?}").contains("expires-without-ui-ticks"));
+    let expired = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let update = updates.borrow_and_update().clone();
+            if update.sequence > copied.sequence && update.event == ClipboardEvent::Expiry {
+                break Ok::<_, Box<dyn Error>>(update);
+            }
+            updates.changed().await?;
+        }
+    })
+    .await??;
+    assert!(matches!(
+        expired.result,
+        Ok(ClipboardOutcome::Clear(ClipboardTickOutcome::Cleared))
+    ));
+    assert!(!expired.snapshot.has_pending);
+    assert!(control.backend.inner.get_text()?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn clipboard_clear_failures_preserve_ownership_and_prevent_quit_until_retry() -> TestResult {
+    use mykeepass_platform_desktop::ClipboardBackend as _;
+    use std::sync::atomic::Ordering;
+    for failure in [ClipboardStep::Read, ClipboardStep::Clear] {
+        let mut gui = Gui::new()?;
+        clipboard_entry(&mut gui)?;
+        let control = ClipboardControl::new(&mut gui);
+        gui.send(Message::CopyPassword);
+        if failure == ClipboardStep::Read {
+            control.backend.fail_read.store(true, Ordering::SeqCst);
+        } else {
+            control.backend.fail_clear.store(true, Ordering::SeqCst);
+        }
+        // Gui::send fails if shutdown emits Exit instead of reporting failure.
+        gui.send(Message::Quit);
+        assert!(!gui.app.is_unlocked());
+        assert!(
+            gui.app
+                .notice
+                .as_ref()
+                .is_some_and(|n| n.text.contains("controlled clipboard"))
+        );
+        assert!(gui.app.clipboard.active_countdown(Instant::now()).is_some());
+        control.backend.fail_read.store(false, Ordering::SeqCst);
+        control.backend.fail_clear.store(false, Ordering::SeqCst);
+        gui.send(Message::ClearClipboardNow);
+        assert!(control.backend.inner.get_text()?.is_none());
+        let mut exit = task::into_stream(gui.app.update(Message::Quit)).ok_or("missing exit")?;
+        assert!(matches!(exit.next().await, Some(Action::Exit)));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn clipboard_failed_writes_track_both_possible_values_and_retry_clear() -> TestResult {
+    use mykeepass_platform_desktop::{ClipboardBackend as _, ClipboardService, ClipboardSession};
+    use std::sync::atomic::Ordering;
+    for write_before_error in [false, true] {
+        let control = ClipboardControl::isolated();
+        let service = ClipboardService::new(control.backend.clone());
+        let session = ClipboardSession::default();
+        service
+            .copy(
+                session.clone(),
+                "Password".into(),
+                secrecy::SecretString::from("previous-value"),
+                None,
+            )
+            .await?;
+        control.backend.fail_read.store(true, Ordering::SeqCst);
+        control.backend.fail_write.store(true, Ordering::SeqCst);
+        control
+            .backend
+            .write_before_error
+            .store(write_before_error, Ordering::SeqCst);
+        let failed = service
+            .copy(
+                session,
+                "Password".into(),
+                secrecy::SecretString::from("attempted-value"),
+                None,
+            )
+            .await?;
+        assert!(failed.result.is_err());
+        assert!(failed.snapshot.has_pending);
+        let failed_clear = service.clear().await?;
+        assert!(failed_clear.result.is_err());
+        assert!(failed_clear.snapshot.has_pending);
+        control.backend.fail_read.store(false, Ordering::SeqCst);
+        let cleared = service.clear().await?;
+        assert!(cleared.result.is_ok());
+        assert!(!cleared.snapshot.has_pending);
+        assert!(control.backend.inner.get_text()?.is_none());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn clipboard_quit_waits_for_native_clear_before_exit_and_ignores_late_copy_receipt()
+-> TestResult {
+    use mykeepass_platform_desktop::ClipboardBackend as _;
+    let mut gui = Gui::new()?;
+    clipboard_entry(&mut gui)?;
+    let mut control = ClipboardControl::new(&mut gui);
+    let copy = gui.app.update(Message::CopyPassword);
+    let delayed = next_output(copy).await?;
+    control.pause_at(ClipboardStep::Clear);
+    let quit = gui.app.update(Message::Quit);
+    let quitting = tokio::spawn(async move { all_outputs(quit).await.map_err(|e| e.to_string()) });
+    control.wait(ClipboardStep::Clear).await?;
+    assert!(!gui.app.vault.lock().await.is_unlocked());
+    assert!(!quitting.is_finished());
+    control.release.send(())?;
+    let mut exited = false;
+    for message in quitting.await?? {
+        if let Some(mut effects) = task::into_stream(gui.app.update(message)) {
+            while let Some(effect) = effects.next().await {
+                assert!(matches!(effect, Action::Exit));
+                exited = true;
+            }
+        }
+    }
+    assert!(exited);
+    assert!(control.backend.inner.get_text()?.is_none());
+    let notice = gui.app.notice.as_ref().map(|n| n.text.clone());
+    gui.send(delayed);
+    assert_eq!(gui.app.notice.as_ref().map(|n| n.text.clone()), notice);
+    assert!(gui.app.clipboard.active_countdown(Instant::now()).is_none());
+    Ok(())
+}

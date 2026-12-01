@@ -17,7 +17,7 @@ use mykeepass_kdbx::{
     FIELD_TITLE, FIELD_URL, FIELD_USERNAME, FormatVersion, Group,
 };
 use mykeepass_platform_desktop::{
-    AppConfig, AppPaths, ClipboardBackend, ClipboardManager, ClipboardTickOutcome,
+    AppConfig, AppPaths, ClipboardBackend, ClipboardOutcome, ClipboardTickOutcome, ClipboardUpdate,
     DesktopBiometricGate, DesktopFileDialog, FileAccess, FileService, IdleTracker, LocalFiles,
     QuickUnlockChange, QuickUnlockEnrollment, QuickUnlockManager, QuickUnlockStatus,
     ThemePreference, TrayAction, TrayController, TrayStatus, WebDavAuthKind, WebDavUploadMode,
@@ -31,9 +31,8 @@ use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::cli::LaunchOptions;
-use crate::file_job::{
-    FileJobKind, FileJobOutcome, FileJobToken, FileJobs, signal_completion, wait_for_file_job,
-};
+use crate::clipboard_state::{ClipboardAction, ClipboardState};
+use crate::file_job::{FileJobKind, FileJobOutcome, FileJobToken, FileJobs, signal_completion};
 
 /// Injected runtime dependencies so tests can substitute hermetic mocks while
 /// production uses native desktop adapters.
@@ -695,7 +694,7 @@ pub enum Message {
     /// Finish accepted writes and lock before exiting.
     Quit,
     /// The shared vault was locked after waiting for persistence or sync.
-    VaultLockCompleted(Result<(), String>),
+    VaultLockCompleted(Result<(), String>, Option<ClipboardUpdate>),
 
     // --- Password / Passphrase Generator modal ---
     /// Open the Password Generator modal.
@@ -789,6 +788,8 @@ pub enum Message {
     // --- Clipboard, timers, keyboard, tray ---
     /// Immediately clear the clipboard if it still holds our copied secret.
     ClearClipboardNow,
+    /// Native clipboard worker completed with metadata only.
+    ClipboardCompleted(u64, Result<ClipboardUpdate, String>),
     /// Dismiss active transient notification.
     DismissNotice,
     /// Periodic 1-second timer tick (clipboard countdown, idle auto-lock, tray & sync polling).
@@ -819,7 +820,7 @@ pub struct MyKeePassApp {
     /// Latest observed [`SyncSnapshot`] from the background orchestrator.
     pub sync_snapshot: SyncSnapshot,
     /// Timed clipboard auto-clear controller.
-    pub clipboard: ClipboardManager,
+    pub clipboard: ClipboardState,
     /// Idle auto-lock tracker.
     pub idle_tracker: IdleTracker,
     /// Optional system tray controller.
@@ -917,7 +918,7 @@ impl MyKeePassApp {
             files: FileService::new(deps.file_access),
             sync_handle: None,
             sync_snapshot: SyncSnapshot::default(),
-            clipboard: ClipboardManager::new(deps.clipboard_backend),
+            clipboard: ClipboardState::new(deps.clipboard_backend),
             idle_tracker,
             tray: deps.tray,
             use_fast_test_kdf: deps.use_fast_test_kdf,
@@ -1128,7 +1129,8 @@ impl MyKeePassApp {
             message,
             Message::Tick(_)
                 | Message::SyncNowCompleted(_)
-                | Message::VaultLockCompleted(_)
+                | Message::VaultLockCompleted(_, _)
+                | Message::ClipboardCompleted(_, _)
                 | Message::VaultSaveCompleted(_, _)
                 | Message::QuickUnlockStatusCompleted(_, _)
                 | Message::QuickUnlockChangeCompleted(_, _)
@@ -1500,7 +1502,7 @@ impl MyKeePassApp {
                     .and_then(|s| s.selected_entry.as_ref())
                     .map(|e| e.username.clone())
                 {
-                    self.copy_plain_to_clipboard("Username", &u);
+                    return self.copy_plain_to_clipboard("Username", u);
                 }
                 Task::none()
             }
@@ -1511,7 +1513,7 @@ impl MyKeePassApp {
                     .and_then(|s| s.selected_entry.as_ref())
                     .map(|e| e.password.clone())
                 {
-                    self.copy_secret_to_clipboard("Password", &pw);
+                    return self.copy_secret_to_clipboard("Password", pw);
                 }
                 Task::none()
             }
@@ -1522,7 +1524,7 @@ impl MyKeePassApp {
                     .and_then(|s| s.selected_entry.as_ref())
                     .map(|e| e.url.clone())
                 {
-                    self.copy_plain_to_clipboard("URL", &url);
+                    return self.copy_plain_to_clipboard("URL", url);
                 }
                 Task::none()
             }
@@ -1534,11 +1536,7 @@ impl MyKeePassApp {
                     .and_then(|e| e.custom_fields.iter().find(|f| f.key == key))
                     .cloned()
                 {
-                    if field.protected {
-                        self.copy_secret_to_clipboard(field.key, &field.value);
-                    } else {
-                        self.copy_plain_to_clipboard(field.key, field.value.expose_secret());
-                    }
+                    return self.copy_secret_to_clipboard(field.key, field.value);
                 }
                 Task::none()
             }
@@ -1631,7 +1629,10 @@ impl MyKeePassApp {
                     iced::exit()
                 }
             }
-            Message::VaultLockCompleted(result) => {
+            Message::VaultLockCompleted(result, clipboard) => {
+                if let Some(update) = clipboard {
+                    self.clipboard.apply_update(&update);
+                }
                 self.vault_lock_pending = false;
                 if let Err(err) = result {
                     self.quit_requested = false;
@@ -1722,7 +1723,7 @@ impl MyKeePassApp {
             Message::GeneratorCopy => {
                 if let Some(generated) = &self.generator.preview {
                     let secret = generated.secret.clone();
-                    self.copy_secret_to_clipboard("Generated password", &secret);
+                    return self.copy_secret_to_clipboard("Generated password", secret);
                 }
                 Task::none()
             }
@@ -1850,9 +1851,9 @@ impl MyKeePassApp {
             }
 
             // --- Clipboard, timers, keyboard ---
-            Message::ClearClipboardNow => {
-                let _ = self.clipboard.clear_if_owned();
-                self.set_notice(NoticeLevel::Info, "Clipboard cleared");
+            Message::ClearClipboardNow => self.clear_clipboard(),
+            Message::ClipboardCompleted(id, result) => {
+                self.complete_clipboard(id, result);
                 Task::none()
             }
             Message::DismissNotice => {
@@ -1961,6 +1962,7 @@ impl MyKeePassApp {
             }
         };
         self.vault = opened.vault;
+        self.clipboard.new_session();
         let _ = self.quick_unlock_changes.invalidate();
         self.file_jobs.invalidate();
         self.quick_unlock_status.invalidate();
@@ -2016,6 +2018,7 @@ impl MyKeePassApp {
         if self.vault_lock_pending {
             return Task::none();
         }
+        let (clipboard_task, clipboard_finished) = self.clipboard.clear(true);
         self.save_operation = None;
         let save_finished = self.save_finished.take();
         let enrollment_finished = self.quick_unlock_changes.invalidate();
@@ -2025,6 +2028,7 @@ impl MyKeePassApp {
         let lock_task = if save_finished.is_none()
             && file_finished.is_none()
             && enrollment_finished.is_none()
+            && clipboard_finished.is_none()
             && !save_pending
             && let Ok(mut guard) = self.vault.try_lock()
         {
@@ -2032,52 +2036,18 @@ impl MyKeePassApp {
             Task::none()
         } else {
             self.vault_lock_pending = true;
-            let worker = VaultWorker::new(Arc::clone(&self.vault));
-            Task::perform(
-                async move {
-                    let previous_save = if let Some(mut finished) = save_finished {
-                        let _ = finished.wait_for(Option::is_some).await;
-                        finished.borrow().clone().unwrap_or_else(|| {
-                            Err("Save task ended before returning a result".into())
-                        })
-                    } else {
-                        Ok(())
-                    };
-                    let previous_file = if let Some(barrier) = file_finished {
-                        wait_for_file_job(barrier).await
-                    } else {
-                        Ok(())
-                    };
-                    let previous_enrollment = if let Some(barrier) = enrollment_finished {
-                        crate::quick_unlock_change::wait_for_change(barrier).await
-                    } else {
-                        Ok(())
-                    };
-                    worker
-                        .run(move |vault| {
-                            let result = if save_pending {
-                                let upgraded = if upgrade_pending {
-                                    vault.upgrade_to_v4_1()
-                                } else {
-                                    Ok(())
-                                };
-                                upgraded
-                                    .and_then(|()| vault.save())
-                                    .map_err(|e| e.to_string())
-                            } else {
-                                previous_save
-                            };
-                            let result = result.and(previous_file);
-                            let result = result.and(previous_enrollment);
-                            vault.lock();
-                            Ok(result)
-                        })
-                        .await
-                        .map_err(|e| e.to_string())
-                        .and_then(std::convert::identity)
-                },
-                Message::VaultLockCompleted,
-            )
+            let request = crate::vault_job::LockRequest {
+                vault: Arc::clone(&self.vault),
+                save_finished,
+                file_finished,
+                enrollment_finished,
+                clipboard_finished,
+                save_pending,
+                upgrade_pending,
+            };
+            Task::perform(request.run(), |(result, clipboard)| {
+                Message::VaultLockCompleted(result, clipboard)
+            })
         };
         if let Some(old_handle) = self.sync_handle.take()
             && let Ok(rt) = tokio::runtime::Handle::try_current()
@@ -2093,7 +2063,6 @@ impl MyKeePassApp {
             status: mykeepass_sync::SyncStatus::PausedLocked,
             ..SyncSnapshot::default()
         };
-        let _ = self.clipboard.clear_if_owned();
         self.clear_workspace();
         if let Some(msg) = reason {
             self.set_notice(NoticeLevel::Warning, msg);
@@ -2101,7 +2070,11 @@ impl MyKeePassApp {
             self.set_notice(NoticeLevel::Info, "Vault locked");
         }
         self.update_tray_status();
-        lock_task
+        if let Some(task) = clipboard_task {
+            Task::batch([lock_task, task])
+        } else {
+            lock_task
+        }
     }
 
     fn clear_workspace(&mut self) {
@@ -3039,29 +3012,72 @@ impl MyKeePassApp {
     // Clipboard, Tick, Keyboard, Tray, Snapshot Refresh
     // -------------------------------------------------------------------------
 
-    fn copy_secret_to_clipboard(&mut self, label: impl Into<String>, secret: &SecretString) {
-        let label_str = label.into();
+    fn copy_secret_to_clipboard(
+        &mut self,
+        label: impl Into<String>,
+        secret: SecretString,
+    ) -> Task<Message> {
+        self.copy_to_clipboard(label.into(), secret)
+    }
+
+    fn copy_plain_to_clipboard(&mut self, label: impl Into<String>, text: String) -> Task<Message> {
+        self.copy_to_clipboard(label.into(), SecretString::from(text))
+    }
+
+    fn copy_to_clipboard(&mut self, label: String, value: SecretString) -> Task<Message> {
+        if self.vault_lock_pending || self.quit_requested {
+            return Task::none();
+        }
         let ttl = self.config.clipboard_clear_duration();
-        match self
-            .clipboard
-            .copy_secret(&label_str, secret, ttl, self.now)
-        {
-            Ok(()) => {
-                let suffix = ttl.map_or_else(String::new, |d| {
-                    format!(" (auto-clears in {}s)", d.as_secs())
-                });
-                self.set_notice(NoticeLevel::Info, format!("Copied {label_str}{suffix}"));
-            }
-            Err(err) => self.set_notice(NoticeLevel::Error, err.to_string()),
+        if let Some(task) = self.clipboard.copy(label, value, ttl) {
+            task
+        } else {
+            self.set_notice(NoticeLevel::Info, "Clipboard is busy; try again");
+            Task::none()
         }
     }
 
-    fn copy_plain_to_clipboard(&mut self, label: impl Into<String>, text: &str) {
-        let label_str = label.into();
-        let ttl = self.config.clipboard_clear_duration();
-        match self.clipboard.copy_plain(&label_str, text, ttl, self.now) {
-            Ok(()) => self.set_notice(NoticeLevel::Info, format!("Copied {label_str}")),
-            Err(err) => self.set_notice(NoticeLevel::Error, err.to_string()),
+    fn clear_clipboard(&mut self) -> Task<Message> {
+        if self.vault_lock_pending || self.quit_requested {
+            return Task::none();
+        }
+        let (task, completion) = self.clipboard.clear(false);
+        if completion.is_none() {
+            self.set_notice(NoticeLevel::Info, "No copied clipboard text to clear");
+        }
+        task.unwrap_or_else(Task::none)
+    }
+
+    fn complete_clipboard(&mut self, id: u64, result: Result<ClipboardUpdate, String>) {
+        let Some((action, result)) = self.clipboard.complete(id, result) else {
+            return;
+        };
+        if matches!(action, ClipboardAction::LockClear) {
+            return;
+        }
+        match result {
+            Ok(ClipboardOutcome::Copied) => {
+                if let ClipboardAction::Copy { label, ttl } = action {
+                    let suffix = ttl.map_or_else(String::new, |duration| {
+                        format!(" (auto-clears in {}s)", duration.as_secs())
+                    });
+                    self.set_notice(NoticeLevel::Info, format!("Copied {label}{suffix}"));
+                }
+            }
+            Ok(ClipboardOutcome::Clear(ClipboardTickOutcome::Cleared)) => {
+                self.set_notice(NoticeLevel::Info, "Clipboard cleared");
+            }
+            Ok(ClipboardOutcome::Clear(ClipboardTickOutcome::SkippedUserModified)) => {
+                self.set_notice(NoticeLevel::Info, "Clipboard changed; left it untouched");
+            }
+            Ok(ClipboardOutcome::Clear(ClipboardTickOutcome::NoAction)) => {
+                self.set_notice(NoticeLevel::Info, "No copied clipboard text to clear");
+            }
+            Ok(ClipboardOutcome::Cancelled) => {}
+            Err(error) => self.set_notice(
+                NoticeLevel::Error,
+                format!("Clipboard operation failed: {error}"),
+            ),
         }
     }
 
@@ -3078,9 +3094,17 @@ impl MyKeePassApp {
             self.notice = None;
         }
 
-        // 2. Timed clipboard auto-clear (verifies content match before clearing).
-        if let Ok(ClipboardTickOutcome::Cleared) = self.clipboard.tick(now) {
-            self.set_notice(NoticeLevel::Info, "Clipboard auto-cleared");
+        // 2. Read worker metadata only. Expiry and ownership checks run even
+        // when the UI is not processing ticks.
+        match self.clipboard.poll() {
+            Some(Ok(ClipboardOutcome::Clear(ClipboardTickOutcome::Cleared))) => {
+                self.set_notice(NoticeLevel::Info, "Clipboard auto-cleared");
+            }
+            Some(Err(error)) => self.set_notice(
+                NoticeLevel::Error,
+                format!("Clipboard auto-clear failed: {error}"),
+            ),
+            _ => {}
         }
 
         // 3. Idle auto-lock.

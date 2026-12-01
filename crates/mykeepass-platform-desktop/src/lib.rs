@@ -18,7 +18,9 @@ pub use crate::biometrics::{
     UnsealedQuickCredentials,
 };
 pub use crate::clipboard::{
-    ArboardClipboard, ClipboardBackend, ClipboardManager, ClipboardTickOutcome, MemoryClipboard,
+    ArboardClipboard, ClipboardBackend, ClipboardEvent, ClipboardManager, ClipboardOutcome,
+    ClipboardService, ClipboardSession, ClipboardSnapshot, ClipboardTickOutcome, ClipboardUpdate,
+    MemoryClipboard,
 };
 pub use crate::config::{
     AppConfig, AppPaths, DEFAULT_AUTO_LOCK_MINUTES, DEFAULT_CLIPBOARD_CLEAR_SECONDS, IdleTracker,

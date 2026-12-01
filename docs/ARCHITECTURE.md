@@ -78,6 +78,27 @@ even if its form/session is later invalidated; stale completion cannot replace
 newer form input. Async native pickers are retained, with directory metadata
 checks moved onto workers. See UI-05 in the blocking-work audit.
 
+The async `ClipboardService` uses a dedicated thread for native handle creation,
+all clipboard IPC and handle destruction. It serializes a bounded command queue
+and owns the expiry timer, so clearing does not depend on UI ticks. UI state
+allows one outstanding copy and one clear and renders only cached metadata.
+Queued values use `SecretString`; native reads and ownership hashes zeroize.
+
+Lock/manual clear revoke copy sessions before dispatching cleanup. Unpolled or
+queued copies from those sessions cannot write; an already-running native copy
+is followed by ownership-checked clearing on the same worker. Generation and
+worker sequence checks reject stale UI receipts. Lock drops decrypted vault
+data after its persistence/commit barriers, then awaits clipboard cleanup before
+reporting full completion or quitting. A slow native clipboard call can delay
+cleanup without retaining the decrypted vault or blocking UI/executor threads.
+
+Failed reads/clears retain ownership and are retried by the worker. A failed
+native write may have changed the clipboard, so the manager retains previous
+and attempted ownership hashes (at most eight) until a successful copy or
+verified clear resolves them. At the cap it must resolve ownership before
+attempting another write. Content comparisons remain constant-time, and
+unrelated user contents are preserved. See UI-07 in the blocking-work audit.
+
 UI surfaces use borders without blurred shadows for tiny-skia redraws.
 The [desktop blocking-work audit](UI_BLOCKING_AUDIT.md) records unresolved
 mutation, platform, projection and sync executor paths. Sync still invokes

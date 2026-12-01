@@ -4,6 +4,7 @@
 //! so headless `iced_test` E2E tests can drive the real UI directly.
 
 pub mod cli;
+mod clipboard_state;
 mod file_job;
 mod quick_unlock_change;
 mod quick_unlock_status;
@@ -18,6 +19,7 @@ use mykeepass_core::APP_ID;
 use mykeepass_platform_desktop::{WINDOW_ICON_PNG, decode_png_rgba};
 
 pub use crate::cli::{CliCommand, LaunchOptions, VERSION, help_text, parse_args};
+pub use crate::clipboard_state::ClipboardState;
 pub use crate::file_job::{FileJobOutcome, FileJobToken};
 pub use crate::state::{
     ActiveModal, AppDependencies, EntryDetailView, EntryDraft, EntryFilter, GeneratorMode,
