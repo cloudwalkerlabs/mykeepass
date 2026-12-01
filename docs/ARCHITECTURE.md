@@ -165,6 +165,11 @@ lock barriers and secret delivery rules apply across the transport. The iOS app
 and credential extension embed independent engines and require cross-process
 storage coordination. See ADR 0007 for the contract and security decisions;
 proposed service/bridge modules are not part of the current workspace yet.
+The [versioned M0 contract](../protocol/README.md) now defines the initial M1
+methods, ownership, lifecycle barriers and bounded routing/transfer semantics.
+[Performance budgets](../protocol/BUDGETS.md) include measured headless Iced
+diagnostics; native packaged startup/window/tray baselines remain open. These
+contracts do not constitute an implemented service or a passed feasibility gate.
 
 ```mermaid
 flowchart TB

@@ -1,6 +1,7 @@
 # Compose and embedded Rust service migration
 
-Status: Planned; no migration implementation is included in the documentation PR.
+Status: M0 contract/parity/budgets committed with measured headless evidence;
+native Iced baseline still open. No service/bridge/Compose implementation yet.
 Decision: [ADR 0007](adr/0007-compose-multiplatform-and-embedded-json-rpc.md).
 
 ## Scope and sequencing
@@ -41,6 +42,16 @@ Mobile release is separately gated and does not block desktop solely for parity.
 
 **Prerequisite:** ADR 0007 accepted. **Owner:** service-contract task.
 
+**Progress:** [Protocol v1](../protocol/README.md) freezes the M1 slice and
+extension rules, typed DTO schemas, bounded routing/transfer semantics and
+cross-language scenario fixtures. CI validates the corpus. The
+[parity ledger](../protocol/PARITY.md) and [numerical budgets](../protocol/BUDGETS.md)
+are committed. An opt-in release harness measures startup loader/projections,
+10,000-entry queries and production-KDF unlock with injected native services.
+Native startup/frame delivery, unlock/window/tray memory and installed/download
+size remain unmeasured: **M0 acceptance is partial**. No native budget passes are
+claimed from headless diagnostics. See the explicit native follow-up methodology.
+
 **Tasks:**
 
 1. Inventory current desktop features and regression requirements into a parity
@@ -66,6 +77,11 @@ questions are explicit inputs to M2, not assumptions.
 ## M1 — Build the portable Rust dispatcher
 
 **Prerequisite:** M0 contract merged. **Owner:** Rust-service task.
+
+Sequencing clarification: transport-free M1 work may proceed after the initial
+contract is reviewed/merged while M0's isolated native baseline is outstanding.
+M0 remains partially complete and M3 must not pass the performance gate without
+that baseline. M1 must execute the fixture scenarios, not merely validate JSON.
 
 **Scope:** proposed `crates/mykeepass-service`, existing core worker adapters,
 contract fixtures. No native exports or UI dependencies in portable crates.
