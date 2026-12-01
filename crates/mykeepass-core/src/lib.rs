@@ -9,6 +9,7 @@ pub mod generator;
 pub mod platform;
 pub mod search;
 pub mod vault;
+pub mod worker;
 
 use mykeepass_kdbx::FormatVersion;
 use mykeepass_passkey::KPEX_PASSKEY_PREFIX;
@@ -24,6 +25,7 @@ pub use crate::platform::{
 };
 pub use crate::search::{SearchHit, SearchOptions, search_database};
 pub use crate::vault::{MasterCredentials, VaultService};
+pub use crate::worker::{SavedRevision, VaultWorker};
 
 /// Canonical application identifier shared across desktop and packaging layers.
 pub const APP_ID: &str = "dev.fanchao.MyKeePass";

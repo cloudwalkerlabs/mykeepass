@@ -45,6 +45,7 @@ pub fn run_gui(launch: LaunchOptions) -> iced::Result {
         visible: !launch.start_minimized,
         icon,
         platform_specific,
+        exit_on_close_request: false,
         ..Default::default()
     };
 

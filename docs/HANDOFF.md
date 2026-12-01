@@ -75,11 +75,17 @@ hard invariants.
 Desktop responsiveness follow-up: see [the blocking-work audit](UI_BLOCKING_AUDIT.md).
 Cards and modals now use borders without software-rendered shadows. Password,
 keyfile and biometric unlock/create run on blocking workers, reject duplicate
-submissions, and discard late results after lock. **The remaining desktop is
-not yet fully nonblocking:** autosave/save/upgrade, view-time biometric/keychain
-queries, attachments, settings, clipboard and sync CPU/disk work remain open
-findings. Prioritize autosave and view-time platform calls next. Do not treat
-the earlier Phase 3 functional completion as responsiveness acceptance.
+submissions, and discard late results after lock. Save/autosave/upgrade now use
+the portable async `VaultWorker` service with serialized writes, revision-based
+request coalescing and explicit save errors. Lock, window close and tray quit
+wait for accepted saves; late completions are invalidated. CRUD contention
+preserves form input and reports that retry is needed. **The remaining desktop
+is not yet fully nonblocking:** queued mutation commands, view-time
+biometric/keychain queries, attachments, settings, clipboard, projections and
+sync CPU/disk work remain open findings. Prioritize view-time platform calls
+and migrating CRUD/sync onto the async service next. Do not treat the earlier
+Phase 3 functional completion as responsiveness acceptance. See
+[ADR 0006](adr/0006-async-vault-service-and-worker-scheduling.md).
 
 1. **Follow `cloudwalkerlabs/ferryapp` conventions** for GitHub Actions CI
    (`.github/workflows/ci.yml`), release/packaging automation

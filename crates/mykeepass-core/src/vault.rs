@@ -109,6 +109,10 @@ impl UnlockedVault {
 
 /// Stateful portable vault service managing an unlocked KDBX vault session.
 ///
+/// These are synchronous engine primitives. Async callers should use
+/// [`crate::VaultWorker`] for persistence and other potentially blocking work;
+/// its async contract and worker scheduling keep callers responsive.
+///
 /// Locking via [`VaultService::lock`] drops the decrypted database and master
 /// credentials immediately so all `SecretString` / `SecretBox` / `Zeroizing`
 /// allocations are zeroized.

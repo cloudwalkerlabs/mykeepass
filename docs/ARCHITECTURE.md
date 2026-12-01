@@ -26,14 +26,25 @@ Android (Jetpack Compose) apps can share the core later via `UniFFI`.
 
 ## 2. Two-Tier Mobile-Ready System Architecture
 
-Desktop scheduling must keep synchronous portable-core operations behind
-explicit worker boundaries: wrapping crypto or disk calls in `async` does
-not offload them. Unlock/create now use a blocking worker with a private
-vault and operation-ID-checked completion so locking rejects late unlocks.
+Async service APIs make callers accommodate deferred completion and allow
+implementations to move potentially blocking work off thread without changing
+those callers. Execution placement must also be correct: the implementation
+must dispatch synchronous crypto and disk work onto workers.
+
+Unlock/create use a blocking worker with a private vault and operation-ID-checked
+completion. The portable core's async `VaultWorker` service now handles
+save/autosave/upgrade. It acquires the authoritative vault's Tokio mutex before
+`spawn_blocking`, limiting blocking-pool occupancy to one job per vault and
+serializing writes with existing sync commits. The UI coalesces pending save
+requests by revision and invalidates stale completions. Lock and quit wait for
+accepted saves before dropping secrets. See
+[ADR 0006](adr/0006-async-vault-service-and-worker-scheduling.md).
+
 UI surfaces use borders without blurred shadows for tiny-skia redraws.
 The [desktop blocking-work audit](UI_BLOCKING_AUDIT.md) records unresolved
-save, platform, projection and sync executor paths; this scheduling boundary
-is not yet consistently implemented across the app.
+mutation, platform, projection and sync executor paths. Sync still invokes
+synchronous core primitives directly; its adoption of the async service and
+migration of UI mutations are subsequent steps.
 
 To allow future native iOS (SwiftUI + AutoFill/Passkey Credential Provider) and
 Android (Jetpack Compose + AutofillService + Credential Manager) apps to reuse

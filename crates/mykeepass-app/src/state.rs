@@ -9,8 +9,8 @@ use iced::keyboard::{self, Key, Modifiers};
 use iced::{Subscription, Task, Theme, time, window};
 use mykeepass_core::{
     BackupStore, BiometricGate, Capitalization, GeneratedSecret, LocalBackupStore,
-    PassphraseConfig, PasswordConfig, SearchHit, SearchOptions, SecretStore, VaultService,
-    generate_passphrase, generate_password,
+    PassphraseConfig, PasswordConfig, SavedRevision, SearchHit, SearchOptions, SecretStore,
+    VaultService, VaultWorker, generate_passphrase, generate_password,
 };
 use mykeepass_kdbx::{
     Database, DatabaseConfig, Entry, EntryString, EntryValue, FIELD_NOTES, FIELD_PASSWORD,
@@ -675,10 +675,14 @@ pub enum Message {
     SaveVault,
     /// Upgrade a KDBX 3.1/4.0 vault to KDBX 4.1 in memory and save.
     UpgradeVaultToV41,
+    /// Serialized persistence worker completed; operation ID rejects stale results.
+    VaultSaveCompleted(u64, Result<SavedRevision, String>),
     /// Lock the vault immediately and zeroize secrets.
     LockVault,
-    /// The shared vault was dropped after waiting for a sync operation.
-    VaultLockCompleted,
+    /// Finish accepted writes and lock before exiting.
+    Quit,
+    /// The shared vault was locked after waiting for persistence or sync.
+    VaultLockCompleted(Result<(), String>),
 
     // --- Password / Passphrase Generator modal ---
     /// Open the Password Generator modal.
@@ -852,6 +856,13 @@ pub struct MyKeePassApp {
     vault_lock_pending: bool,
     unlock_operation: Option<u64>,
     next_unlock_operation: u64,
+    save_operation: Option<u64>,
+    next_save_operation: u64,
+    save_requested: bool,
+    upgrade_requested: bool,
+    save_notice: String,
+    save_finished: Option<tokio::sync::watch::Receiver<Option<Result<(), String>>>>,
+    quit_requested: bool,
 }
 
 impl MyKeePassApp {
@@ -921,6 +932,13 @@ impl MyKeePassApp {
             vault_lock_pending: false,
             unlock_operation: None,
             next_unlock_operation: 0,
+            save_operation: None,
+            next_save_operation: 0,
+            save_requested: false,
+            upgrade_requested: false,
+            save_notice: String::new(),
+            save_finished: None,
+            quit_requested: false,
         };
 
         (app, Task::none())
@@ -963,7 +981,8 @@ impl MyKeePassApp {
             }
             _ => None,
         });
-        Subscription::batch([tick, keys])
+        let close = window::close_requests().map(|_| Message::Quit);
+        Subscription::batch([tick, keys, close])
     }
 
     /// Returns `true` if the vault is currently unlocked.
@@ -1008,8 +1027,21 @@ impl MyKeePassApp {
     }
 
     /// Main Iced state transition handler.
-    #[allow(clippy::too_many_lines, clippy::match_same_arms)]
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        let task = self.update_inner(message);
+        if self.save_requested
+            && self.save_operation.is_none()
+            && self.is_unlocked()
+            && !self.vault_lock_pending
+        {
+            Task::batch([task, self.start_pending_save()])
+        } else {
+            task
+        }
+    }
+
+    #[allow(clippy::too_many_lines, clippy::match_same_arms)]
+    fn update_inner(&mut self, message: Message) -> Task<Message> {
         // Freeze the request's form while its worker runs. This also rejects
         // delayed picker/input events, not just disabled widget clicks.
         if self.unlock_pending()
@@ -1038,7 +1070,10 @@ impl MyKeePassApp {
         // Any interactive message resets the idle auto-lock clock.
         if !matches!(
             message,
-            Message::Tick(_) | Message::SyncNowCompleted(_) | Message::VaultLockCompleted
+            Message::Tick(_)
+                | Message::SyncNowCompleted(_)
+                | Message::VaultLockCompleted(_)
+                | Message::VaultSaveCompleted(_, _)
         ) {
             self.now = Instant::now();
             self.idle_tracker.record_activity(self.now);
@@ -1480,16 +1515,35 @@ impl MyKeePassApp {
 
             // --- Vault save / upgrade / lock ---
             Message::SaveVault => {
-                self.handle_save_vault();
+                self.request_save(false, "Vault saved");
                 Task::none()
             }
             Message::UpgradeVaultToV41 => {
-                self.handle_upgrade_vault();
+                self.request_save(
+                    true,
+                    "Upgraded database to KDBX 4.1 (Argon2id + ChaCha20) and saved",
+                );
                 Task::none()
             }
+            Message::VaultSaveCompleted(id, result) => self.complete_save(id, result),
             Message::LockVault => self.lock_vault(None),
-            Message::VaultLockCompleted => {
+            Message::Quit => {
+                self.quit_requested = true;
+                let lock = self.lock_vault(None);
+                if self.vault_lock_pending {
+                    lock
+                } else {
+                    iced::exit()
+                }
+            }
+            Message::VaultLockCompleted(result) => {
                 self.vault_lock_pending = false;
+                if let Err(err) = result {
+                    self.quit_requested = false;
+                    self.set_notice(NoticeLevel::Error, format!("Vault lock/save failed: {err}"));
+                } else if self.quit_requested {
+                    return iced::exit();
+                }
                 Task::none()
             }
 
@@ -1797,6 +1851,10 @@ impl MyKeePassApp {
             return Task::none();
         }
         self.unlock_operation = None;
+        self.save_operation = None;
+        self.save_finished = None;
+        self.save_requested = false;
+        self.upgrade_requested = false;
         let opened = match result {
             Ok(opened) => opened,
             Err(err) => {
@@ -1846,23 +1904,61 @@ impl MyKeePassApp {
         self.set_notice(NoticeLevel::Success, msg);
     }
 
-    /// Clears the workspace and locks the vault as soon as the sync engine
-    /// releases its current access to the shared vault.
+    /// Clears the workspace immediately, then finishes accepted writes and
+    /// locks the vault after persistence and sync release their access.
     pub fn lock_vault(&mut self, reason: Option<&str>) -> Task<Message> {
-        // Invalidate any in-flight unlock. Its private vault is dropped on completion.
+        // Hide the workspace immediately, but finish accepted saves before
+        // dropping secrets. A save future may not have been polled yet.
         self.unlock_operation = None;
         if self.vault_lock_pending {
             return Task::none();
         }
-        let lock_task = if let Ok(mut guard) = self.vault.try_lock() {
+        self.save_operation = None;
+        let save_finished = self.save_finished.take();
+        let save_pending = std::mem::take(&mut self.save_requested);
+        let upgrade_pending = std::mem::take(&mut self.upgrade_requested);
+        let lock_task = if save_finished.is_none()
+            && !save_pending
+            && let Ok(mut guard) = self.vault.try_lock()
+        {
             guard.lock();
             Task::none()
         } else {
             self.vault_lock_pending = true;
-            let vault = Arc::clone(&self.vault);
-            Task::perform(async move { vault.lock().await.lock() }, |()| {
-                Message::VaultLockCompleted
-            })
+            let worker = VaultWorker::new(Arc::clone(&self.vault));
+            Task::perform(
+                async move {
+                    let previous_save = if let Some(mut finished) = save_finished {
+                        let _ = finished.wait_for(Option::is_some).await;
+                        finished.borrow().clone().unwrap_or_else(|| {
+                            Err("Save task ended before returning a result".into())
+                        })
+                    } else {
+                        Ok(())
+                    };
+                    worker
+                        .run(move |vault| {
+                            let result = if save_pending {
+                                let upgraded = if upgrade_pending {
+                                    vault.upgrade_to_v4_1()
+                                } else {
+                                    Ok(())
+                                };
+                                upgraded
+                                    .and_then(|()| vault.save())
+                                    .map_err(|e| e.to_string())
+                            } else {
+                                previous_save
+                            };
+                            vault.lock();
+                            Ok(result)
+                        })
+                        .await
+                        .map_err(|e| e.to_string())
+                        .and_then(std::convert::identity)
+                },
+                Message::VaultLockCompleted,
+            )
         };
         if let Some(old_handle) = self.sync_handle.take()
             && let Ok(rt) = tokio::runtime::Handle::try_current()
@@ -1908,7 +2004,7 @@ impl MyKeePassApp {
     // -------------------------------------------------------------------------
 
     fn handle_create_group(&mut self) {
-        let Some(name) = self.new_group_input.take() else {
+        let Some(name) = self.new_group_input.clone() else {
             return;
         };
         let trimmed = name.trim();
@@ -1923,12 +2019,17 @@ impl MyKeePassApp {
         };
         let created = {
             let Ok(mut guard) = self.vault.try_lock() else {
+                self.set_notice(
+                    NoticeLevel::Warning,
+                    "Vault is busy saving or syncing; try again",
+                );
                 return;
             };
             guard.create_group(parent_uuid, trimmed)
         };
         match created {
             Ok(uuid) => {
+                self.new_group_input = None;
                 self.selected_group = Some(uuid);
                 self.after_local_mutation("Group created");
             }
@@ -1937,7 +2038,7 @@ impl MyKeePassApp {
     }
 
     fn handle_rename_group(&mut self) {
-        let Some(name) = self.rename_group_input.take() else {
+        let Some(name) = self.rename_group_input.clone() else {
             return;
         };
         let trimmed = name.trim();
@@ -1949,12 +2050,19 @@ impl MyKeePassApp {
         }
         let res = {
             let Ok(mut guard) = self.vault.try_lock() else {
+                self.set_notice(
+                    NoticeLevel::Warning,
+                    "Vault is busy saving or syncing; try again",
+                );
                 return;
             };
             guard.rename_group(group_uuid, trimmed)
         };
         match res {
-            Ok(()) => self.after_local_mutation("Group renamed"),
+            Ok(()) => {
+                self.rename_group_input = None;
+                self.after_local_mutation("Group renamed");
+            }
             Err(err) => self.set_notice(NoticeLevel::Error, err.to_string()),
         }
     }
@@ -1970,6 +2078,10 @@ impl MyKeePassApp {
         }
         let res = {
             let Ok(mut guard) = self.vault.try_lock() else {
+                self.set_notice(
+                    NoticeLevel::Warning,
+                    "Vault is busy saving or syncing; try again",
+                );
                 return;
             };
             guard.delete_group(group_uuid, false)
@@ -1994,7 +2106,10 @@ impl MyKeePassApp {
 
         let outcome = {
             let Ok(mut guard) = self.vault.try_lock() else {
-                self.set_notice(NoticeLevel::Warning, "Vault is busy syncing; try again");
+                self.set_notice(
+                    NoticeLevel::Warning,
+                    "Vault is busy saving or syncing; try again",
+                );
                 return;
             };
 
@@ -2039,6 +2154,10 @@ impl MyKeePassApp {
         };
         let res = {
             let Ok(mut guard) = self.vault.try_lock() else {
+                self.set_notice(
+                    NoticeLevel::Warning,
+                    "Vault is busy saving or syncing; try again",
+                );
                 return;
             };
             guard.delete_entry(entry_uuid, permanent)
@@ -2077,6 +2196,10 @@ impl MyKeePassApp {
         };
         let res = {
             let Ok(mut guard) = self.vault.try_lock() else {
+                self.set_notice(
+                    NoticeLevel::Warning,
+                    "Vault is busy saving or syncing; try again",
+                );
                 return;
             };
             guard.attach_file(entry_uuid, &file_name, data, false)
@@ -2093,6 +2216,10 @@ impl MyKeePassApp {
         };
         let bytes = {
             let Ok(guard) = self.vault.try_lock() else {
+                self.set_notice(
+                    NoticeLevel::Warning,
+                    "Vault is busy saving or syncing; try again",
+                );
                 return;
             };
             guard
@@ -2120,6 +2247,10 @@ impl MyKeePassApp {
         };
         let res = {
             let Ok(mut guard) = self.vault.try_lock() else {
+                self.set_notice(
+                    NoticeLevel::Warning,
+                    "Vault is busy saving or syncing; try again",
+                );
                 return;
             };
             guard.remove_attachment(entry_uuid, name)
@@ -2136,6 +2267,10 @@ impl MyKeePassApp {
         };
         let res = {
             let Ok(mut guard) = self.vault.try_lock() else {
+                self.set_notice(
+                    NoticeLevel::Warning,
+                    "Vault is busy saving or syncing; try again",
+                );
                 return;
             };
             guard.restore_entry_history(entry_uuid, history_index)
@@ -2146,63 +2281,90 @@ impl MyKeePassApp {
         }
     }
 
-    fn handle_save_vault(&mut self) {
-        let res = {
-            let Ok(mut guard) = self.vault.try_lock() else {
-                self.set_notice(NoticeLevel::Warning, "Vault is busy syncing; try again");
-                return;
-            };
-            guard.save()
-        };
-        match res {
-            Ok(()) => {
-                self.refresh_snapshot();
-                self.notify_sync_local_change();
-                self.set_notice(NoticeLevel::Success, "Vault saved");
-            }
-            Err(err) => self.set_notice(NoticeLevel::Error, format!("Save failed: {err}")),
+    fn request_save(&mut self, upgrade: bool, notice: &str) {
+        if self.is_unlocked() && !self.vault_lock_pending {
+            self.save_requested = true;
+            self.upgrade_requested |= upgrade;
+            notice.clone_into(&mut self.save_notice);
         }
     }
 
-    fn handle_upgrade_vault(&mut self) {
-        let res = {
-            let Ok(mut guard) = self.vault.try_lock() else {
-                return;
-            };
-            guard.upgrade_to_v4_1().and_then(|()| guard.save())
-        };
-        match res {
-            Ok(()) => {
-                self.refresh_snapshot();
+    fn start_pending_save(&mut self) -> Task<Message> {
+        if !self.save_requested
+            || self.save_operation.is_some()
+            || !self.is_unlocked()
+            || self.vault_lock_pending
+        {
+            return Task::none();
+        }
+        self.save_requested = false;
+        let upgrade = std::mem::take(&mut self.upgrade_requested);
+        self.next_save_operation = self.next_save_operation.wrapping_add(1);
+        let id = self.next_save_operation;
+        self.save_operation = Some(id);
+        let worker = VaultWorker::new(Arc::clone(&self.vault));
+        let (finished, waiting) = tokio::sync::watch::channel(None);
+        self.save_finished = Some(waiting);
+        Task::perform(
+            async move {
+                let result = if upgrade {
+                    worker.upgrade_and_save().await
+                } else {
+                    worker.save().await
+                };
+                let result = result.map_err(|err| err.to_string());
+                let _ = finished.send(Some(result.as_ref().map(|_| ()).map_err(Clone::clone)));
+                result
+            },
+            move |result| Message::VaultSaveCompleted(id, result),
+        )
+    }
+
+    fn complete_save(&mut self, id: u64, result: Result<SavedRevision, String>) -> Task<Message> {
+        if self.save_operation != Some(id) {
+            return Task::none();
+        }
+        self.save_operation = None;
+        self.save_finished = None;
+        self.refresh_snapshot();
+        match result {
+            Ok(saved) => {
+                // Requests received while the worker was active need another save
+                // only if that write did not cover their revision (or an upgrade).
+                if !self.upgrade_requested
+                    && self.snapshot.as_ref().is_some_and(|snapshot| {
+                        snapshot.revision == saved.revision && !snapshot.dirty
+                    })
+                {
+                    self.save_requested = false;
+                }
                 self.notify_sync_local_change();
+                if !self.save_requested {
+                    self.set_notice(NoticeLevel::Success, self.save_notice.clone());
+                }
+            }
+            Err(err) => {
+                // Keep dirty data in memory; an explicit save or later edit retries.
+                // Do not spin on an unavailable disk or failed backup store.
+                self.save_requested = false;
+                self.upgrade_requested = false;
                 self.set_notice(
-                    NoticeLevel::Success,
-                    "Upgraded database to KDBX 4.1 (Argon2id + ChaCha20) and saved",
+                    NoticeLevel::Error,
+                    format!("Save failed; changes remain unsaved: {err}"),
                 );
             }
-            Err(err) => self.set_notice(NoticeLevel::Error, format!("Upgrade failed: {err}")),
         }
+        Task::none()
     }
 
     fn after_local_mutation(&mut self, message: &str) {
-        // Auto-save to disk if the vault has a path (and is KDBX 4.x), keeping
-        // disk and background WebDAV sync continuously up to date.
-        let saved = {
-            if let Ok(mut guard) = self.vault.try_lock()
-                && guard.path().is_some()
-                && guard
-                    .format_version()
-                    .is_ok_and(|v| v != FormatVersion::V3_1)
-            {
-                guard.save().is_ok()
-            } else {
-                false
-            }
-        };
         self.refresh_snapshot();
-        self.notify_sync_local_change();
-        if saved {
-            self.set_notice(NoticeLevel::Success, message);
+        let autosave = self.snapshot.as_ref().is_some_and(|snapshot| {
+            snapshot.path.is_some() && snapshot.format_version != FormatVersion::V3_1
+        });
+        if autosave {
+            self.request_save(false, message);
+            self.set_notice(NoticeLevel::Info, format!("{message} (saving…)"));
         } else {
             self.set_notice(NoticeLevel::Info, format!("{message} (unsaved)"));
         }
@@ -2642,8 +2804,7 @@ impl MyKeePassApp {
                     }
                 }
                 TrayAction::Quit => {
-                    let _ = self.clipboard.clear_if_owned();
-                    return iced::exit();
+                    return self.update(Message::Quit);
                 }
             }
         }

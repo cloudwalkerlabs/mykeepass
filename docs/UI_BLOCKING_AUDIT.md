@@ -14,17 +14,25 @@ keychain/clipboard IPC, authentication waits, KDFs, vault codecs, or
 database-sized work. A `try_lock` only avoids waiting to acquire a lock;
 it does not make the work inside it nonblocking.
 
-An `async fn` or `Task::perform(async { ... })` is not a worker boundary.
-Synchronous work in the future still occupies its executor thread until
-it returns. Use a blocking worker for synchronous platform APIs and
-filesystem operations, and a bounded worker boundary for crypto, codecs,
-merging, and large projections. Use async I/O for network waits. Preserve
-native main-thread requirements for window/tray APIs and theme detection;
-do not indiscriminately move all platform calls to Tokio.
+Use async APIs at service boundaries for work that can take time or block.
+This is an architectural contract: callers must accommodate asynchronous
+completion, and implementations can move work onto a worker without
+redesigning those callers. Establish this boundary from the beginning,
+including for synchronous native APIs wrapped by an async service.
 
-The portable core may expose synchronous crypto/codec APIs. Their desktop
-and sync callers must schedule them correctly; adding `async` without
-changing execution would conceal the same defect.
+Execution placement is a separate implementation requirement. An `async fn`
+or `Task::perform(async { ... })` does not itself move synchronous work to a
+worker: that work still occupies the thread polling the future until it
+returns. Use a blocking worker for synchronous platform APIs and filesystem
+operations, and a bounded worker boundary for crypto, codecs, merging, and
+large projections. Use async I/O for network waits. Preserve native
+main-thread requirements for window/tray APIs and theme detection; do not
+indiscriminately move all platform calls to Tokio.
+
+The portable core may retain synchronous crypto/codec primitives behind
+these async service boundaries. Review both the caller-facing contract and
+the scheduling implementation: a useful async API can still have a
+scheduling bug, and fixing that bug does not diminish the API's value.
 
 ## Findings and status
 
@@ -37,7 +45,7 @@ judgment, not crash severity classifications.
 | --- | --- | --- | --- | --- |
 | UI-01 | P1 | Unlock/create: `state.rs::start_unlock` → `vault_job.rs::UnlockRequest::run` | Keyfile reads/parsing, KDBX read, KDF/decrypt/XML decode, or create/encrypt/atomic save previously ran inside `update`. | **Fixed:** blocking worker owns a private vault; completion carries an operation ID; duplicate submissions are rejected; locking invalidates late results. Recent-vault persistence also uses a worker. |
 | UI-02 | P1 | Biometric unlock: same worker → `QuickUnlockManager::unseal` → `BiometricGate::verify` | Native verification can wait for human input; macOS bridge waits on a semaphore, Windows uses synchronous completion, Linux joins a helper thread. Keychain read and keyfile/KDBX work follow. | **Fixed for unlocking:** the whole unseal/open sequence is on the worker. Enrollment/revocation remain UI-06. |
-| UI-03 | P1 | Save / upgrade / any successful CRUD: `state.rs::handle_save_vault`, `handle_upgrade_vault`, `after_local_mutation` → `VaultService::save/save_as` | Full database encoding, compression, fresh encryption/KDF, existing-file reads, backup creation/pruning, atomic write and fsync. Normal entry/group edits trigger this synchronously; `try_lock` does not help. | **Open.** Serialize vault commands on a worker. Coalesce autosaves with revision tracking, preserve unsaved changes and surface write failures. Do not create unordered concurrent save tasks. |
+| UI-03 | P1 | Save / upgrade / any successful CRUD: `state.rs::request_save`, `start_pending_save`, `after_local_mutation` → `VaultWorker::save/upgrade_and_save` → `VaultService::save/save_as` | Full database encoding, compression, fresh encryption/KDF, existing-file reads, backup creation/pruning, atomic write and fsync. Normal entry/group edits previously triggered this synchronously; `try_lock` did not help. | **Persistence fixed; command migration remains.** Async `VaultWorker::save/upgrade_and_save` acquires the shared vault mutex before dispatching blocking work. The UI permits one active persistence request, coalesces further requests by saved revision, preserves dirty changes on failure, and reports errors. Lock/window close/tray quit wait for accepted writes; stale save completions cannot update another session. CRUD still uses `try_lock`, reports contention, and preserves entry/group form input for retry. Move those mutations and sync jobs behind the same async service next. |
 | UI-04 | P1 | Rendering: `view/unlock.rs::view` → `can_biometric_quick_unlock_current_path`; `view/modals.rs::settings_modal` → `biometric_gate.is_available` / `is_current_vault_quick_unlock_enrolled` | Native biometric availability checks and keychain/isolated-store reads during view construction. Repeated when typing/rebuilding, even without pressing Unlock. Linux availability checks create/join a helper thread. | **Open.** Query on workers after path/settings changes, cache booleans in UI state, and reject stale responses by path/session generation. Views must only read the cache. |
 | UI-05 | P1 | Attach/export/keyfile generation: `state.rs::handle_attach_file`, `handle_export_attachment`, `Message::GenerateKeyfileAt` | Whole-file reads, attachment copies/hashing, XML keyfile creation and atomic disk writes. Import then triggers UI-03 autosave. File size and storage latency are unbounded by the UI frame budget. | **Open.** Capture entry/vault IDs before dispatch, perform I/O on workers, reject stale imports after locking or changing vault, and preserve zeroization. |
 | UI-06 | P1 | Settings biometric toggle: `state.rs::handle_toggle_quick_unlock` → `QuickUnlockManager::is_enrolled/enroll/revoke` | Synchronous enrollment lookup, human biometric wait, envelope encryption, keychain writes/deletes. | **Open.** Worker-backed enrollment commands with busy state, cancellation/session IDs, and cached status updates. |
@@ -83,13 +91,22 @@ gate that waits on a worker while the UI processes a timer event. Existing
 create/reopen, KDBX 3.1 upgrade, attachments/history and isolated loopback
 WebDAV tests cover behavior around the change.
 
-Next fix UI-03 and UI-04, followed by UI-05 through UI-08. Introduce a
-serialized vault worker boundary shared by UI and sync for UI-09 rather
-than independently spawning writes. Use channel-controlled slow storage,
+Next fix UI-04, followed by UI-05 through UI-08. Complete UI-03 command
+migration and adopt the async vault worker service in sync for UI-09; all
+callers must retain the same vault mutex rather than independently spawning
+unordered writes. Use channel-controlled slow storage,
 secret-store and clipboard fakes to prove UI/executor progress without
 flaky elapsed-time assertions. Test lock, late completions, mutation
 ordering and failed-save recovery explicitly. Only then optimize UI-10
 using representative synthetic vault sizes.
+
+Persistence regression tests also use a channel-controlled backup store on
+Tokio's single-thread executor: while a backup is held, the executor and UI
+continue processing events. They cover coalesced save requests, preserved
+form input on contention, failed-save/manual-retry recovery, edits after the
+saved revision, active and not-yet-polled saves versus lock, stale completions
+after re-unlock, and flushing coalesced edits before quit. The remaining
+synchronous mutation, projection and sync paths are still open findings.
 
 Local macOS sampling found 59% of main-thread samples inside Argon2 during
 the debug unlock capture and 77% inside rendering in a later debug

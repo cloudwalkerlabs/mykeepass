@@ -740,3 +740,255 @@ async fn biometric_prompt_waits_on_worker_while_ui_handles_events() -> TestResul
     assert!(gui.app.unlock.error.is_some());
     Ok(())
 }
+
+/// The first backup waits for an explicit release; later backups run normally.
+struct ControlledBackup {
+    entered: tokio::sync::mpsc::UnboundedSender<std::thread::ThreadId>,
+    release: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    fail: std::sync::atomic::AtomicBool,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl mykeepass_core::BackupStore for ControlledBackup {
+    fn save_backup(&self, _: &str, _: &[u8]) -> Result<(), mykeepass_core::PlatformError> {
+        use mykeepass_core::PlatformError;
+        use std::sync::atomic::Ordering;
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(release) = self
+            .release
+            .lock()
+            .map_err(|e| PlatformError::Backend(e.to_string()))?
+            .take()
+        {
+            self.entered
+                .send(std::thread::current().id())
+                .map_err(|e| PlatformError::Backend(e.to_string()))?;
+            release
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(|e| PlatformError::Backend(e.to_string()))?;
+        }
+        if self.fail.load(Ordering::SeqCst) {
+            return Err(PlatformError::Backend("controlled backup failure".into()));
+        }
+        Ok(())
+    }
+}
+
+fn install_backup(gui: &mut Gui, backup: Arc<dyn mykeepass_core::BackupStore>) -> TestResult {
+    let mut vault = gui.app.vault.try_lock()?;
+    *vault = std::mem::take(&mut *vault).with_backup_store(backup);
+    Ok(())
+}
+
+async fn next_output(task: iced::Task<Message>) -> TestResult<Message> {
+    let mut stream = task::into_stream(task).ok_or("missing worker task")?;
+    match tokio::time::timeout(Duration::from_secs(5), stream.next()).await? {
+        Some(Action::Output(message)) => Ok(message),
+        _ => Err("missing worker completion".into()),
+    }
+}
+
+#[tokio::test]
+async fn save_worker_allows_executor_and_ui_progress_and_coalesces_requests() -> TestResult {
+    use std::sync::atomic::Ordering;
+    let mut gui = Gui::new()?;
+    gui.create("Save worker")?;
+    let (entered, mut started) = tokio::sync::mpsc::unbounded_channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let backup = Arc::new(ControlledBackup {
+        entered,
+        release: std::sync::Mutex::new(Some(wait)),
+        fail: false.into(),
+        calls: 0.into(),
+    });
+    install_backup(&mut gui, backup.clone())?;
+    let ui_thread = std::thread::current().id();
+    let save = gui.app.update(Message::SaveVault);
+    let running = tokio::spawn(async move { next_output(save).await.map_err(|e| e.to_string()) });
+    let worker_thread = tokio::time::timeout(Duration::from_secs(5), started.recv())
+        .await?
+        .ok_or("worker did not start")?;
+    assert_ne!(worker_thread, ui_thread);
+    // On this single-thread executor, reaching this point while the backup is
+    // held proves the blocking operation did not occupy the executor thread.
+    let now = gui.app.now + Duration::from_secs(1);
+    gui.send(Message::Tick(now));
+    assert_eq!(gui.app.now, now);
+    assert!(task::into_stream(gui.app.update(Message::SaveVault)).is_none());
+    assert!(task::into_stream(gui.app.update(Message::SaveVault)).is_none());
+    // A mutation that cannot acquire the vault must preserve the user's form.
+    gui.app.new_group_input = Some("Keep this input".into());
+    gui.send(Message::CreateGroupConfirm);
+    assert_eq!(gui.app.new_group_input.as_deref(), Some("Keep this input"));
+    assert!(
+        gui.app
+            .notice
+            .as_ref()
+            .is_some_and(|n| n.text.contains("busy"))
+    );
+    release.send(())?;
+    let completion = running.await??;
+    gui.send(completion);
+    assert_eq!(backup.calls.load(Ordering::SeqCst), 1);
+    gui.send(Message::CreateGroupConfirm);
+    assert!(gui.app.new_group_input.is_none());
+    assert!(gui.app.snapshot.as_ref().is_some_and(|s| !s.dirty));
+    Ok(())
+}
+
+#[test]
+fn failed_autosave_keeps_changes_and_manual_save_can_retry() -> TestResult {
+    use std::sync::atomic::Ordering;
+    let mut gui = Gui::new()?;
+    gui.create("Save recovery")?;
+    let (entered, _) = tokio::sync::mpsc::unbounded_channel();
+    let backup = Arc::new(ControlledBackup {
+        entered,
+        release: std::sync::Mutex::new(None),
+        fail: true.into(),
+        calls: 0.into(),
+    });
+    install_backup(&mut gui, backup.clone())?;
+    gui.app.new_group_input = Some("Unsaved group".into());
+    gui.send(Message::CreateGroupConfirm);
+    assert!(gui.app.snapshot.as_ref().is_some_and(|s| s.dirty));
+    assert!(gui.app.notice.as_ref().is_some_and(|n| {
+        n.text.contains("changes remain unsaved") && n.text.contains("controlled backup failure")
+    }));
+    assert_eq!(backup.calls.load(Ordering::SeqCst), 1);
+    backup.fail.store(false, Ordering::SeqCst);
+    gui.send(Message::SaveVault);
+    assert!(gui.app.snapshot.as_ref().is_some_and(|s| !s.dirty));
+    gui.send(Message::LockVault);
+    gui.unlock(PASSWORD)?;
+    assert!(
+        gui.app
+            .snapshot
+            .as_ref()
+            .is_some_and(|s| { s.groups.iter().any(|g| g.name == "Unsaved group") })
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn mutation_after_saved_revision_schedules_another_autosave() -> TestResult {
+    let mut gui = Gui::new()?;
+    gui.create("Revision ordering")?;
+    let save = gui.app.update(Message::SaveVault);
+    // Finish writing, but withhold delivery of its completion to the UI.
+    let completion = next_output(save).await?;
+    gui.app.new_group_input = Some("Newer revision".into());
+    assert!(task::into_stream(gui.app.update(Message::CreateGroupConfirm)).is_none());
+    assert!(gui.app.snapshot.as_ref().is_some_and(|s| s.dirty));
+    gui.send(completion);
+    assert!(gui.app.snapshot.as_ref().is_some_and(|s| !s.dirty));
+    gui.send(Message::LockVault);
+    gui.unlock(PASSWORD)?;
+    assert!(
+        gui.app
+            .snapshot
+            .as_ref()
+            .is_some_and(|s| { s.groups.iter().any(|g| g.name == "Newer revision") })
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn lock_rejects_late_save_completion_after_reunlock() -> TestResult {
+    let mut gui = Gui::new()?;
+    gui.create("Save session")?;
+    let save = gui.app.update(Message::SaveVault);
+    let completion = next_output(save).await?;
+    gui.send(Message::LockVault);
+    gui.unlock(PASSWORD)?;
+    let revision = gui
+        .app
+        .snapshot
+        .as_ref()
+        .ok_or("missing snapshot")?
+        .revision;
+    let notice = gui.app.notice.as_ref().map(|n| n.text.clone());
+    gui.send(completion);
+    assert_eq!(
+        gui.app.snapshot.as_ref().map(|s| s.revision),
+        Some(revision)
+    );
+    assert_eq!(gui.app.notice.as_ref().map(|n| n.text.clone()), notice);
+    // Lock must also wait for an accepted save that has not been polled yet.
+    let unpolled = gui.app.update(Message::SaveVault);
+    let locking = gui.app.update(Message::LockVault);
+    let (completion, locked) = tokio::try_join!(next_output(unpolled), next_output(locking))?;
+    gui.send(completion);
+    gui.send(locked);
+    assert!(!gui.app.is_unlocked());
+    Ok(())
+}
+
+#[tokio::test]
+async fn locking_during_a_save_waits_for_write_and_discards_its_ui_completion() -> TestResult {
+    let mut gui = Gui::new()?;
+    gui.create("Lock during save")?;
+    let (entered, mut started) = tokio::sync::mpsc::unbounded_channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    install_backup(
+        &mut gui,
+        Arc::new(ControlledBackup {
+            entered,
+            release: std::sync::Mutex::new(Some(wait)),
+            fail: false.into(),
+            calls: 0.into(),
+        }),
+    )?;
+    let save = gui.app.update(Message::SaveVault);
+    let running = tokio::spawn(async move { next_output(save).await.map_err(|e| e.to_string()) });
+    tokio::time::timeout(Duration::from_secs(5), started.recv())
+        .await?
+        .ok_or("worker did not start")?;
+    let lock = gui.app.update(Message::LockVault);
+    assert!(!gui.app.is_unlocked());
+    let locking = tokio::spawn(async move { next_output(lock).await.map_err(|e| e.to_string()) });
+    tokio::task::yield_now().await;
+    assert!(!locking.is_finished());
+    release.send(())?;
+    gui.send(running.await??);
+    assert!(!gui.app.is_unlocked());
+    assert!(
+        gui.app
+            .notice
+            .as_ref()
+            .is_some_and(|n| n.text == "Vault locked")
+    );
+    gui.send(locking.await??);
+    assert!(!gui.app.vault.lock().await.is_unlocked());
+    gui.unlock(PASSWORD)
+}
+
+#[tokio::test]
+async fn quit_flushes_coalesced_newer_edits_before_exit() -> TestResult {
+    let mut gui = Gui::new()?;
+    gui.create("Quit ordering")?;
+    let save = gui.app.update(Message::SaveVault);
+    let completion = next_output(save).await?;
+    gui.app.new_group_input = Some("Saved before exit".into());
+    assert!(task::into_stream(gui.app.update(Message::CreateGroupConfirm)).is_none());
+    let quit = gui.app.update(Message::Quit);
+    assert!(!gui.app.is_unlocked());
+    let locked = next_output(quit).await?;
+    gui.send(completion);
+    let mut exit = task::into_stream(gui.app.update(locked)).ok_or("missing exit task")?;
+    assert!(matches!(exit.next().await, Some(Action::Exit)));
+    let mut reopened = mykeepass_core::VaultService::new();
+    reopened.open_file(
+        gui.path("vault.kdbx"),
+        mykeepass_core::MasterCredentials::from_password(PASSWORD),
+    )?;
+    assert!(
+        reopened
+            .database()?
+            .root
+            .groups
+            .iter()
+            .any(|g| g.name == "Saved before exit")
+    );
+    Ok(())
+}
