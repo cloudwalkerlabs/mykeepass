@@ -19,7 +19,12 @@ panic = "deny"
 dbg_macro = "deny"
 ```
 
-Every crate authored in this workspace contains **zero `unsafe` code**.
+Every crate authored in this workspace contains **zero `unsafe` code**, with
+one narrowly scoped shell-tier exception recorded in
+[ADR 0008](adr/0008-minimal-audited-ffi-bridge.md) for the native FFI export
+modules of `crates/mykeepass-bridge` (`src/c_abi.rs` and `src/jni_abi.rs`).
+All Portable Core crates and all existing Desktop Shell crates remain strictly
+`unsafe_code = "forbid"`.
 
 ### Dependency transparency
 Lower-level desktop/OS dependencies (`tokio`, `interprocess`, `arboard`,
@@ -93,10 +98,13 @@ Cargo dependency guardrails remain active during migration; Compose renderer,
 JVM and native dependencies need their own license/vulnerability inventory and
 measured resource budgets before release qualification.
 
-Native exports belong to the shell-tier bridge, never existing Portable Core
-crates. Generated scaffolding must pass `unsafe_code = "forbid"`; an incompatible
-generator requires a specific policy ADR, not a lint override. Engine crypto/TLS
-remains RustCrypto/rustls.
+Native exports belong to the shell-tier bridge (`crates/mykeepass-bridge`),
+never existing Portable Core crates. Under
+[ADR 0008](adr/0008-minimal-audited-ffi-bridge.md), `crates/mykeepass-bridge`
+uses `#![deny(unsafe_code)]` with per-item `#[allow(unsafe_code)]` restricted
+to `src/c_abi.rs` and `src/jni_abi.rs`, mandatory `// SAFETY:` comments,
+`catch_unwind` panic boundaries and opaque handle tables; CI enforces this
+boundary. Engine crypto/TLS remains RustCrypto/rustls.
 
 Secret-bearing JSON adds plaintext copies. Redact all protocol diagnostics;
 zeroize Rust-owned buffers/parsed secrets where feasible, including error paths.
