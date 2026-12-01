@@ -2485,6 +2485,16 @@ name = "mykeepass-proxy"
 version = "0.1.0"
 
 [[package]]
+name = "mykeepass-service"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
 name = "mykeepass-sync"
 version = "0.1.0"
 dependencies = [

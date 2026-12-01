@@ -8,6 +8,7 @@ members = [
     "crates/mykeepass-sync",
     "crates/mykeepass-sync-webdav",
     "crates/mykeepass-core",
+    "crates/mykeepass-service",
     # Desktop Shell Tier (Linux / macOS / Windows)
     "crates/mykeepass-platform-desktop",
     "crates/mykeepass-browser",
