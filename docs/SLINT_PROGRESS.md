@@ -9,6 +9,10 @@ S0–S4's acceptance evidence exists; do not infer completion from a screenshot.
 - Started 2026-12-02 from fetched `origin/main` **67c2576** on
   `feat/slint-desktop`, merging it into the existing planning worktree.
 - S0 implementation is in progress. S1–S5 remain pending.
+- Continuation PR: [#16 — Slint S0 foundation and screenshots](https://github.com/cloudwalkerlabs/mykeepass/pull/16)
+  (draft). Branch: `feat/slint-desktop`. At handoff the Linux Rust, Windows
+  Slint and license jobs are running; packaging-script CI passed. Read the PR's
+  current checks before continuing, fix failures, then finish the S0 exit list.
 - No production vaults, keychain, clipboard, provider endpoints or native
   messaging manifests are used by the preview/tests.
 
