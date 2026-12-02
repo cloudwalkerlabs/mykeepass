@@ -10,9 +10,8 @@ S0–S4's acceptance evidence exists; do not infer completion from a screenshot.
   `feat/slint-desktop`, merging it into the existing planning worktree.
 - S0 implementation is in progress. S1–S5 remain pending.
 - Continuation PR: [#16 — Slint S0 foundation and screenshots](https://github.com/cloudwalkerlabs/mykeepass/pull/16)
-  (draft). Branch: `feat/slint-desktop`. At handoff the Linux Rust, Windows
-  Slint and license jobs are running; packaging-script CI passed. Read the PR's
-  current checks before continuing, fix failures, then finish the S0 exit list.
+  (draft). Branch: `feat/slint-desktop`. Read the PR's current checks before
+  continuing, fix failures, then finish the S0 exit list.
 - No production vaults, keychain, clipboard, provider endpoints or native
   messaging manifests are used by the preview/tests.
 
@@ -62,6 +61,16 @@ the policy checker verifies the appendix/hash and scoped acceptance. The HTML
 generation passes and contains the notice. The global license list is unchanged.
 
 ## Verification and next work
+
+### CI follow-up (2026-12-02)
+
+Run `46868899018` passed license generation and packaging lint, but Linux
+Clippy could not compile `yeslogic-fontconfig-sys`: `pkg-config` could not find
+`fontconfig.pc`. The Slint software renderer's Linux font stack needs development
+headers in addition to the runtime fonts used by Iced. CI now installs
+`libfontconfig1-dev` and `fonts-dejavu-core` explicitly. Release packaging still
+builds only the default Iced app/proxy, so its build dependencies are unchanged.
+Replacement CI results will be recorded after the rerun; no gate is bypassed.
 
 ### Verified checkpoint: `c1f3321` (2026-12-02)
 

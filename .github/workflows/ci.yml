@@ -28,6 +28,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             pkg-config libxkbcommon-dev libwayland-dev libdbus-1-dev \
+            libfontconfig1-dev fonts-dejavu-core \
             dbus-x11 libxkbcommon-x11-0 xauth x11-utils xvfb
       - uses: dtolnay/rust-toolchain@stable
         with:
