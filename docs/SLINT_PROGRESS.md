@@ -39,7 +39,21 @@ S0–S4's acceptance evidence exists; do not infer completion from a screenshot.
   - Controller tests (`controller_s2.rs`) and rendered screenshots
     (`docs/screenshots/slint-s2-*.png`: `entry-editor`, `generator`,
     `history-attachments`, `legacy-upgrade`) pass.
-  - S3–S5 remain pending; Iced remains the default desktop shell.
+- **S3 implemented** on stacked branch `feat/slint-s3-storage-native` (based on `feat/slint-s2-editing-tools`):
+  - Added `mykeepass-app-model::services` (`ClipboardPort`, SHA-256
+    ownership-aware `ClipboardTracker`, `MemoryClipboardPort`,
+    `BiometricQuickUnlockStatus`) with zero desktop native crate coupling.
+  - Added `SyncNow`, `ChangeStorageBinding` (reconcile-before-switch),
+    `RemoveRegisteredVault` (unsynced warning preserving external storage),
+    `CopyToClipboard` (autonomous expiry), `ClearClipboard` (retry on failure),
+    `LoadSettings`/`SaveSettings`, and async `CheckBiometricStatus`/`EnrollBiometric`/`RevokeBiometric`.
+  - Added Slint Settings modal (General + Storage & Sync tabs, collapsed
+    advanced WebDAV options), Copy buttons, and metadata-only clipboard banner.
+  - Controller tests (`controller_s3.rs`, 3 tests including fault-injected
+    clipboard clear failure/retry) and rendered screenshots
+    (`docs/screenshots/slint-s3-*.png`: `settings-general`, `settings-storage`,
+    `clipboard-status`) pass.
+  - S4–S5 remain pending; Iced remains the default desktop shell.
 - Continuation PR: [#16 — Slint S0 foundation and screenshots](https://github.com/cloudwalkerlabs/mykeepass/pull/16)
   (merged into `bf5fe07`). Previous branch: `feat/slint-desktop`.
   Continue from `feat/slint-native-baselines`; finish the S0 exit list.

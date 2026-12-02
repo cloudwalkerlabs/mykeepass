@@ -298,6 +298,31 @@ fn software_layouts_about_and_s1_workspace() -> Result<(), Box<dyn std::error::E
     let legacy_shot = render(&window, 1160, 760);
     capture("s2-legacy-upgrade", &legacy_shot)?;
     ui.set_vault_is_legacy(false);
+    ui.set_vault_format("KDBX 4.1".into());
+
+    // 6. S3 Storage, Clipboard & Settings rendered states
+    ui.set_clipboard_owned(true);
+    ui.set_clipboard_banner("Password copied · auto-clears in 30s".into());
+    let clip_shot = render(&window, 1160, 760);
+    capture("s3-clipboard-status", &clip_shot)?;
+    ui.set_clipboard_owned(false);
+    ui.set_clipboard_banner("".into());
+
+    ui.set_settings_visible(true);
+    ui.set_settings_tab(0);
+    ui.set_biometric_available(true);
+    ui.set_biometric_enrolled(false);
+    ui.set_biometric_status("Biometrics available · not enrolled for this vault".into());
+    let settings_gen = render(&window, 1160, 760);
+    capture("s3-settings-general", &settings_gen)?;
+
+    ui.set_settings_tab(1);
+    ui.set_settings_show_advanced(false);
+    ui.set_settings_new_storage_path("/tmp/disposable/cloud-sync/personal.kdbx".into());
+    let settings_storage = render(&window, 1160, 760);
+    assert_ne!(settings_gen.as_bytes(), settings_storage.as_bytes());
+    capture("s3-settings-storage", &settings_storage)?;
+    ui.set_settings_visible(false);
 
     // Locking clears all secrets and models from the Slint view.
     clear_workspace_secrets(&ui);

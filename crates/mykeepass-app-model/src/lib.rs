@@ -8,6 +8,7 @@ pub mod controller;
 pub mod editing;
 pub mod projection;
 pub mod provider;
+pub mod services;
 
 pub use controller::{
     AppCommand, AppController, AppEvent, ControllerConfig, EventCallback, OpenedVaultSummary,
@@ -20,3 +21,7 @@ pub use projection::{
     VaultSnapshot, WorkspacePage, build_entry_detail, flatten_groups,
 };
 pub use provider::{StorageDestination, build_storage_binding};
+pub use services::{
+    BiometricQuickUnlockStatus, ClipboardPort, ClipboardStatus, ClipboardTracker,
+    MemoryClipboardPort, sha256_text,
+};

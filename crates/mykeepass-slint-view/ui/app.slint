@@ -146,6 +146,20 @@ export component AppWindow inherits Window {
     in-out property <string> generator-output;
     in-out property <string> generator-entropy;
 
+    // S3 Storage, Clipboard, Biometrics, and Settings state
+    in property <bool> clipboard-owned: false;
+    in property <string> clipboard-banner;
+    in property <string> clipboard-error;
+    in-out property <bool> settings-visible: false;
+    in-out property <int> settings-tab: 0; // 0 = General, 1 = Storage & Sync
+    in-out property <bool> settings-show-advanced: false;
+    in-out property <string> settings-clipboard-secs: "30";
+    in-out property <string> settings-idle-mins: "15";
+    in-out property <string> settings-new-storage-path;
+    in property <string> biometric-status: "Checking biometric availability…";
+    in property <bool> biometric-available: false;
+    in property <bool> biometric-enrolled: false;
+
     // Callbacks (typed Rust commands submitted off UI thread)
     callback retry();
     callback change-page(int);
@@ -173,6 +187,16 @@ export component AppWindow inherits Window {
     callback open-generator();
     callback regenerate-secret(bool); // true = passphrase, false = password
     callback apply-generated-secret();
+    // S3 storage & native service callbacks
+    callback sync-now();
+    callback copy-username();
+    callback copy-password();
+    callback clear-clipboard();
+    callback open-settings();
+    callback save-settings();
+    callback cancel-settings();
+    callback switch-storage-local(string);
+    callback toggle-biometric-enrollment();
 
     init => { Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
     changed dark => { Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
@@ -645,8 +669,16 @@ export component AppWindow inherits Window {
                 clicked => { root.start-new-entry(); }
             }
             Button {
+                text: @tr("Sync");
+                clicked => { root.sync-now(); }
+            }
+            Button {
                 text: @tr("Generator");
                 clicked => { root.open-generator(); }
+            }
+            Button {
+                text: @tr("Settings");
+                clicked => { root.open-settings(); }
             }
             Button {
                 text: root.dark ? @tr("Light") : @tr("Dark");
@@ -656,6 +688,24 @@ export component AppWindow inherits Window {
             Button {
                 text: @tr("Lock");
                 clicked => { root.lock-vault(); }
+            }
+        }
+
+        // Active clipboard ownership / countdown banner (metadata only)
+        if root.clipboard-owned || root.clipboard-error != "": Rectangle {
+            background: root.clipboard-error != "" ? root.warn-bg : root.accent-soft;
+            border-color: root.line; border-width: 1px; border-radius: 8px;
+            HorizontalLayout {
+                padding: 8px; spacing: 10px;
+                Text {
+                    text: root.clipboard-error != "" ? root.clipboard-error : root.clipboard-banner;
+                    color: root.clipboard-error != "" ? root.warn-fg : root.ink;
+                    font-size: 13px; vertical-alignment: center; horizontal-stretch: 1;
+                }
+                Button {
+                    text: root.clipboard-error != "" ? @tr("Retry Clear") : @tr("Clear Clipboard");
+                    clicked => { root.clear-clipboard(); }
+                }
             }
         }
 
@@ -977,7 +1027,11 @@ export component AppWindow inherits Window {
                         if root.detail-username != "": VerticalLayout {
                             spacing: 3px;
                             Text { text: @tr("Username"); color: root.muted; font-size: 12px; font-weight: 600; }
-                            Text { text: root.detail-username; color: root.ink; wrap: word-wrap; }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Text { text: root.detail-username; color: root.ink; wrap: word-wrap; horizontal-stretch: 1; vertical-alignment: center; }
+                                Button { text: @tr("Copy"); clicked => { root.copy-username(); } }
+                            }
                         }
 
                         VerticalLayout {
@@ -992,6 +1046,7 @@ export component AppWindow inherits Window {
                                     horizontal-stretch: 1;
                                     wrap: word-wrap;
                                 }
+                                Button { text: @tr("Copy"); clicked => { root.copy-password(); } }
                                 Button {
                                     text: root.detail-password-revealed ? @tr("Hide") : @tr("Reveal");
                                     clicked => { root.detail-password-revealed = !root.detail-password-revealed; }
@@ -1142,6 +1197,122 @@ export component AppWindow inherits Window {
                     primary: true;
                     clicked => { root.apply-generated-secret(); }
                 }
+            }
+        }
+    }
+
+    // ==================== SETTINGS MODAL OVERLAY ====================
+    if root.settings-visible: Rectangle {
+        background: root.surface;
+        border-color: root.line; border-width: 1px; border-radius: 12px;
+        width: 620px; height: 470px;
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        VerticalLayout {
+            padding: 24px; spacing: 14px;
+            HorizontalLayout {
+                spacing: 10px;
+                Text {
+                    text: @tr("Settings");
+                    color: root.ink; font-size: 20px; font-weight: 700;
+                    horizontal-stretch: 1; vertical-alignment: center;
+                }
+                Button {
+                    text: @tr("General");
+                    primary: root.settings-tab == 0;
+                    clicked => { root.settings-tab = 0; }
+                }
+                Button {
+                    text: @tr("Storage & Sync");
+                    primary: root.settings-tab == 1;
+                    clicked => { root.settings-tab = 1; }
+                }
+            }
+
+            Rectangle { height: 1px; background: root.line; }
+
+            if root.settings-tab == 0: VerticalLayout {
+                vertical-stretch: 1; spacing: 14px; alignment: start;
+                HorizontalLayout {
+                    spacing: 12px;
+                    VerticalLayout {
+                        horizontal-stretch: 1; spacing: 4px;
+                        Text { text: @tr("Clipboard Auto-Clear (seconds)"); color: root.ink; font-weight: 600; }
+                        LineEdit { text <=> root.settings-clipboard-secs; placeholder-text: "30"; }
+                    }
+                    VerticalLayout {
+                        horizontal-stretch: 1; spacing: 4px;
+                        Text { text: @tr("Idle Auto-Lock (minutes)"); color: root.ink; font-weight: 600; }
+                        LineEdit { text <=> root.settings-idle-mins; placeholder-text: "15"; }
+                    }
+                }
+                CheckBox {
+                    text: @tr("Use Dark Theme");
+                    checked <=> root.dark;
+                }
+                Rectangle {
+                    background: root.surface-alt; border-color: root.line; border-width: 1px; border-radius: 8px;
+                    HorizontalLayout {
+                        padding: 12px; spacing: 10px;
+                        VerticalLayout {
+                            horizontal-stretch: 1; spacing: 3px;
+                            Text { text: @tr("Biometric Quick-Unlock"); color: root.ink; font-weight: 600; }
+                            Text { text: root.biometric-status; color: root.muted; font-size: 12px; wrap: word-wrap; }
+                        }
+                        Button {
+                            text: root.biometric-enrolled ? @tr("Revoke") : @tr("Enroll");
+                            enabled: root.biometric-available;
+                            clicked => { root.toggle-biometric-enrollment(); }
+                        }
+                    }
+                }
+            }
+
+            if root.settings-tab == 1: VerticalLayout {
+                vertical-stretch: 1; spacing: 12px; alignment: start;
+                Rectangle {
+                    background: root.accent-soft; border-color: root.line; border-width: 1px; border-radius: 8px;
+                    HorizontalLayout {
+                        padding: 12px; spacing: 10px;
+                        VerticalLayout {
+                            horizontal-stretch: 1; spacing: 3px;
+                            Text { text: @tr("Managed Storage Binding"); color: root.ink; font-weight: 600; }
+                            Text { text: root.vault-provider-label; color: root.muted; font-size: 12px; }
+                        }
+                        Button { text: @tr("Sync Now"); primary: true; clicked => { root.sync-now(); } }
+                    }
+                }
+                VerticalLayout {
+                    spacing: 4px;
+                    Text { text: @tr("Switch Local Storage Destination (reconciles before switching)"); color: root.ink; font-weight: 600; font-size: 13px; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        LineEdit {
+                            horizontal-stretch: 1;
+                            text <=> root.settings-new-storage-path;
+                            placeholder-text: "/path/to/new-storage.kdbx";
+                        }
+                        Button {
+                            text: @tr("Reconcile & Switch");
+                            clicked => { root.switch-storage-local(root.settings-new-storage-path); }
+                        }
+                    }
+                }
+                Button {
+                    text: root.settings-show-advanced ? @tr("▾ Hide Advanced WebDAV Options") : @tr("▸ Advanced WebDAV Options");
+                    clicked => { root.settings-show-advanced = !root.settings-show-advanced; }
+                }
+                if root.settings-show-advanced: Text {
+                    text: @tr("Upload strategy: TempPutThenMove · Custom CA pinning and digest/bearer auth configured per binding.");
+                    color: root.muted; font-size: 12px; wrap: word-wrap;
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+                Rectangle { horizontal-stretch: 1; background: transparent; }
+                Button { text: @tr("Cancel"); clicked => { root.cancel-settings(); } }
+                Button { text: @tr("Save Settings"); primary: true; clicked => { root.save-settings(); } }
             }
         }
     }

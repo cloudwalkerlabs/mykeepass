@@ -3771,6 +3771,7 @@ dependencies = [
  "mykeepass-sync-webdav",
  "secrecy",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
  "tracing",
