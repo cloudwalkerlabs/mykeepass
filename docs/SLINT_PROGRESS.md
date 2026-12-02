@@ -17,6 +17,9 @@ S0–S4's acceptance evidence exists; do not infer completion from a screenshot.
 - No production vaults, keychain, clipboard, provider endpoints or native
   messaging manifests are used by the preview/tests.
 
+- Continuation PR: [#17 — registry paging, native smoke and baseline evidence](https://github.com/cloudwalkerlabs/mykeepass/pull/17)
+  (draft). All commits are on `feat/slint-native-baselines`.
+
 ## Current implementation
 
 - Separate `mykeepass-slint-view` and opt-in `mykeepass-slint-app` crates.
@@ -114,6 +117,11 @@ generation passes and contains the notice. The global license list is unchanged.
   p95 0.338 ms; changed-query 10k search n=50 p95 1.216 ms; typed worker
   receipt n=200 p95 0.012 ms; production-KDF unlock n=20 p95 114.816 ms.
   These headless values do **not** satisfy native window/resource gates.
+- Final Linux Slint release tests pass (all 5 tests) under the service-disabled
+  private display wrapper. Local workspace tests pass (152 plus 4 opt-in
+  ignores), strict workspace Clippy passes after factoring the diagnostic task
+  driver, audit passes with 12 existing warnings, offline license generation
+  passes and all-target graph has no `wgpu`/`lru`.
 - S0 paging suite: 5 tests pass (including rendered pointer delivery), policy
   checker and all 9 policy tests pass. Native measurements are next.
 
@@ -170,7 +178,8 @@ declared passed. Capture reproduction and scenario mapping are in
 - [x] Opt-in launcher, bounded startup worker, shared config/path identity and isolated tests.
 - [x] Inventory retained scenarios and reproducible rendered screenshots.
 - [x] Confirm Linux/Windows CI build and isolated-test results (run 46869456472).
-- [ ] Confirm native shell launch on each OS.
+- [x] Confirm macOS/Linux native software shell launch and retain reviewed screenshots.
+- [ ] Confirm Windows native smoke CI and review its PNG artifact.
 - [ ] Capture paired native Iced baseline on all three OSes using the fixed
   protocol, production KDF and isolated session/data. Record revision, hardware,
   renderer, features, power state, sample distributions, RSS and size.
