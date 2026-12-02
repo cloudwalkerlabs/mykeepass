@@ -8,10 +8,12 @@ S0–S4's acceptance evidence exists; do not infer completion from a screenshot.
 
 - Started 2026-12-02 from fetched `origin/main` **67c2576** on
   `feat/slint-desktop`, merging it into the existing planning worktree.
+- Continuation started 2026-12-02 from freshly fetched `origin/main` **bf5fe07**,
+  which includes merged PR #16, on `feat/slint-native-baselines`.
 - S0 implementation is in progress. S1–S5 remain pending.
 - Continuation PR: [#16 — Slint S0 foundation and screenshots](https://github.com/cloudwalkerlabs/mykeepass/pull/16)
-  (draft). Branch: `feat/slint-desktop`. Read the PR's current checks before
-  continuing, fix failures, then finish the S0 exit list.
+  (merged into `bf5fe07`). Previous branch: `feat/slint-desktop`.
+  Continue from `feat/slint-native-baselines`; finish the S0 exit list.
 - No production vaults, keychain, clipboard, provider endpoints or native
   messaging manifests are used by the preview/tests.
 
@@ -70,7 +72,10 @@ Clippy could not compile `yeslogic-fontconfig-sys`: `pkg-config` could not find
 headers in addition to the runtime fonts used by Iced. CI now installs
 `libfontconfig1-dev` and `fonts-dejavu-core` explicitly. Release packaging still
 builds only the default Iced app/proxy, so its build dependencies are unchanged.
-Replacement CI results will be recorded after the rerun; no gate is bypassed.
+Run [46869456472](https://github.com/cloudwalkerlabs/mykeepass/actions/runs/46869456472)
+passed Rust, Slint Windows build/isolated tests, licenses and packaging lint
+before PR #16 merged. Linux/Windows compilation is confirmed; this does not
+establish native launch, baselines or installed attribution.
 
 ### Verified checkpoint: `c1f3321` (2026-12-02)
 
@@ -109,7 +114,8 @@ declared passed. Capture reproduction and scenario mapping are in
 - [x] Scope royalty-free acceptance, verify/bundle notice, expose AboutSlint.
 - [x] Opt-in launcher, bounded startup worker, shared config/path identity and isolated tests.
 - [x] Inventory retained scenarios and reproducible rendered screenshots.
-- [ ] Confirm Linux/Windows CI results and native shell launch on each OS.
+- [x] Confirm Linux/Windows CI build and isolated-test results (run 46869456472).
+- [ ] Confirm native shell launch on each OS.
 - [ ] Capture paired native Iced baseline on all three OSes using the fixed
   protocol, production KDF and isolated session/data. Record revision, hardware,
   renderer, features, power state, sample distributions, RSS and size.

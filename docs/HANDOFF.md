@@ -11,7 +11,8 @@ hard invariants.
   integration. Follow [SLINT_MIGRATION.md](SLINT_MIGRATION.md): S0 dependencies,
   licensing/generated-code policy and baselines; S1 managed-vault slice; S2
   editing/tools; S3 storage/native parity; S4 qualification; S5 default cutover.
-  S0 implementation is in progress on `feat/slint-desktop`; see the live
+  S0 foundation merged in PR #16 (`bf5fe07`); continuation is on
+  `feat/slint-native-baselines`. See the live
   [implementation log](SLINT_PROGRESS.md) for code, checks, blockers and the
   next ready task. Iced remains the working
   default until every desktop parity/security/resource/release gate passes.
@@ -19,7 +20,8 @@ hard invariants.
   Disposable Slint POCs were reviewed and discarded, not promoted to production.
   Current S0 checkpoint `c1f3321` has the pinned software shell, generated-code
   and license guards, shared desktop-config extraction, startup/render tests
-  and reviewed `docs/screenshots/slint-s0-*` images. Local strict Clippy and
+  and reviewed `docs/screenshots/slint-s0-*` images. Linux and Windows CI
+  passed in run 46869456472. Local strict Clippy and
   151 workspace tests pass. S0 native baselines/three-OS qualification remain
   open; S1–S5 have not started. Use [SLINT_PARITY.md](SLINT_PARITY.md) for the
   exact retained oracle tests and missing replacement coverage.
