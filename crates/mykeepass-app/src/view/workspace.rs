@@ -66,8 +66,17 @@ fn top_toolbar<'a>(app: &'a MyKeePassApp, snap: &'a UiVaultSnapshot) -> Element<
     .max_width(640)
     .width(Length::Fill);
 
-    let (sync_label, sync_color) =
+    let (mut sync_label, mut sync_color) =
         theme::sync_status_badge(app.sync_snapshot.status, &active_theme);
+    if app.sync_snapshot.last_error.is_some() {
+        sync_label = "Storage needs attention";
+        sync_color = palette.warning;
+    } else if app.sync_snapshot.pending_local_changes
+        && app.sync_snapshot.status == mykeepass_sync::SyncStatus::Idle
+    {
+        sync_label = "Sync pending";
+        sync_color = palette.warning;
+    }
     let sync_pill = button(
         row![
             lucide::cloud().size(13).color(sync_color),
@@ -548,10 +557,11 @@ fn status_bar<'a>(app: &'a MyKeePassApp, snap: &'a UiVaultSnapshot) -> Element<'
     let active_theme = app.theme();
     let palette = Palette::from_theme(&active_theme);
 
-    let path_str = snap
-        .path
-        .as_ref()
-        .map_or_else(|| "Unsaved vault".to_owned(), |p| p.display().to_string());
+    let path_str = if snap.dirty {
+        "Saving on this device…"
+    } else {
+        "Saved on this device"
+    };
 
     let version_text = match snap.format_version {
         FormatVersion::V3_1 => "KDBX 3.1",

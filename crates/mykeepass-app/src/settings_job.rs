@@ -119,7 +119,7 @@ pub(crate) fn resolve_auth(
 
 /// A prepared HTTP client; debug output deliberately omits credentials.
 #[derive(Clone)]
-pub struct PreparedClient(pub(crate) Arc<WebDavClient>);
+pub struct PreparedClient(pub(crate) Arc<dyn mykeepass_sync::StorageProvider>);
 
 impl std::fmt::Debug for PreparedClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

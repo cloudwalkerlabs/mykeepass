@@ -254,6 +254,26 @@ impl VaultService {
         Ok(())
     }
 
+    /// Validates encrypted staging before promoting it to a private working copy.
+    /// Existing private bytes remain untouched on decryption/validation failure.
+    /// Call only on a vault worker, with app-owned staging and destination paths.
+    /// # Errors
+    /// Returns filesystem, credentials, or codec errors without registering a path.
+    pub fn open_staged_file(
+        &mut self,
+        staging: &std::path::Path,
+        working: PathBuf,
+        credentials: MasterCredentials,
+    ) -> Result<(), VaultError> {
+        let bytes = std::fs::read(staging)?;
+        self.open_bytes(&bytes, credentials)?;
+        mykeepass_kdbx::atomic_write(&working, &bytes)?;
+        if let Some(unlocked) = &mut self.state {
+            unlocked.path = Some(working);
+        }
+        Ok(())
+    }
+
     /// Returns a read-only reference to the unlocked [`Database`].
     ///
     /// # Errors

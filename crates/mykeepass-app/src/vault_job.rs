@@ -85,6 +85,7 @@ impl LockRequest {
 
 pub(crate) struct UnlockRequest {
     pub path: PathBuf,
+    pub staged: Option<PathBuf>,
     pub password: Option<SecretString>,
     pub keyfile: Option<PathBuf>,
     pub create: Option<(String, DatabaseConfig)>,
@@ -102,6 +103,8 @@ pub struct UnlockedVault {
     pub(crate) path: PathBuf,
     pub(crate) password: Option<SecretString>,
     pub(crate) keyfile: Option<PathBuf>,
+    pub(crate) managed: Option<Box<mykeepass_sync::managed::ManagedSync>>,
+    pub(crate) new_registration: bool,
     pub(crate) notice: &'static str,
 }
 
@@ -136,9 +139,15 @@ impl UnlockRequest {
             vault.save_as(&self.path).map_err(|e| e.to_string())?;
             "New KDBX 4.1 vault created and saved"
         } else {
-            vault
-                .open_file(&self.path, credentials)
-                .map_err(|e| e.to_string())?;
+            if let Some(staging) = self.staged {
+                let result = vault.open_staged_file(&staging, self.path.clone(), credentials);
+                let _ = std::fs::remove_file(staging);
+                result.map_err(|e| e.to_string())?;
+            } else {
+                vault
+                    .open_file(&self.path, credentials)
+                    .map_err(|e| e.to_string())?;
+            }
             if biometric {
                 "Vault unlocked with biometrics"
             } else {
@@ -150,6 +159,8 @@ impl UnlockRequest {
             .build(&vault, &mut cache)
             .map_err(|error| error.to_string())?;
         Ok(UnlockedVault {
+            managed: None,
+            new_registration: false,
             snapshot,
             projection_cache: Arc::new(std::sync::Mutex::new(cache)),
             vault: Arc::new(Mutex::new(vault)),

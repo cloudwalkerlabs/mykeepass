@@ -301,7 +301,7 @@ mykeepass/
 
 ### 4.3 Managed Storage & Entry-Level Background Sync (`mykeepass-sync`, `mykeepass-sync-webdav`, `mykeepass-merge`)
 
-**Accepted target, implementation pending:**
+**Implemented in the Iced shell (S1–S3):**
 [ADR 0009](adr/0009-private-working-copy-and-unified-storage-sync.md) supersedes
 the remote-only model. Each vault has a durable encrypted private working copy
 in app data/state and one user-selected storage target: local file or WebDAV.
@@ -313,21 +313,29 @@ revision and sync status; credentials stay in `SecretStore`.
 Both providers fetch and validate current storage, use the existing lossless
 entry-level merger, back up and commit the merged private copy, then publish
 conditionally and atomically. Revision conflicts re-fetch/re-merge, and failed
-publication retains pending edits. Local files need a new provider with revision
-validation and coordinated atomic replacement; rename alone cannot guarantee
-compare-and-swap against arbitrary writers. Specify platform guarantees and fail
-recoverably when required coordination is unavailable. Never silently overwrite
+publication retains pending edits. `mykeepass-sync::local::LocalFileStorage`
+uses content-digest revisions, atomic create-only hard links, and explicit
+advisory coordination for replacement. Its default strict mode rejects
+replacement without coordination. The desktop opts into the ordinary-file
+advisory guarantee: cooperating processes serialize, while noncooperating writes
+in the final check/rename window cannot be excluded. Rename alone is never
+claimed as arbitrary-writer CAS. Unsupported operations return capability errors. Never silently overwrite
 or recreate a missing registered target. The private-copy commit and provider
 publication need durable recovery across interruptions, not a distributed atomic
 transaction. See [PLAN S1–S3](PLAN.md#s1--managed-vault-persistence-and-provider-contract)
-for implementation and acceptance gates in the current Iced app; KMP is out of
-scope for this correction.
+for implementation and acceptance evidence in the current Iced app; KMP is out
+of scope for this correction.
 
-The existing WebDAV API and merger below are reusable implementation foundations;
-`RemoteStorage` must be generalized to a provider-neutral contract with a local
-adapter before this accepted model is complete.
+`mykeepass-core::managed` owns independent atomic per-vault records and encrypted
+working copies. Publication records acknowledge a private ciphertext digest;
+subsequent saves are durably pending even if interrupted before metadata writes.
+`mykeepass-sync::managed` serializes acknowledgements through the vault worker.
+`mykeepass-app::{managed_job,state::managed_ui}` own asynchronous onboarding,
+provider restoration, staging validation, registry generations, and Storage
+transitions. Private state lives under `AppPaths::managed_dir` in app-local data;
+global preferences do not serialize former recent-file or global WebDAV fields.
 
-- **Modular `RemoteStorage` trait:**
+- **Modular `StorageProvider` trait (`RemoteStorage` API alias):**
   - `test_connection() -> Result<ServerCapabilities, SyncError>`
   - `stat(path) -> Result<Option<RemoteMetadata>, SyncError>` (ETag, Last-Modified, length)
   - `download(path) -> Result<RemoteBlob, SyncError>`
@@ -354,7 +362,7 @@ adapter before this accepted model is complete.
 
 ### 4.4 Desktop Platform & Iced GUI (`mykeepass-platform-desktop`, `mykeepass-app`)
 
-**Planned storage/startup replacement (ADR 0009):** loading → managed-vault
+**Implemented storage/startup workflow (ADR 0009):** loading → managed-vault
 chooser → Create/Open → Local file/WebDAV configuration → create credentials or
 unlock → workspace. Existing registered vaults unlock their private copy even
 offline and reconcile in the background. Initial open requires fetching the
@@ -365,9 +373,9 @@ storage**, with last success and retry. Storage changes validate/merge before
 switching the binding. The app is pre-release; no migration of earlier app data
 or settings is required. Existing user-selected KDBX files use the normal Open
 flow.
-These changes target Iced; the following describes its current feature set.
+These changes target Iced; Compose remains on its existing separate migration track.
 
-- **Iced (`tiny-skia`) UI:** Unlock/Create view, 3-pane workspace (Group Tree | Searchable Entry List | Entry Inspector with attachments, passkey indicator, and history diff/restore), Password Generator modal, WebDAV Sync status pill & settings, Browser Integration settings & approval modals.
+- **Iced (`tiny-skia`) UI:** Unlock/Create view, 3-pane workspace (Group Tree | Searchable Entry List | Entry Inspector with attachments, passkey indicator, and history diff/restore), Password Generator modal, per-vault Storage status/settings, Browser Integration settings & approval modals.
 - **OS Biometric Quick-Unlock:**
   - macOS: `LAContext` (`evaluatePolicy`) gating a sealed quick-unlock key (works cleanly with the org's self-signed `MACOS_CERT_P12` without Apple Developer ID Data Protection Keychain entitlements).
   - Windows: Windows Hello (`UserConsentVerifier`) + DPAPI / Credential Manager.

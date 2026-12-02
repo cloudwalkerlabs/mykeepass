@@ -7,7 +7,7 @@ use iced::widget::{
 use iced::{Alignment, Element, Length};
 use iced_fonts::lucide;
 use mykeepass_core::Capitalization;
-use mykeepass_platform_desktop::{ThemePreference, WebDavAuthKind, WebDavUploadMode};
+use mykeepass_platform_desktop::ThemePreference;
 use secrecy::ExposeSecret;
 
 use super::text;
@@ -318,257 +318,6 @@ pub fn settings_modal(app: &MyKeePassApp) -> Element<'_, Message> {
     .spacing(8)
     .align_y(Alignment::Center);
 
-    let (sync_label, sync_color) =
-        theme::sync_status_badge(app.sync_snapshot.status, &active_theme);
-    let last_sync_str = app.sync_snapshot.last_sync_at.map_or_else(
-        || "Never".to_owned(),
-        |dt| dt.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
-    );
-
-    let mut webdav_section = column![
-        row![
-            lucide::cloud().size(15).color(palette.accent),
-            text("Vault sync").size(16),
-            space::horizontal(),
-            container(text(sync_label).size(13))
-                .padding([2, 8])
-                .style(move |_| theme::pill_style(sync_color)),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center),
-        text(format!("Last synced: {last_sync_str}"))
-            .size(13)
-            .color(palette.text_muted),
-        container(
-            checkbox(s.webdav_enabled)
-                .label("Sync automatically while this vault is unlocked")
-                .on_toggle(Message::SettingsToggleWebDav)
-                .size(16),
-        )
-        .id(super::ids::SETTINGS_ENABLE_WEBDAV),
-    ]
-    .spacing(18);
-
-    if let Some(last_err) = &app.sync_snapshot.last_error {
-        webdav_section = webdav_section.push(
-            container(text(format!("Last sync error: {last_err}")).size(14))
-                .padding(12)
-                .width(Length::Fill)
-                .style(move |_| theme::banner_style(palette.danger)),
-        );
-    }
-
-    webdav_section = webdav_section.push(
-        row![
-            column![
-                text("WebDAV Base URL").size(14).color(palette.text_muted),
-                text_input(
-                    "https://cloud.example.com/remote.php/dav/files/alice/",
-                    &s.base_url
-                )
-                .id(super::ids::SETTINGS_BASE_URL)
-                .on_input(Message::SettingsBaseUrlChanged)
-                .padding(12)
-                .style(theme::input_style),
-            ]
-            .spacing(8)
-            .width(Length::FillPortion(3)),
-            column![
-                text("Remote Vault Path").size(14).color(palette.text_muted),
-                text_input("vault.kdbx", &s.remote_path)
-                    .id(super::ids::SETTINGS_REMOTE_PATH)
-                    .on_input(Message::SettingsRemotePathChanged)
-                    .padding(12)
-                    .style(theme::input_style),
-            ]
-            .spacing(8)
-            .width(Length::FillPortion(1)),
-        ]
-        .spacing(18),
-    );
-
-    webdav_section = webdav_section.push(
-        row![
-            column![
-                text("Authentication").size(14).color(palette.text_muted),
-                pick_list(
-                    WebDavAuthKind::ALL,
-                    Some(s.auth_kind),
-                    Message::SettingsAuthKindChanged,
-                )
-                .style(theme::pick_list_style)
-                .menu_style(theme::menu_style)
-                .padding(10)
-                .font(theme::UI_FONT)
-                .width(Length::Fill),
-            ]
-            .spacing(8)
-            .width(Length::Fill),
-        ]
-        .spacing(18),
-    );
-
-    if s.auth_kind != WebDavAuthKind::None {
-        let secret_placeholder = if s.has_stored_secret {
-            "Stored in OS Keychain (leave blank to keep)"
-        } else if s.auth_kind == WebDavAuthKind::Bearer {
-            "Enter Bearer token (saved in OS Keychain)"
-        } else {
-            "Enter password / app password (saved in OS Keychain)"
-        };
-
-        let mut cred_row = row![].spacing(18);
-        if s.auth_kind != WebDavAuthKind::Bearer {
-            cred_row = cred_row.push(
-                column![
-                    text("Username").size(14).color(palette.text_muted),
-                    text_input("alice", &s.username)
-                        .id(super::ids::SETTINGS_USERNAME)
-                        .on_input(Message::SettingsUsernameChanged)
-                        .padding(12)
-                        .style(theme::input_style),
-                ]
-                .spacing(8)
-                .width(Length::FillPortion(2)),
-            );
-        }
-        cred_row = cred_row.push(
-            column![
-                text(if s.auth_kind == WebDavAuthKind::Bearer {
-                    "Bearer Token (Keychain)"
-                } else {
-                    "Password / App Password (Keychain)"
-                })
-                .size(14)
-                .color(palette.text_muted),
-                row![
-                    text_input(secret_placeholder, &s.secret_input)
-                        .secure(!s.show_secret)
-                        .id(super::ids::SETTINGS_SECRET)
-                        .on_input(Message::SettingsSecretChanged)
-                        .padding(12)
-                        .width(Length::Fill)
-                        .style(theme::input_style),
-                    button(if s.show_secret {
-                        lucide::eye_off().size(14)
-                    } else {
-                        lucide::eye().size(14)
-                    })
-                    .padding([8, 10])
-                    .style(theme::secondary_button)
-                    .on_press(Message::SettingsToggleShowSecret),
-                ]
-                .spacing(6),
-            ]
-            .spacing(8)
-            .width(Length::FillPortion(3)),
-        );
-        webdav_section = webdav_section.push(cred_row);
-    }
-
-    webdav_section = webdav_section.push(
-        button(
-            text(if s.advanced_sync {
-                "Hide advanced options"
-            } else {
-                "Advanced options"
-            })
-            .size(14),
-        )
-        .padding([10, 14])
-        .style(theme::secondary_button)
-        .on_press(Message::SettingsToggleAdvanced),
-    );
-    if s.advanced_sync {
-        webdav_section = webdav_section.push(
-            column![
-                text("Upload Strategy").size(14).color(palette.text_muted),
-                pick_list(
-                    WebDavUploadMode::ALL,
-                    Some(s.upload_strategy),
-                    Message::SettingsUploadStrategyChanged,
-                )
-                .style(theme::pick_list_style)
-                .menu_style(theme::menu_style)
-                .padding(10)
-                .font(theme::UI_FONT)
-                .width(Length::Fill),
-            ]
-            .spacing(8)
-            .width(Length::Fill),
-        );
-        webdav_section = webdav_section.push(
-            row![
-                column![
-                    text("Custom certificate (PEM)")
-                        .size(14)
-                        .color(palette.text_muted),
-                    row![
-                        text_input("/path/to/ca.pem", &s.custom_ca_path)
-                            .on_input(Message::SettingsCustomCaPathChanged)
-                            .padding(12)
-                            .width(Length::Fill)
-                            .style(theme::input_style),
-                        button(text("Browse").size(14))
-                            .padding([8, 10])
-                            .style(theme::secondary_button)
-                            .on_press(Message::SettingsBrowseCustomCa),
-                    ]
-                    .spacing(6),
-                ]
-                .spacing(8)
-                .width(Length::FillPortion(3)),
-                column![
-                    text("Poll Interval (s)").size(14).color(palette.text_muted),
-                    text_input("300", &s.poll_interval_input)
-                        .on_input(Message::SettingsPollIntervalChanged)
-                        .padding(12)
-                        .style(theme::input_style),
-                ]
-                .spacing(8)
-                .width(Length::FillPortion(1)),
-            ]
-            .spacing(18),
-        );
-
-        webdav_section = webdav_section.push(
-            row![
-                checkbox(s.pin_custom_ca_only)
-                    .label("Pin custom root CA only")
-                    .on_toggle(Message::SettingsTogglePinCustomCa)
-                    .size(15),
-            ]
-            .align_y(Alignment::Center),
-        );
-    }
-    webdav_section = webdav_section.push(
-        row![
-            space::horizontal(),
-            button(
-                text(if s.testing_connection {
-                    "Testing..."
-                } else {
-                    "Test Connection"
-                })
-                .size(14),
-            )
-            .padding([7, 12])
-            .style(theme::secondary_button)
-            .on_press(Message::SettingsTestConnection),
-        ]
-        .align_y(Alignment::Center),
-    );
-
-    if let Some((ok, msg)) = &s.test_result {
-        let color = if *ok { palette.success } else { palette.danger };
-        webdav_section = webdav_section.push(
-            container(text(msg).size(14))
-                .padding(12)
-                .width(Length::Fill)
-                .style(move |_| theme::banner_style(color)),
-        );
-    }
-
     // Security & Appearance section
     let mut security_section = column![
         row![
@@ -696,6 +445,8 @@ pub fn settings_modal(app: &MyKeePassApp) -> Element<'_, Message> {
                 lucide::check().size(14),
                 text(if app.settings_save_pending() {
                     "Saving…"
+                } else if s.sync_tab && app.managed.active.is_some() {
+                    "Apply storage"
                 } else {
                     "Save Settings"
                 })
@@ -711,6 +462,7 @@ pub fn settings_modal(app: &MyKeePassApp) -> Element<'_, Message> {
     .spacing(18)
     .align_y(Alignment::Center);
 
+    let webdav_section = storage_section(app);
     let modal_card = container(
         column![
             header,
@@ -720,7 +472,7 @@ pub fn settings_modal(app: &MyKeePassApp) -> Element<'_, Message> {
                     .padding([10, 18])
                     .style(theme::chip_button(!s.sync_tab))
                     .on_press(Message::SettingsSelectSync(false)),
-                button(text("Sync").size(15))
+                button(text("Storage").size(15))
                     .padding([10, 18])
                     .style(theme::chip_button(s.sync_tab))
                     .on_press(Message::SettingsSelectSync(true)),
@@ -759,4 +511,75 @@ pub fn settings_modal(app: &MyKeePassApp) -> Element<'_, Message> {
         .padding(24)
         .style(theme::modal_backdrop_style)
         .into()
+}
+
+#[allow(clippy::too_many_lines)]
+fn storage_section(app: &MyKeePassApp) -> iced::widget::Column<'_, Message> {
+    use mykeepass_core::managed::StorageBinding;
+    let ready = !app.settings_save_pending();
+    let Some(active) = &app.managed.active else {
+        return column![text("Open a vault to manage its storage.").size(16)];
+    };
+    let location = match &active.record.storage {
+        StorageBinding::LocalFile(path) => path.display().to_string(),
+        StorageBinding::WebDav {
+            base_url, resource, ..
+        } => format!("{base_url} · {resource}"),
+    };
+    let status =
+        if app.sync_snapshot.pending_local_changes || app.sync_snapshot.last_error.is_some() {
+            "Sync pending"
+        } else if app.sync_snapshot.last_sync_at.is_some() {
+            "Synced to storage"
+        } else {
+            "Checking storage…"
+        };
+    let last = app
+        .sync_snapshot
+        .last_sync_at
+        .map(|t| t.to_rfc3339())
+        .or_else(|| active.record.last_success.clone())
+        .unwrap_or("Never".into());
+    let last = chrono::DateTime::parse_from_rfc3339(&last).map_or(last.clone(), |time| {
+        time.format("%Y-%m-%d %H:%M UTC").to_string()
+    });
+    let mut section = column![
+        text("Vault storage").size(20),
+        text(location).size(14),
+        text("Your encrypted offline copy stays on this device. Accepted edits are saved here before syncing to storage.").size(14),
+        text(format!("{status} · Last success: {last}")).size(14),
+        button(text("Sync now")).style(theme::secondary_button).on_press_maybe(ready.then_some(Message::SyncNow)),
+        rule::horizontal(1),
+        text("Change location or repair access").size(16),
+        text("Existing destinations are merged before switching. Your previous storage file is kept.").size(14),
+        row![
+            button(text("Local file")).style(theme::chip_button(!app.managed.webdav)).on_press_maybe(ready.then_some(Message::StorageKind(false))),
+            button(text("WebDAV")).style(theme::chip_button(app.managed.webdav)).on_press_maybe(ready.then_some(Message::StorageKind(true))),
+        ].spacing(10),
+    ].spacing(14);
+    if app.managed.webdav {
+        section = section.push(super::unlock::webdav_fields(app, ready));
+        section = section.push(super::unlock::webdav_advanced(app, ready));
+    } else {
+        section = section.push(
+            row![
+                text_input("Choose a .kdbx storage file", &app.managed.storage_path)
+                    .padding(10)
+                    .style(theme::input_style)
+                    .on_input_maybe(ready.then_some(Message::StoragePathChanged)),
+                button(text("Browse"))
+                    .style(theme::secondary_button)
+                    .on_press_maybe(ready.then_some(Message::BrowseStorage)),
+            ]
+            .spacing(8),
+        );
+        section = section.push(text("Other password managers can edit this file. Avoid saving in two apps at the same time.").size(13));
+    }
+    if let Some(error) = &app.sync_snapshot.last_error {
+        section = section.push(text(error).size(14));
+    }
+    if let Some((_, message)) = &app.settings_modal.test_result {
+        section = section.push(text(message).size(14));
+    }
+    section
 }

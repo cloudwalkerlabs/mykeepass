@@ -126,6 +126,7 @@ impl SyncConfig {
 }
 
 enum Command {
+    Pause(oneshot::Sender<()>),
     Unlocked,
     Locked,
     LocalChanged,
@@ -181,6 +182,14 @@ impl SyncHandle {
         reply_rx
             .await
             .map_err(|_| SyncError::Transport("sync orchestrator dropped reply".into()))?
+    }
+
+    /// Pauses scheduling after any admitted cycle has completed.
+    pub async fn pause_and_wait(&self) {
+        let (sender, receiver) = oneshot::channel();
+        if self.tx.send(Command::Pause(sender)).await.is_ok() {
+            let _ = receiver.await;
+        }
     }
 
     /// Gracefully stops the background sync task and awaits its completion.
@@ -301,6 +310,10 @@ impl OrchestratorRunner {
                             self.backoff_deadline = None;
                             let result = self.execute_sync().await;
                             let _ = reply.send(result);
+                        }
+                        Some(Command::Pause(reply)) => {
+                            self.set_paused_locked();
+                            let _ = reply.send(());
                         }
                         Some(Command::Shutdown) | None => {
                             debug!("sync orchestrator shutting down");

@@ -38,7 +38,11 @@ impl LocalFileStorage {
 
 #[allow(clippy::needless_pass_by_value)] // Used directly as a map_err adapter.
 fn io_error(e: std::io::Error) -> SyncError {
-    SyncError::Transport(e.to_string())
+    if e.kind() == std::io::ErrorKind::Unsupported {
+        SyncError::Capability(e.to_string())
+    } else {
+        SyncError::Transport(e.to_string())
+    }
 }
 fn metadata(bytes: &[u8]) -> RemoteMetadata {
     RemoteMetadata {
@@ -134,7 +138,12 @@ impl StorageProvider for LocalFileStorage {
             let mut options = private_options();
             options.create_new(false).create(true);
             let lock = options.open(lock_path).map_err(io_error)?;
-            lock.try_lock().map_err(|_| SyncError::Conflict)?;
+            lock.try_lock().map_err(|error| match error {
+                std::fs::TryLockError::WouldBlock => SyncError::Conflict,
+                std::fs::TryLockError::Error(error) => {
+                    SyncError::Capability(format!("local writer coordination unavailable: {error}"))
+                }
+            })?;
             match &condition {
                 UploadCondition::IfMatch(expected) => {
                     let current = read(&path)?;

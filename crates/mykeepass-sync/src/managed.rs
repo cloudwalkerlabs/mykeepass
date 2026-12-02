@@ -27,10 +27,17 @@ impl ManagedSync {
         path: &str,
         session: &mut SyncSessionState,
         backup: Option<Arc<dyn BackupStore>>,
-        options: SyncCycleOptions,
+        mut options: SyncCycleOptions,
     ) -> Result<SyncOutcome, SyncError> {
-        session.target_registered = !self.record.initial_publication;
+        // A pending first publication may be an ambiguous earlier upload. Only
+        // reconcile the same vault identity; never merge an unrelated create
+        // collision automatically, even if it happens to use the same password.
+        if self.record.initial_publication {
+            options.merge_options.require_matching_root_uuid = true;
+        }
+        session.target_registered |= !self.record.initial_publication;
         let result = sync_once(vault, provider, path, session, backup, options).await?;
+        session.target_registered = true;
         let expected_revision = session.last_synced_local_revision;
         let context = self.clone();
         let revision = result.remote.etag.clone();

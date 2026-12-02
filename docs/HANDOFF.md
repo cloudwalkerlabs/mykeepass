@@ -6,17 +6,19 @@ hard invariants.
 
 ## Current status
 
-- **Immediate priority — storage model correction (S1/S2 engine implemented; S3 UI underway):**
-  [ADR 0009](adr/0009-private-working-copy-and-unified-storage-sync.md) requires
-  a durable encrypted working copy in app data/state, separate from the user's
-  chosen local-file or WebDAV storage. Both providers must use the same
-  fetch/entry-level merge/conditional atomic publish workflow. Implement
-  [PLAN S1–S3](PLAN.md#immediate-priority--managed-vault-storage-and-unified-sync-iced)
-  in the current Iced app, including managed-vault startup, per-vault Storage
-  settings, offline/pending status and recovery. The app is pre-release; no
-  legacy-data migration is required. KMP work is
-  out of scope for this priority. The completed phases below describe the older
-  file-first implementation and do not satisfy ADR 0009.
+- **Managed vault storage S1–S3 implemented in Iced:**
+  [ADR 0009](adr/0009-private-working-copy-and-unified-storage-sync.md) now has
+  private encrypted working copies and a stable per-vault registry under local
+  app data, shared local-file/WebDAV fetch/merge/conditional publication, durable
+  pending acknowledgements, and managed startup/Storage settings. Returning
+  vaults unlock offline; missing private copies require explicit validated
+  recovery. Settings reconcile a destination before switching the binding and
+  removal preserves user storage while warning about unsynced private changes.
+  No legacy app-state migration is provided. KMP stays unchanged for this work.
+  Local-file replacement has the explicit advisory-coordination limitation
+  recorded in ADR 0009; noncooperating simultaneous external writes cannot be
+  given filesystem CAS guarantees. Native Linux/Windows qualification remains
+  with CI/release validation; local evidence is macOS arm64.
 
 - **Compose migration M3 implemented (Conditional GO into M4); Iced remains default:**
   [ADR 0007](adr/0007-compose-multiplatform-and-embedded-json-rpc.md) adopts
@@ -132,12 +134,14 @@ hard invariants.
   remains in the build workflow. Headless tests inject the theme preference
   without calling macOS main-thread-only APIs.
 
-S1/S2 foundation now includes a private per-vault registry, ciphertext-based
-publication acknowledgements, local conditional provider, mandatory fetch/merge,
-private commit before upload, and explicit missing-target recovery. Focused core,
-sync, and loopback HTTP/HTTPS WebDAV suites pass on macOS. S3 integration and
-full workspace qualification remain outstanding. Local ordinary-file replacement
-uses the explicitly documented advisory coordination contract in ADR 0009.
+Storage verification includes a shared local/WebDAV conformance scenario for
+create collisions, concurrent revisions, conflict history, tombstones,
+attachments, persisted reopen, key mismatch, and corrupt storage. Iced tests
+cover first launch, provider onboarding, offline restart/unlock, staged recovery,
+change-storage, unsynced removal, and cancelling stalled transport on lock.
+Existing responsiveness regressions remain required. Capture actual tiny-skia
+previews with the ignored `capture_managed_storage` test and an isolated
+`MYKEEPASS_SCREENSHOT_DIR`; reviewed images live under `docs/screenshots/managed-*`.
 
 ## Desktop UI polish
 
@@ -245,12 +249,10 @@ Every PR must pass all of the following before merge:
 
 ## What to build next
 
-Implement [managed storage S1–S3](PLAN.md#immediate-priority--managed-vault-storage-and-unified-sync-iced)
-in Iced first: private working copies and registry, local/WebDAV provider parity,
-durable sync recovery, then startup/settings under ADR 0009. No legacy-data
-migration is required for this pre-release app.
-Use isolated state and loopback WebDAV tests. KMP/Compose work is deferred for
-this task; preserve its existing gates and historical evidence below.
+Managed storage S1–S3 is implemented in Iced. Preserve its shared provider
+conformance and private-state/lock/recovery regressions in follow-up work, and
+complete native Linux/Windows qualification through CI/release validation.
+KMP/Compose storage integration remains a separate task, not part of S1–S3.
 
 When resuming the separate Compose migration, start [M4 desktop feature parity](COMPOSE_MIGRATION.md#m4--reach-desktop-feature-parity)
 following M3's Conditional GO gate decision. Extend the frozen protocol contract

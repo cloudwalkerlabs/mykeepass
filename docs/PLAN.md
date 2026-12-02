@@ -11,11 +11,18 @@ checklist.
 storage model: the app always edits a private encrypted working copy in its
 data/state directory, and the user chooses **Local file** or **WebDAV** storage.
 Both providers always use the same fetch → entry-level merge → conditional atomic
-publish workflow. This is outstanding implementation work after historical
-Phases 1–3, not a claim that those phases already deliver this model. Implement
-it in the current Iced app; KMP/Compose changes are out of scope for this work.
+publish workflow. S1–S3 below are implemented in the current Iced app after the
+historical Phases 1–3. KMP/Compose changes are out of scope. macOS arm64 provides
+the current local verification evidence; native Linux/Windows qualification
+remains with CI/release checks. See ADR 0009 for the ordinary-file advisory
+coordination guarantee and its noncooperating-writer limitation.
 
 ### S1 — Managed vault persistence and provider contract
+
+**Implemented:** per-vault atomic registry, owner-only private directories/files
+on Unix, ciphertext acknowledgement digests, `StorageProvider` (`RemoteStorage`
+alias), local create-only/coordinated replacement, and strict conditional WebDAV.
+
 
 - Add a stable vault registry and private encrypted working copies, isolated from
   user-selected storage paths. Persist provider binding, revision, last success
@@ -32,6 +39,12 @@ it in the current Iced app; KMP/Compose changes are out of scope for this work.
   path falls back to unconditional overwrite.
 
 ### S2 — Reconcile every provider and recover pending work
+
+**Implemented:** shared mandatory fetch/merge, pre-publication private commit and
+backup, bounded revision retry, durable acknowledgement, and missing-target
+protection. The same provider conformance scenario runs against local files and
+loopback WebDAV; interruption/restart and worker-ordering regressions also pass.
+
 
 - Save accepted edits to the private KDBX first, then fetch/validate storage,
   merge using the existing lossless algorithm, back up and atomically commit the
@@ -50,6 +63,13 @@ it in the current Iced app; KMP/Compose changes are out of scope for this work.
   tests prove durable accepted edits and rejection of stale completions.
 
 ### S3 — Iced startup and storage settings
+
+**Implemented:** registry chooser, storage-before-credentials onboarding,
+validated encrypted staging, offline returning unlock, missing-copy recovery,
+per-vault Storage repair/change, status/retry, removal confirmation, and
+cancellation of stalled storage-change transport on lock. Screenshots use the
+isolated ignored `capture_managed_storage` test.
+
 
 - Startup: loading → managed-vault chooser (**Create vault** / **Open existing
   vault**) → **Local file** / **WebDAV** → native path picker or server/resource/

@@ -155,7 +155,14 @@ async fn try_initial_upload(
             guard.upgrade_to_v4_1()?;
         }
         let rev = guard.revision().ok_or(SyncError::VaultLocked)?;
-        let bytes = guard.export_bytes()?;
+        if guard.is_dirty() && guard.path().is_some() {
+            guard.save()?;
+        }
+        let bytes = if let Some(path) = guard.path() {
+            std::fs::read(path).map_err(VaultError::from)?
+        } else {
+            guard.export_bytes()?
+        };
         Ok((bytes, rev))
     })
     .await?;
@@ -257,18 +264,13 @@ async fn run_merge_retry_loop(
             Ok((upload_bytes, transport))
         })
         .await?;
-        let backup = backup_store.clone();
-        let committed = vault_job(vault, move |guard| {
-            if guard.revision() != Some(snapshot_rev) {
-                return Ok(None);
-            }
-            let revision = guard.commit_merged_database(
-                final_merged_db,
-                Some(&upload_bytes),
-                backup.as_deref(),
-            )?;
-            Ok(Some(revision))
-        })
+        let committed = commit_before_publish(
+            vault,
+            final_merged_db,
+            upload_bytes,
+            snapshot_rev,
+            backup_store.clone(),
+        )
         .await?;
         let Some(committed_rev) = committed else {
             continue;
@@ -415,38 +417,22 @@ async fn commit_pull_only(
     }))
 }
 
-#[cfg(test)]
-async fn commit_after_upload(
+async fn commit_before_publish(
     vault: &Arc<Mutex<VaultService>>,
-    uploaded_db: Database,
-    uploaded_bytes: Vec<u8>,
-    snapshot_rev: u64,
-    backup_store: Option<Arc<dyn BackupStore>>,
-    merge_options: MergeOptions,
-) -> Result<(u64, bool), SyncError> {
+    database: Database,
+    bytes: Vec<u8>,
+    expected_revision: u64,
+    backup: Option<Arc<dyn BackupStore>>,
+) -> Result<Option<u64>, SyncError> {
     vault_job(vault, move |guard| {
         if !guard.is_unlocked() {
-            // Vault was locked while upload finished; remote has our merged copy safely.
-            return Ok((snapshot_rev, false));
+            return Err(SyncError::VaultLocked);
         }
-
-        if guard.revision() == Some(snapshot_rev) {
-            let rev = guard.commit_merged_database(
-                uploaded_db,
-                Some(&uploaded_bytes),
-                backup_store.as_deref(),
-            )?;
-            Ok((rev, false))
-        } else {
-            // User edited local vault while upload was in flight! Merge those newest
-            // local edits on top of the uploaded state and mark pending_upload = true.
-            let latest_local = guard.database()?;
-            let re_merged =
-                merge_databases_with_options(latest_local, &uploaded_db, merge_options)?;
-            let rev =
-                guard.commit_merged_database(re_merged.database, None, backup_store.as_deref())?;
-            Ok((rev, true))
+        if guard.revision() != Some(expected_revision) {
+            return Ok(None);
         }
+        let revision = guard.commit_merged_database(database, Some(&bytes), backup.as_deref())?;
+        Ok(Some(revision))
     })
     .await
 }
@@ -583,15 +569,7 @@ mod worker_tests {
         };
         let shared = vault.clone();
         let committing = tokio::spawn(async move {
-            commit_after_upload(
-                &shared,
-                database,
-                Vec::new(),
-                revision,
-                Some(backup),
-                MergeOptions::default(),
-            )
-            .await
+            commit_before_publish(&shared, database, Vec::new(), revision, Some(backup)).await
         });
         let worker = tokio::time::timeout(Duration::from_secs(5), entered.recv())
             .await?
@@ -617,7 +595,8 @@ mod worker_tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn upload_commit_remerges_new_edits_and_does_not_reopen_locked_vault() -> TestResult {
+    async fn stale_prepublication_commit_preserves_new_edits_and_does_not_reopen_locked_vault()
+    -> TestResult {
         let vault = vault();
         let (uploaded, revision, root) = {
             let guard = vault.lock().await;
@@ -631,16 +610,9 @@ mod worker_tests {
         entry.set_plain_field(FIELD_TITLE, "Edit during upload");
         let uuid = entry.uuid;
         vault.lock().await.add_entry(root, entry)?;
-        let (_, pending) = commit_after_upload(
-            &vault,
-            uploaded.clone(),
-            Vec::new(),
-            revision,
-            None,
-            MergeOptions::default(),
-        )
-        .await?;
-        assert!(pending);
+        let committed =
+            commit_before_publish(&vault, uploaded.clone(), Vec::new(), revision, None).await?;
+        assert!(committed.is_none());
         assert!(vault.lock().await.database()?.find_entry(uuid).is_some());
         VaultWorker::new(vault.clone())
             .run(|vault| {
@@ -648,15 +620,10 @@ mod worker_tests {
                 Ok(())
             })
             .await?;
-        commit_after_upload(
-            &vault,
-            uploaded,
-            Vec::new(),
-            revision,
-            None,
-            MergeOptions::default(),
-        )
-        .await?;
+        assert!(matches!(
+            commit_before_publish(&vault, uploaded, Vec::new(), revision, None).await,
+            Err(SyncError::VaultLocked)
+        ));
         assert!(!vault.lock().await.is_unlocked());
         Ok(())
     }
@@ -682,15 +649,7 @@ mod worker_tests {
         let store = backup.clone();
         let db = database.clone();
         let committing = tokio::spawn(async move {
-            commit_after_upload(
-                &shared,
-                db,
-                Vec::new(),
-                revision,
-                Some(store),
-                MergeOptions::default(),
-            )
-            .await
+            commit_before_publish(&shared, db, Vec::new(), revision, Some(store)).await
         });
         tokio::time::timeout(Duration::from_secs(5), entered.recv())
             .await?
@@ -701,15 +660,7 @@ mod worker_tests {
         assert!(vault.lock().await.is_dirty());
         backup.fail.store(false, Ordering::SeqCst);
         release.send(())?;
-        commit_after_upload(
-            &vault,
-            database,
-            Vec::new(),
-            revision,
-            Some(backup),
-            MergeOptions::default(),
-        )
-        .await?;
+        commit_before_publish(&vault, database, Vec::new(), revision, Some(backup)).await?;
         assert!(vault.lock().await.is_unlocked());
         Ok(())
     }

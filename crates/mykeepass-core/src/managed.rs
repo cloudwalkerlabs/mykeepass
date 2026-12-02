@@ -4,7 +4,7 @@
 //! automatically makes publication pending, even after a crash before metadata
 //! could be updated. An interrupted publication is always reconciled by fetching.
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -192,13 +192,6 @@ impl ManagedVaultStore {
         }
         Ok(())
     }
-}
-
-/// Reads encrypted bytes without interpreting them. Never call in UI callbacks.
-/// # Errors
-/// Returns filesystem errors.
-pub fn encrypted_copy(path: &Path) -> std::io::Result<Vec<u8>> {
-    std::fs::read(path)
 }
 
 #[cfg(test)]
