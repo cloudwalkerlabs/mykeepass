@@ -50,7 +50,11 @@ jobs:
             exit 1
           fi
           if grep -q '^wgpu ' "$RUNNER_TEMP/mykeepass-dependencies.txt"; then
-            echo "wgpu is now selected; iced must stay on tiny-skia"
+            echo "wgpu is now selected; Slint must stay on software rendering"
+            exit 1
+          fi
+          if grep -q '^iced ' "$RUNNER_TEMP/mykeepass-dependencies.txt"; then
+            echo "iced is still in the workspace dependency tree after S5 cutover"
             exit 1
           fi
 
@@ -101,7 +105,7 @@ jobs:
       - name: Native Slint software window smoke in a private display session
         timeout-minutes: 5
         run: |
-          cargo build -p mykeepass-slint-app --example native_smoke --locked
+          cargo build -p mykeepass-app --example native_smoke --locked
           smoke_dir=$(mktemp -d)
           trap 'rm -rf "$smoke_dir"' EXIT
           tools/run_isolated_desktop.sh \
@@ -127,13 +131,13 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build -p mykeepass-slint-app --locked
-      - run: cargo test -p mykeepass-app-model -p mykeepass-slint-app --all-targets --locked
+      - run: cargo build -p mykeepass-app --locked
+      - run: cargo test -p mykeepass-app-model -p mykeepass-app --all-targets --locked
       - name: Native Slint software window smoke
         timeout-minutes: 2
         shell: pwsh
         run: |
-          cargo build -p mykeepass-slint-app --example native_smoke --locked
+          cargo build -p mykeepass-app --example native_smoke --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $smoke = Join-Path $env:RUNNER_TEMP ("slint-native-" + [guid]::NewGuid())
           New-Item -ItemType Directory -Path $smoke | Out-Null
@@ -151,7 +155,7 @@ jobs:
         shell: pwsh
         run: |
           $env:MYKEEPASS_SCREENSHOT_DIR = Join-Path $env:RUNNER_TEMP "slint-screenshots"
-          cargo test -p mykeepass-slint-app --test view --locked
+          cargo test -p mykeepass-app --test view --locked
       - uses: actions/upload-artifact@v6
         with:
           name: slint-windows-software-layouts

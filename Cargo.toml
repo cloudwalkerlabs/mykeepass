@@ -16,7 +16,6 @@ members = [
     "crates/mykeepass-app",
     "crates/mykeepass-app-model",
     "crates/mykeepass-slint-view",
-    "crates/mykeepass-slint-app",
 ]
 
 [workspace.package]
@@ -43,7 +42,6 @@ mykeepass-merge = { path = "crates/mykeepass-merge" }
 mykeepass-sync = { path = "crates/mykeepass-sync" }
 mykeepass-sync-webdav = { path = "crates/mykeepass-sync-webdav" }
 mykeepass-core = { path = "crates/mykeepass-core" }
-mykeepass-platform-desktop = { path = "crates/mykeepass-platform-desktop" }
 mykeepass-desktop-config = { path = "crates/mykeepass-desktop-config" }
 mykeepass-app-model = { path = "crates/mykeepass-app-model" }
 mykeepass-browser = { path = "crates/mykeepass-browser" }
@@ -88,9 +86,6 @@ url = "2"
 arboard = { version = "3.6", default-features = false }
 chacha20poly1305 = "0.10"
 dirs = "6"
-iced = { version = "0.14", default-features = false, features = ["tiny-skia", "crisp", "tokio", "linux-theme-detection", "x11", "wayland"] }
-iced_fonts = { version = "0.3", features = ["lucide"] }
-iced_test = "0.14"
 image = { version = "0.25", default-features = false, features = ["png"] }
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
 ksni = { version = "0.3", features = ["blocking"] }

@@ -3,13 +3,13 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
+use mykeepass_app::{apply_workspace_page, clear_workspace_secrets};
 use mykeepass_app_model::{ProjectionCache, ProjectionRequest};
 use mykeepass_core::{MasterCredentials, VaultService};
 use mykeepass_kdbx::{
     DatabaseConfig, Entry, EntryValue, FIELD_NOTES, FIELD_PASSWORD, FIELD_TITLE, FIELD_URL,
     FIELD_USERNAME,
 };
-use mykeepass_slint_app::{apply_workspace_page, clear_workspace_secrets};
 use mykeepass_slint_view::{AppWindow, VaultRow};
 use secrecy::SecretString;
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};

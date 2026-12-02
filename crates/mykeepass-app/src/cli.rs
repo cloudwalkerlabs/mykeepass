@@ -26,7 +26,7 @@ pub enum CliCommand {
     Version,
     /// Print help text and exit `0`.
     Help,
-    /// Launch the Iced desktop GUI with resolved options.
+    /// Launch the Slint desktop GUI with resolved options.
     RunGui(LaunchOptions),
 }
 

@@ -28,12 +28,12 @@ hard invariants.
   Slint release suite passes in a private display/service-disabled D-Bus session.
   PR #16 Linux/Windows CI passed; #17's new native CI results are tracked in the
   implementation log. The owner waived Windows **resource baselines**, not its
-  other gates. **S1–S4 are implemented** on stacked branches
+  other gates. **Slint migration S1–S5 is complete** on stacked branches
   `feat/slint-s1-managed-vault` (merged #18), `feat/slint-s2-editing-tools` (PR #19),
-  `feat/slint-s3-storage-native` (PR #21), and `feat/slint-s4-qualification`
-  (Linux release benchmarks passing all resource budgets + native X11 release smoke
-  capture `docs/screenshots/slint-s4-native-linux-release.png`).
-  S5 cutover is next. Use [SLINT_PARITY.md](SLINT_PARITY.md) for the exact
+  `feat/slint-s3-storage-native` (PR #21), `feat/slint-s4-qualification` (PR #22),
+  and `feat/slint-s5-cutover` (`mykeepass-app` cut over to Slint, Iced removed,
+  zero `iced`/`wgpu`/`lru` in workspace, `cutover_compat` verified,
+  `docs/screenshots/slint-s5-shipped-desktop.png`). Use [SLINT_PARITY.md](SLINT_PARITY.md) for the exact
   retained oracle tests, reproduction commands and missing replacement coverage.
 
 - **KMP/Compose retired:** the `kmp/` tree, dedicated Rust JSON-RPC service and

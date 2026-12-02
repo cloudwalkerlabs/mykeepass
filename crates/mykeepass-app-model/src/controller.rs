@@ -2099,7 +2099,7 @@ async fn run_open_managed(
                 return Err("Opening cancelled".into());
             }
 
-            if !is_create {
+            if !existing_flag && !is_create {
                 record_copy.initial_publication = false;
             }
             store_copy.save(&record_copy).map_err(|e| e.to_string())?;

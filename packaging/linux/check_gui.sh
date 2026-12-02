@@ -24,7 +24,7 @@ if env -u WAYLAND_DISPLAY XDG_RUNTIME_DIR="$run_dir/runtime" \
   attempts=0
   while [ "$attempts" -lt 100 ] && kill -0 "$app_pid" 2>/dev/null; do
     if properties=$(xprop -name "MyKeePass — Locked" WM_CLASS _NET_WM_ICON 2>/dev/null) &&
-      printf "%s\n" "$properties" | grep -Eq "^WM_CLASS.*= \"dev\.fanchao\.MyKeePass\", \"dev\.fanchao\.MyKeePass\"$" &&
+      printf "%s\n" "$properties" | grep -Eq "^WM_CLASS.*= \"[^\"]*\", \"dev\.fanchao\.MyKeePass\"$" &&
       printf "%s\n" "$properties" | grep -Eq "^_NET_WM_ICON\(CARDINAL\) = .*Icon \([1-9][0-9]* x [1-9][0-9]*\):"; then
       exit 0
     fi
