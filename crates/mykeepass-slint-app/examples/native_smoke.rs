@@ -57,6 +57,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 {
                     return Err("Invalid native snapshot dimensions".into());
                 }
+                // X11 softbuffer leaves the alpha padding byte as 0; normalize
+                // to opaque RGBA so Linux PNG viewers render the actual pixels.
+                let mut pixels = pixels;
+                for px in pixels.as_chunks_mut::<4>().0 {
+                    px[3] = 255;
+                }
                 // Create-new prevents overwriting another run. PNG encoding and all
                 // filesystem access stay on this worker, never a Slint callback.
                 let file = std::fs::OpenOptions::new()

@@ -72,6 +72,15 @@ jobs:
             fi
           done
 
+          # Application model stays toolkit-independent and free of native desktop crates.
+          model_forbidden='^(iced|wgpu|ksni|tray-icon|rfd|arboard|interprocess|keyring|nusb|rusb|openssl-sys|libsodium-sys|slint|i-slint-[^ ]+|jni) '
+          model_deps=$(cargo tree -p mykeepass-app-model --target all --locked -e normal --prefix none)
+          if printf '%s\n' "$model_deps" | grep -Eq "$model_forbidden"; then
+            echo "mykeepass-app-model pulled in a forbidden UI or native desktop dependency:"
+            printf '%s\n' "$model_deps" | grep -E "$model_forbidden"
+            exit 1
+          fi
+
           # ADR 0010: exactly one generated-only view crate uses deny. Every
           # other crate and the view build script retain forbid.
           python3 tools/check_slint_policy.py
@@ -119,7 +128,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo build -p mykeepass-slint-app --locked
-      - run: cargo test -p mykeepass-slint-app --all-targets --locked
+      - run: cargo test -p mykeepass-app-model -p mykeepass-slint-app --all-targets --locked
       - name: Native Slint software window smoke
         timeout-minutes: 2
         shell: pwsh
