@@ -3,10 +3,19 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
+use mykeepass_app_model::{ProjectionCache, ProjectionRequest};
+use mykeepass_core::{MasterCredentials, VaultService};
+use mykeepass_kdbx::{
+    DatabaseConfig, Entry, EntryValue, FIELD_NOTES, FIELD_PASSWORD, FIELD_TITLE, FIELD_URL,
+    FIELD_USERNAME,
+};
+use mykeepass_slint_app::{apply_workspace_page, clear_workspace_secrets};
 use mykeepass_slint_view::{AppWindow, VaultRow};
+use secrecy::SecretString;
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
 use slint::platform::{Platform, WindowAdapter};
 use slint::{ComponentHandle, PhysicalSize, Rgb8Pixel, SharedPixelBuffer};
+use zeroize::Zeroizing;
 
 thread_local! {
     static RENDER_TIME: Cell<Duration> = const { Cell::new(Duration::ZERO) };
@@ -25,16 +34,12 @@ impl Platform for IsolatedDisplay {
 
 fn render(window: &MinimalSoftwareWindow, width: u32, height: u32) -> SharedPixelBuffer<Rgb8Pixel> {
     window.set_size(PhysicalSize::new(width, height));
-    // Property-changed handlers (including Palette updates) are scheduled by
-    // Slint. Pump them as the real event loop does before drawing the frame.
     slint::platform::update_timers_and_animations();
     let mut buffer = SharedPixelBuffer::new(width, height);
     window.request_redraw();
     window.draw_if_needed(|renderer| {
         renderer.render(buffer.make_mut_slice(), width as usize);
     });
-    // Settle widget state transitions before retaining screenshot evidence.
-    // Fake platform time avoids sleeps and OS scheduling-dependent captures.
     RENDER_TIME.set(RENDER_TIME.get() + Duration::from_secs(1));
     slint::platform::update_timers_and_animations();
     window.request_redraw();
@@ -78,13 +83,23 @@ fn click(ui: &AppWindow, x: f32, y: f32) {
     }
 }
 
+fn plain(value: &str) -> EntryValue {
+    EntryValue::Plain(Zeroizing::new(value.to_owned()))
+}
+
+fn protected(value: &str) -> EntryValue {
+    EntryValue::Protected(SecretString::from(value.to_owned()))
+}
+
 #[test]
-fn software_layouts_and_about_attribution() -> Result<(), Box<dyn std::error::Error>> {
+#[allow(clippy::too_many_lines)]
+fn software_layouts_about_and_s1_workspace() -> Result<(), Box<dyn std::error::Error>> {
     let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
     slint::platform::set_platform(Box::new(IsolatedDisplay(window.clone())))?;
     let ui = AppWindow::new()?;
     ui.show()?;
 
+    // 1. S0 startup states
     let loading = render(&window, 1100, 740);
     capture("loading", &loading)?;
     ui.set_busy(false);
@@ -92,21 +107,8 @@ fn software_layouts_and_about_attribution() -> Result<(), Box<dyn std::error::Er
     assert_ne!(loading.as_bytes(), welcome.as_bytes());
     capture("welcome", &welcome)?;
 
-    // The top toolbar About button must open the actual AboutSlint widget.
-    // Exercise pointer delivery, not just the exposed property setter.
-    let position = slint::LogicalPosition::new(1034.0, 94.0);
-    for event in [
-        slint::platform::WindowEvent::PointerPressed {
-            position,
-            button: slint::platform::PointerEventButton::Left,
-        },
-        slint::platform::WindowEvent::PointerReleased {
-            position,
-            button: slint::platform::PointerEventButton::Left,
-        },
-    ] {
-        ui.window().dispatch_event(event);
-    }
+    // Top toolbar About button opens AboutSlint
+    click(&ui, 1034.0, 94.0);
     assert!(
         ui.get_about_visible(),
         "About button must be reachable by pointer"
@@ -125,17 +127,24 @@ fn software_layouts_and_about_attribution() -> Result<(), Box<dyn std::error::Er
     ui.set_dark(false);
     let rows = vec![
         VaultRow {
+            id: "11111111-1111-4111-8111-111111111111".into(),
             name: "Personal · disposable fixture".into(),
             provider: "Local file · offline copy".into(),
+            offline_present: true,
+            pending: false,
         },
         VaultRow {
+            id: "22222222-2222-4222-8222-222222222222".into(),
             name: "Shared · disposable fixture".into(),
             provider: "WebDAV · offline copy".into(),
+            offline_present: true,
+            pending: true,
         },
     ];
     ui.set_vaults(Rc::new(slint::VecModel::from(rows)).into());
     capture("registry", &render(&window, 1100, 740))?;
     capture("minimum", &render(&window, 920, 620))?;
+
     ui.set_registry_pages(2);
     let pages = Rc::new(RefCell::new(Vec::new()));
     let observed = pages.clone();
@@ -147,15 +156,115 @@ fn software_layouts_and_about_attribution() -> Result<(), Box<dyn std::error::Er
     }
     ui.set_registry_page(1);
     render(&window, 1100, 740);
-    click(&ui, 1039.0, 655.0); // Next is disabled on the last page.
+    click(&ui, 1039.0, 655.0);
     assert_eq!(*pages.borrow(), [1]);
     click(&ui, 75.0, 655.0);
     assert_eq!(*pages.borrow(), [1, 0]);
     capture("registry-pages-minimum", &render(&window, 920, 620))?;
+
     ui.set_error("Invalid registry data. Repair the disposable fixture and retry.".into());
     let error = render(&window, 1100, 740);
     assert_ne!(welcome.as_bytes(), error.as_bytes());
     capture("startup-error", &error)?;
+    ui.set_error("".into());
+
+    // 2. S1 Onboarding Create screen
+    ui.set_screen("onboarding".into());
+    ui.set_onboarding_create(true);
+    ui.set_onboarding_webdav(false);
+    ui.set_form_vault_name("Personal Vault".into());
+    ui.set_form_local_path("/tmp/disposable/personal.kdbx".into());
+    let onboarding = render(&window, 1160, 760);
+    assert_ne!(welcome.as_bytes(), onboarding.as_bytes());
+    capture("s1-onboarding-create", &onboarding)?;
+
+    // 3. S1 Returning vault Unlock screen
+    ui.set_screen("unlock".into());
+    ui.set_selected_vault_name("Personal · disposable fixture".into());
+    ui.set_selected_vault_provider("Local file · offline copy".into());
+    ui.set_selected_vault_missing_copy(false);
+    let unlock = render(&window, 1160, 760);
+    capture("s1-unlock", &unlock)?;
+
+    // 4. S1 Unlocked 3-pane Workspace populated from a real VaultService projection
+    let mut vault = VaultService::new();
+    vault.create_with_config(
+        "Personal Vault",
+        DatabaseConfig::fast_test_v4_1(),
+        MasterCredentials::new().with_password(SecretString::from("demo-pass".to_owned())),
+    );
+    let root_uuid = vault.database()?.root.uuid;
+    let work_uuid = vault.create_group(root_uuid, "Work")?;
+    let finance_uuid = vault.create_group(root_uuid, "Finance")?;
+
+    // Entry 1: GitHub Passkey with long URL, attachment, and custom field
+    let mut github = Entry::new();
+    github.set_field(FIELD_TITLE, plain("GitHub Cloudwalker"));
+    github.set_field(FIELD_USERNAME, plain("dev@cloudwalkerlabs.example"));
+    github.set_field(FIELD_PASSWORD, protected("S3cur3-Passphrase-42!"));
+    github.set_field(
+        FIELD_URL,
+        plain("https://github.com/organizations/cloudwalkerlabs/settings/security/very-long-wrapped-endpoint-path-for-layout-verification"),
+    );
+    github.set_field(
+        FIELD_NOTES,
+        plain("Primary developer account with WebAuthn passkey and recovery codes."),
+    );
+    github.tags = "work; passkey; git".into();
+    github.set_field("KPEX_PASSKEY_RELYING_PARTY", plain("github.com"));
+    github.set_field(
+        "KPEX_PASSKEY_USERNAME",
+        plain("dev@cloudwalkerlabs.example"),
+    );
+    github.set_field(
+        "KPEX_PASSKEY_CREDENTIAL_ID",
+        plain("Y3JlZC1pZC0wMTIzNDU2Nzg5YWJjZGVm"),
+    );
+    github.set_field(
+        "KPEX_PASSKEY_PRIVATE_KEY_PEM",
+        plain("-----BEGIN PRIVATE KEY-----MUST_NOT_APPEAR-----END PRIVATE KEY-----"),
+    );
+    github.set_field("Recovery Hint", plain("Stored in offline safe #2"));
+    let github_uuid = vault.add_entry(work_uuid, github)?;
+    vault.attach_file(github_uuid, "recovery-codes.txt", vec![b'x'; 2048], false)?;
+
+    // Entry 2: Banking login
+    let mut bank = Entry::new();
+    bank.set_field(FIELD_TITLE, plain("Pacific Credit Union"));
+    bank.set_field(FIELD_USERNAME, plain("member-90421"));
+    bank.set_field(FIELD_PASSWORD, protected("Bank-Secret-99"));
+    bank.set_field(FIELD_URL, plain("https://banking.pacific.example/login"));
+    vault.add_entry(finance_uuid, bank)?;
+
+    let mut cache = ProjectionCache::default();
+    let page = ProjectionRequest::initial().build_page(&vault, &mut cache)?;
+
+    ui.set_vault_provider_label("Local file · offline copy".into());
+    ui.set_notice("Vault unlocked".into());
+    apply_workspace_page(&ui, &page);
+    ui.set_screen("workspace".into());
+
+    assert!(ui.get_has_selected_entry());
+    assert!(!ui.get_detail_password_revealed());
+
+    let ws_light = render(&window, 1160, 760);
+    capture("s1-workspace-light", &ws_light)?;
+
+    ui.set_dark(true);
+    let ws_dark = render(&window, 1160, 760);
+    assert_ne!(ws_light.as_bytes(), ws_dark.as_bytes());
+    capture("s1-workspace-dark", &ws_dark)?;
+
+    ui.set_dark(false);
+    let ws_min = render(&window, 920, 620);
+    capture("s1-workspace-minimum", &ws_min)?;
+
+    // Locking clears all secrets and models from the Slint view.
+    clear_workspace_secrets(&ui);
+    assert!(!ui.get_has_selected_entry());
+    assert!(ui.get_detail_password().is_empty());
+    assert!(!ui.get_detail_password_revealed());
+
     ui.hide()?;
     Ok(())
 }

@@ -3760,6 +3760,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "mykeepass-app-model"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "mykeepass-core",
+ "mykeepass-desktop-config",
+ "mykeepass-kdbx",
+ "mykeepass-sync",
+ "mykeepass-sync-webdav",
+ "secrecy",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "mykeepass-browser"
 version = "0.1.0"
 dependencies = [
@@ -3884,11 +3903,16 @@ name = "mykeepass-slint-app"
 version = "0.1.0"
 dependencies = [
  "image",
+ "mykeepass-app-model",
  "mykeepass-core",
  "mykeepass-desktop-config",
+ "mykeepass-kdbx",
  "mykeepass-slint-view",
+ "secrecy",
  "slint",
  "tempfile",
+ "uuid",
+ "zeroize",
 ]
 
 [[package]]

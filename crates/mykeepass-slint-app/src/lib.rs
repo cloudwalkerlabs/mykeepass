@@ -1,26 +1,83 @@
-//! Opt-in desktop composition. Vault operations arrive in later migration steps.
+//! Opt-in desktop composition for the Slint migration.
+//!
+//! All vault, KDF, filesystem, provider, and projection work runs on
+//! [`mykeepass_app_model::AppController`]'s worker pool; Slint callbacks submit
+//! typed Rust commands and apply small, epoch-guarded snapshots on the UI thread.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
-use mykeepass_core::managed::{ManagedVaultStore, StorageBinding};
-use mykeepass_desktop_config::{AppConfig, AppPaths, ThemePreference};
+use mykeepass_app_model::{
+    AppCommand, AppController, AppEvent, EntryFilter, OpenedVaultSummary, StartupSnapshot,
+    StorageDestination, WorkspacePage,
+};
+use mykeepass_core::{PlatformError, SecretStore};
+use mykeepass_desktop_config::{AppPaths, WebDavAuthKind, WebDavSyncSettings};
+use mykeepass_slint_view::{
+    AppWindow, AttachmentRow, CustomFieldRow, EntryRow, GroupRow, VaultRow,
+};
+use secrecy::{ExposeSecret, SecretString};
+use slint::{ComponentHandle, VecModel};
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+/// Maximum registry rows sent in one event-loop update.
+pub const REGISTRY_PAGE_SIZE: usize = mykeepass_app_model::REGISTRY_PAGE_SIZE;
+
+/// Isolated in-memory secret store for disposable preview sessions so the
+/// opt-in launcher never touches the owner's real OS Keychain.
+#[derive(Default)]
+pub struct IsolatedMemorySecrets {
+    map: Mutex<HashMap<String, Vec<u8>>>,
+}
+
+impl SecretStore for IsolatedMemorySecrets {
+    fn get_secret(&self, key: &str) -> Result<Option<Zeroizing<Vec<u8>>>, PlatformError> {
+        let guard = self
+            .map
+            .lock()
+            .map_err(|_| PlatformError::Unavailable("Secret store lock poisoned".into()))?;
+        Ok(guard.get(key).cloned().map(Zeroizing::new))
+    }
+
+    fn set_secret(&self, key: &str, value: &[u8]) -> Result<(), PlatformError> {
+        let mut guard = self
+            .map
+            .lock()
+            .map_err(|_| PlatformError::Unavailable("Secret store lock poisoned".into()))?;
+        guard.insert(key.to_owned(), value.to_vec());
+        Ok(())
+    }
+
+    fn delete_secret(&self, key: &str) -> Result<(), PlatformError> {
+        let mut guard = self
+            .map
+            .lock()
+            .map_err(|_| PlatformError::Unavailable("Secret store lock poisoned".into()))?;
+        guard.remove(key);
+        Ok(())
+    }
+}
 
 /// Create the real native software window with the existing desktop identity.
 /// Must be called on the native event-loop thread.
 ///
 /// # Errors
 /// Reports backend/window initialization failures.
-pub fn native_window() -> Result<mykeepass_slint_view::AppWindow, slint::PlatformError> {
+pub fn native_window() -> Result<AppWindow, slint::PlatformError> {
     slint::BackendSelector::new()
         .backend_name("winit".into())
         .renderer_name("software".into())
         .select()?;
     slint::set_xdg_app_id(mykeepass_core::APP_ID)?;
-    mykeepass_slint_view::AppWindow::new()
+    AppWindow::new()
 }
 
-/// Apply the non-secret, bounded worker snapshot on the UI thread.
-pub fn apply_startup(ui: &mykeepass_slint_view::AppWindow, snapshot: StartupSnapshot) {
+/// Apply a non-secret, bounded startup snapshot on the UI thread.
+pub fn apply_startup(ui: &AppWindow, snapshot: StartupSnapshot) {
     ui.set_busy(false);
     ui.set_error("".into());
     ui.set_dark(snapshot.dark);
@@ -29,32 +86,179 @@ pub fn apply_startup(ui: &mykeepass_slint_view::AppWindow, snapshot: StartupSnap
     let rows: Vec<_> = snapshot
         .vaults
         .into_iter()
-        .map(|(name, provider)| mykeepass_slint_view::VaultRow {
-            name: name.into(),
-            provider: provider.into(),
+        .map(|v| VaultRow {
+            id: v.id.into(),
+            name: v.name.into(),
+            provider: v.provider_label.into(),
+            offline_present: v.offline_copy_present,
+            pending: v.has_pending_changes,
         })
         .collect();
-    ui.set_vaults(std::rc::Rc::new(slint::VecModel::from(rows)).into());
+    ui.set_vaults(Rc::new(VecModel::from(rows)).into());
 }
 
-/// Maximum registry rows sent in one event-loop update.
-pub const REGISTRY_PAGE_SIZE: usize = 200;
+/// Apply a bounded workspace projection page on the UI thread.
+pub fn apply_workspace_page(ui: &AppWindow, page: &WorkspacePage) {
+    ui.set_busy(false);
+    ui.set_error("".into());
+    ui.set_vault_name(page.vault_name.clone().into());
+    ui.set_vault_format(page.format_label.clone().into());
+    ui.set_vault_is_legacy(page.is_legacy_v3);
+    ui.set_active_filter(page.filter.to_index());
+    ui.set_total_entry_count(i32::try_from(page.total_entry_count).unwrap_or(i32::MAX));
+    ui.set_passkey_count(i32::try_from(page.passkey_count).unwrap_or(i32::MAX));
+    ui.set_attachment_count(i32::try_from(page.attachment_count).unwrap_or(i32::MAX));
+    ui.set_recycle_bin_count(i32::try_from(page.recycle_bin_count).unwrap_or(i32::MAX));
+    ui.set_matching_count(i32::try_from(page.total_matching).unwrap_or(i32::MAX));
+    ui.set_entry_page(i32::try_from(page.page).unwrap_or(0));
+    ui.set_entry_pages(i32::try_from(page.pages).unwrap_or(1));
 
-/// Non-secret startup projection. Created on a worker, never in a UI callback.
-#[derive(Debug)]
-pub struct StartupSnapshot {
-    /// Configured dark theme (system-theme integration follows in S3).
-    pub dark: bool,
-    /// Zero-based page, clamped after registry changes.
-    pub page: i32,
-    /// Number of pages (one even for an empty registry).
-    pub pages: i32,
-    /// Vault name and provider label; private working paths never reach the view.
-    pub vaults: Vec<(String, String)>,
+    let groups: Vec<GroupRow> = page
+        .groups
+        .iter()
+        .map(|g| GroupRow {
+            uuid: g.uuid.to_string().into(),
+            name: g.name.clone().into(),
+            depth: i32::try_from(g.depth).unwrap_or(0),
+            count: i32::try_from(g.total_entries).unwrap_or(i32::MAX),
+            is_recycle_bin: g.is_recycle_bin,
+            selected: page.active_group == Some(g.uuid),
+        })
+        .collect();
+    ui.set_groups(Rc::new(VecModel::from(groups)).into());
+
+    let selected_uuid = page.selected_entry.as_ref().map(|e| e.uuid);
+    let entries: Vec<EntryRow> = page
+        .entries
+        .iter()
+        .map(|e| EntryRow {
+            uuid: e.uuid.to_string().into(),
+            title: e.title.clone().into(),
+            username: e.username.clone().into(),
+            url: e.url.clone().into(),
+            has_passkey: e.has_passkey,
+            attachment_count: i32::try_from(e.attachment_count).unwrap_or(i32::MAX),
+            selected: selected_uuid == Some(e.uuid),
+        })
+        .collect();
+    ui.set_entries(Rc::new(VecModel::from(entries)).into());
+
+    // Reset reveal state whenever the selected entry changes or updates.
+    ui.set_detail_password_revealed(false);
+    if let Some(detail) = &page.selected_entry {
+        ui.set_has_selected_entry(true);
+        ui.set_detail_title(detail.title.clone().into());
+        ui.set_detail_group_path(detail.group_path.clone().into());
+        ui.set_detail_username(detail.username.clone().into());
+        ui.set_detail_password(detail.password.expose_secret().into());
+        ui.set_detail_url(detail.url.clone().into());
+        ui.set_detail_tags(detail.tags.clone().into());
+        ui.set_detail_notes(detail.notes.clone().into());
+        ui.set_detail_history_count(i32::try_from(detail.history.len()).unwrap_or(i32::MAX));
+
+        if let Some(pk) = &detail.passkey {
+            ui.set_detail_has_passkey(true);
+            ui.set_detail_passkey_rp(pk.relying_party.clone().into());
+            ui.set_detail_passkey_user(pk.username.clone().into());
+            ui.set_detail_passkey_cred(pk.credential_id_preview.clone().into());
+        } else {
+            ui.set_detail_has_passkey(false);
+            ui.set_detail_passkey_rp("".into());
+            ui.set_detail_passkey_user("".into());
+            ui.set_detail_passkey_cred("".into());
+        }
+
+        let custom_rows: Vec<CustomFieldRow> = detail
+            .custom_fields
+            .iter()
+            .map(|cf| CustomFieldRow {
+                key: cf.key.clone().into(),
+                value: if cf.protected {
+                    "".into()
+                } else {
+                    cf.value.expose_secret().into()
+                },
+                is_protected: cf.protected,
+            })
+            .collect();
+        ui.set_detail_custom_fields(Rc::new(VecModel::from(custom_rows)).into());
+
+        let att_rows: Vec<AttachmentRow> = detail
+            .attachments
+            .iter()
+            .map(|a| AttachmentRow {
+                name: a.name.clone().into(),
+                size_label: format_bytes(a.size_bytes).into(),
+            })
+            .collect();
+        ui.set_detail_attachments(Rc::new(VecModel::from(att_rows)).into());
+    } else {
+        clear_entry_detail(ui);
+    }
 }
 
-/// Load the same configuration and registry as Iced without opening vaults or
-/// contacting providers, clipboard, biometrics, or the keychain.
+/// Clears all secret inputs, revealed passwords, and decrypted workspace models
+/// from the Slint view on lock or session reset.
+pub fn clear_workspace_secrets(ui: &AppWindow) {
+    ui.set_form_password("".into());
+    ui.set_form_webdav_secret("".into());
+    ui.set_form_show_password(false);
+    ui.set_unlock_password("".into());
+    ui.set_unlock_webdav_secret("".into());
+    ui.set_unlock_show_password(false);
+    ui.set_search_query("".into());
+    ui.set_active_filter(0);
+    ui.set_groups(Rc::new(VecModel::<GroupRow>::default()).into());
+    ui.set_entries(Rc::new(VecModel::<EntryRow>::default()).into());
+    clear_entry_detail(ui);
+}
+
+fn clear_entry_detail(ui: &AppWindow) {
+    ui.set_has_selected_entry(false);
+    ui.set_detail_title("".into());
+    ui.set_detail_group_path("".into());
+    ui.set_detail_username("".into());
+    ui.set_detail_password("".into());
+    ui.set_detail_password_revealed(false);
+    ui.set_detail_url("".into());
+    ui.set_detail_tags("".into());
+    ui.set_detail_notes("".into());
+    ui.set_detail_has_passkey(false);
+    ui.set_detail_passkey_rp("".into());
+    ui.set_detail_passkey_user("".into());
+    ui.set_detail_passkey_cred("".into());
+    ui.set_detail_custom_fields(Rc::new(VecModel::<CustomFieldRow>::default()).into());
+    ui.set_detail_attachments(Rc::new(VecModel::<AttachmentRow>::default()).into());
+    ui.set_detail_history_count(0);
+}
+
+fn format_bytes(bytes: usize) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        let whole = bytes / 1024;
+        let tenths = ((bytes % 1024) * 10) / 1024;
+        format!("{whole}.{tenths} KiB")
+    } else {
+        let whole = bytes / (1024 * 1024);
+        let tenths = ((bytes % (1024 * 1024)) * 10) / (1024 * 1024);
+        format!("{whole}.{tenths} MiB")
+    }
+}
+
+/// Applies an [`OpenedVaultSummary`] onto the Slint UI and transitions to the workspace screen.
+pub fn apply_opened_vault(ui: &AppWindow, summary: &OpenedVaultSummary) {
+    ui.set_form_password("".into());
+    ui.set_form_webdav_secret("".into());
+    ui.set_unlock_password("".into());
+    ui.set_unlock_webdav_secret("".into());
+    ui.set_vault_provider_label(summary.provider_label.clone().into());
+    ui.set_notice(summary.notice.clone().into());
+    apply_workspace_page(ui, &summary.workspace);
+    ui.set_screen("workspace".into());
+}
+
+/// Load the first startup registry page on a worker.
 ///
 /// # Errors
 /// Reports invalid config/registry and filesystem errors for explicit retry.
@@ -62,42 +266,351 @@ pub fn load_startup(data_dir: PathBuf) -> Result<StartupSnapshot, String> {
     load_startup_page(data_dir, 0)
 }
 
-/// Load a bounded registry page on the startup worker.
+/// Load a bounded registry page on a worker.
 ///
 /// # Errors
-/// Reports invalid state, negative pages and registries too large to address.
+/// Reports invalid state, negative pages, and registries too large to address.
 pub fn load_startup_page(data_dir: PathBuf, page: i32) -> Result<StartupSnapshot, String> {
-    let page = usize::try_from(page).map_err(|_| "Invalid registry page")?;
     let paths = AppPaths::resolve(Some(data_dir));
-    let config = AppConfig::load(&paths.config_file).map_err(|e| e.to_string())?;
-    let store = ManagedVaultStore::open(paths.managed_dir).map_err(|e| e.to_string())?;
-    let records = store.list().map_err(|e| e.to_string())?;
-    let pages = records.len().div_ceil(REGISTRY_PAGE_SIZE).max(1);
-    let page = page.min(pages - 1);
-    let page_number = i32::try_from(page).map_err(|_| "Registry has too many pages")?;
-    let page_count = i32::try_from(pages).map_err(|_| "Registry has too many pages")?;
-    Ok(StartupSnapshot {
-        dark: config.theme == ThemePreference::Dark,
-        page: page_number,
-        pages: page_count,
-        vaults: records
-            .into_iter()
-            .skip(page * REGISTRY_PAGE_SIZE)
-            .take(REGISTRY_PAGE_SIZE)
-            .map(|record| {
-                let provider = match record.storage {
-                    StorageBinding::LocalFile(_) => "Local file · offline copy",
-                    StorageBinding::WebDav { .. } => "WebDAV · offline copy",
-                };
-                (record.name, provider.into())
-            })
-            .collect(),
-    })
+    mykeepass_app_model::load_startup_page(&paths, page)
+}
+
+#[derive(Default)]
+struct QueryState {
+    group: Option<Uuid>,
+    selected: Option<Uuid>,
+    query: String,
+    filter: EntryFilter,
+    page: usize,
+}
+
+/// Wires all Slint UI callbacks directly to [`AppController`] without blocking
+/// the event loop.
+#[allow(clippy::too_many_lines)]
+pub fn wire_callbacks(ui: &AppWindow, controller: &Arc<AppController>) {
+    let query_state = Rc::new(RefCell::new(QueryState::default()));
+
+    // Startup retry
+    {
+        let weak = ui.as_weak();
+        let ctrl = Arc::clone(controller);
+        ui.on_retry(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_error("".into());
+                ui.set_busy_message("Loading your vault registry…".into());
+                ui.set_busy(true);
+                ctrl.submit(AppCommand::LoadStartup {
+                    page: ui.get_registry_page(),
+                });
+            }
+        });
+    }
+
+    // Startup registry pagination
+    {
+        let weak = ui.as_weak();
+        let ctrl = Arc::clone(controller);
+        ui.on_change_page(move |page| {
+            if let Some(ui) = weak.upgrade()
+                && !ui.get_busy()
+            {
+                ui.set_error("".into());
+                ui.set_busy_message("Loading registry page…".into());
+                ui.set_busy(true);
+                ctrl.submit(AppCommand::LoadStartup { page });
+            }
+        });
+    }
+
+    // Enter Create / Open onboarding
+    {
+        let weak = ui.as_weak();
+        ui.on_start_onboarding(move |create| {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_error("".into());
+                ui.set_notice("".into());
+                ui.set_onboarding_create(create);
+                ui.set_form_password("".into());
+                ui.set_form_webdav_secret("".into());
+                ui.set_form_show_password(false);
+                ui.set_screen("onboarding".into());
+            }
+        });
+    }
+
+    // Back to startup chooser
+    {
+        let weak = ui.as_weak();
+        let ctrl = Arc::clone(controller);
+        ui.on_cancel_to_startup(move || {
+            if let Some(ui) = weak.upgrade() {
+                clear_workspace_secrets(&ui);
+                ui.set_error("".into());
+                ui.set_screen("startup".into());
+                ui.set_busy(true);
+                ctrl.submit(AppCommand::LoadStartup {
+                    page: ui.get_registry_page(),
+                });
+            }
+        });
+    }
+
+    // Submit Create / Open onboarding
+    {
+        let weak = ui.as_weak();
+        let ctrl = Arc::clone(controller);
+        ui.on_submit_onboarding(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if ui.get_busy() {
+                return;
+            }
+            ui.set_error("".into());
+            let destination = if ui.get_onboarding_webdav() {
+                let mut dav = WebDavSyncSettings::default();
+                dav.base_url = ui.get_form_webdav_url().to_string();
+                dav.remote_path = ui.get_form_webdav_path().to_string();
+                dav.username = ui.get_form_webdav_user().to_string();
+                dav.auth_kind =
+                    if dav.username.trim().is_empty() && ui.get_form_webdav_secret().is_empty() {
+                        WebDavAuthKind::None
+                    } else {
+                        WebDavAuthKind::Auto
+                    };
+                StorageDestination::WebDav(dav)
+            } else {
+                StorageDestination::LocalFile(PathBuf::from(ui.get_form_local_path().as_str()))
+            };
+
+            let password = SecretString::from(ui.get_form_password().to_string());
+            let webdav_secret = SecretString::from(ui.get_form_webdav_secret().to_string());
+            let keyfile_raw = ui.get_form_keyfile().to_string();
+            let keyfile = if keyfile_raw.trim().is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(keyfile_raw.trim()))
+            };
+
+            ui.set_busy(true);
+            if ui.get_onboarding_create() {
+                ui.set_busy_message("Creating encrypted KDBX 4.1 vault…".into());
+                ctrl.submit(AppCommand::CreateManagedVault {
+                    name: ui.get_form_vault_name().to_string(),
+                    destination,
+                    password,
+                    keyfile,
+                    webdav_secret,
+                });
+            } else {
+                ui.set_busy_message("Opening and decrypting vault…".into());
+                ctrl.submit(AppCommand::OpenManagedVault {
+                    destination,
+                    password,
+                    keyfile,
+                    webdav_secret,
+                });
+            }
+        });
+    }
+
+    // Choose returning vault from registry
+    {
+        let weak = ui.as_weak();
+        ui.on_choose_vault(move |id, name, provider, offline_present| {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_error("".into());
+                ui.set_notice("".into());
+                ui.set_selected_vault_id(id);
+                ui.set_selected_vault_name(name);
+                ui.set_selected_vault_provider(provider);
+                ui.set_selected_vault_missing_copy(!offline_present);
+                ui.set_unlock_recover(!offline_present);
+                ui.set_unlock_password("".into());
+                ui.set_unlock_show_password(false);
+                ui.set_screen("unlock".into());
+            }
+        });
+    }
+
+    // Submit returning vault unlock
+    {
+        let weak = ui.as_weak();
+        let ctrl = Arc::clone(controller);
+        ui.on_submit_unlock(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if ui.get_busy() {
+                return;
+            }
+            ui.set_error("".into());
+            ui.set_busy_message("Decrypting vault…".into());
+            ui.set_busy(true);
+            let keyfile_raw = ui.get_unlock_keyfile().to_string();
+            let keyfile = if keyfile_raw.trim().is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(keyfile_raw.trim()))
+            };
+            ctrl.submit(AppCommand::UnlockRegisteredVault {
+                vault_id: ui.get_selected_vault_id().to_string(),
+                password: SecretString::from(ui.get_unlock_password().to_string()),
+                keyfile,
+                webdav_secret: SecretString::from(ui.get_unlock_webdav_secret().to_string()),
+                recover: ui.get_unlock_recover(),
+            });
+        });
+    }
+
+    // Workspace: group selection
+    {
+        let ctrl = Arc::clone(controller);
+        let qs = Rc::clone(&query_state);
+        ui.on_select_group(move |uuid_str| {
+            let mut st = qs.borrow_mut();
+            let parsed = Uuid::parse_str(uuid_str.as_str()).ok();
+            st.group = if st.group == parsed { None } else { parsed };
+            st.filter = EntryFilter::All;
+            st.page = 0;
+            ctrl.submit(AppCommand::QueryWorkspace {
+                group: st.group,
+                selected: st.selected,
+                query: st.query.clone(),
+                filter: st.filter,
+                page: st.page,
+            });
+        });
+    }
+
+    // Workspace: search input
+    {
+        let ctrl = Arc::clone(controller);
+        let qs = Rc::clone(&query_state);
+        ui.on_search_changed(move |text| {
+            let mut st = qs.borrow_mut();
+            st.query = text.to_string();
+            st.page = 0;
+            ctrl.submit(AppCommand::QueryWorkspace {
+                group: st.group,
+                selected: st.selected,
+                query: st.query.clone(),
+                filter: st.filter,
+                page: st.page,
+            });
+        });
+    }
+
+    // Workspace: quick filter
+    {
+        let ctrl = Arc::clone(controller);
+        let qs = Rc::clone(&query_state);
+        ui.on_select_filter(move |idx| {
+            let mut st = qs.borrow_mut();
+            st.filter = EntryFilter::from_index(idx);
+            st.page = 0;
+            ctrl.submit(AppCommand::QueryWorkspace {
+                group: st.group,
+                selected: st.selected,
+                query: st.query.clone(),
+                filter: st.filter,
+                page: st.page,
+            });
+        });
+    }
+
+    // Workspace: entry page navigation
+    {
+        let ctrl = Arc::clone(controller);
+        let qs = Rc::clone(&query_state);
+        ui.on_change_entry_page(move |page| {
+            let mut st = qs.borrow_mut();
+            st.page = usize::try_from(page).unwrap_or(0);
+            ctrl.submit(AppCommand::QueryWorkspace {
+                group: st.group,
+                selected: st.selected,
+                query: st.query.clone(),
+                filter: st.filter,
+                page: st.page,
+            });
+        });
+    }
+
+    // Workspace: entry selection
+    {
+        let ctrl = Arc::clone(controller);
+        let qs = Rc::clone(&query_state);
+        ui.on_select_entry(move |uuid_str| {
+            let mut st = qs.borrow_mut();
+            st.selected = Uuid::parse_str(uuid_str.as_str()).ok();
+            ctrl.submit(AppCommand::QueryWorkspace {
+                group: st.group,
+                selected: st.selected,
+                query: st.query.clone(),
+                filter: st.filter,
+                page: st.page,
+            });
+        });
+    }
+
+    // Lock vault
+    {
+        let weak = ui.as_weak();
+        let ctrl = Arc::clone(controller);
+        let qs = Rc::clone(&query_state);
+        ui.on_lock_vault(move || {
+            *qs.borrow_mut() = QueryState::default();
+            if let Some(ui) = weak.upgrade() {
+                clear_workspace_secrets(&ui);
+                ui.set_screen("startup".into());
+                ui.set_busy_message("Locking vault…".into());
+                ui.set_busy(true);
+            }
+            ctrl.submit(AppCommand::LockVault);
+        });
+    }
+}
+
+/// Applies an [`AppEvent`] on the Slint UI thread, enforcing `session_epoch` guards
+/// so late completions from a locked session can never reopen the workspace.
+pub fn handle_event(ui: &AppWindow, controller: &AppController, event: AppEvent) {
+    match event {
+        AppEvent::StartupLoaded { result, .. } => {
+            ui.set_busy(false);
+            match result {
+                Ok(snapshot) => apply_startup(ui, snapshot),
+                Err(error) => ui.set_error(error.into()),
+            }
+        }
+        AppEvent::VaultOpened { epoch, result, .. } => {
+            if epoch != controller.session_epoch() {
+                return;
+            }
+            ui.set_busy(false);
+            match result {
+                Ok(summary) => apply_opened_vault(ui, &summary),
+                Err(error) => ui.set_error(error.into()),
+            }
+        }
+        AppEvent::WorkspaceProjected { epoch, page, .. } => {
+            if epoch != controller.session_epoch() || ui.get_screen() != "workspace" {
+                return;
+            }
+            apply_workspace_page(ui, &page);
+        }
+        AppEvent::VaultLocked { result, .. } => {
+            clear_workspace_secrets(ui);
+            ui.set_screen("startup".into());
+            match result {
+                Ok(msg) => ui.set_notice(msg.into()),
+                Err(err) => ui.set_error(err.into()),
+            }
+            ui.set_busy(true);
+            controller.submit(AppCommand::LoadStartup { page: 0 });
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mykeepass_core::managed::{ManagedVaultStore, StorageBinding};
 
     #[test]
     fn startup_uses_only_disposable_state_and_reports_corruption()
@@ -126,13 +639,13 @@ mod tests {
         store.save(&record)?;
         std::fs::remove_file(private)?;
         let snapshot = load_startup(dir.path().to_owned())?;
+        assert_eq!(snapshot.vaults.len(), 1);
+        assert_eq!(snapshot.vaults[0].name, "Disposable vault");
         assert_eq!(
-            snapshot.vaults,
-            [(
-                "Disposable vault".into(),
-                "Local file · offline copy".into()
-            )]
+            snapshot.vaults[0].provider_label,
+            "Local file · offline copy"
         );
+        assert!(!snapshot.vaults[0].offline_copy_present);
         Ok(())
     }
 
@@ -154,10 +667,10 @@ mod tests {
         }
         let first = load_startup(dir.path().to_owned())?;
         assert_eq!((first.page, first.pages, first.vaults.len()), (0, 2, 200));
-        assert_eq!(first.vaults[0].0, "Vault 000");
+        assert_eq!(first.vaults[0].name, "Vault 000");
         let last = load_startup_page(dir.path().to_owned(), i32::MAX)?;
         assert_eq!((last.page, last.pages, last.vaults.len()), (1, 2, 1));
-        assert_eq!(last.vaults[0].0, "Vault 200");
+        assert_eq!(last.vaults[0].name, "Vault 200");
         assert!(load_startup_page(dir.path().to_owned(), -1).is_err());
         store.remove(&ids[REGISTRY_PAGE_SIZE])?;
         let clamped = load_startup_page(dir.path().to_owned(), 1)?;

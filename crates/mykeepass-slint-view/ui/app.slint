@@ -1,29 +1,140 @@
-import { AboutSlint, Button, Spinner, ListView, Palette } from "std-widgets.slint";
+import { AboutSlint, Button, CheckBox, LineEdit, ListView, Palette, ScrollView, Spinner } from "std-widgets.slint";
 
 export struct VaultRow {
+    id: string,
     name: string,
     provider: string,
+    offline-present: bool,
+    pending: bool,
+}
+
+export struct GroupRow {
+    uuid: string,
+    name: string,
+    depth: int,
+    count: int,
+    is-recycle-bin: bool,
+    selected: bool,
+}
+
+export struct EntryRow {
+    uuid: string,
+    title: string,
+    username: string,
+    url: string,
+    has-passkey: bool,
+    attachment-count: int,
+    selected: bool,
+}
+
+export struct CustomFieldRow {
+    key: string,
+    value: string,
+    is-protected: bool,
+}
+
+export struct AttachmentRow {
+    name: string,
+    size-label: string,
 }
 
 export component AppWindow inherits Window {
-    title: "MyKeePass · Slint preview";
-    preferred-width: 1100px;
-    preferred-height: 740px;
+    title: root.screen == "workspace" ? "MyKeePass · " + root.vault-name : "MyKeePass · Slint preview";
+    preferred-width: 1160px;
+    preferred-height: 760px;
     min-width: 920px;
     min-height: 620px;
     background: root.dark ? #191c1b : #f5f4f0;
     default-font-family: "sans-serif";
-    default-font-size: 15px;
+    default-font-size: 14px;
 
-    in property <bool> dark: false;
+    // Navigation & global state
+    in-out property <string> screen: "startup"; // "startup" | "onboarding" | "unlock" | "workspace"
+    in-out property <bool> dark: false;
     in property <bool> busy: true;
+    in property <string> busy-message: "Loading your vault registry…";
     in property <string> error;
-    in property <[VaultRow]> vaults;
+    in property <string> notice;
     in-out property <bool> about-visible: false;
+
+    // Startup registry state
+    in property <[VaultRow]> vaults;
     in property <int> registry-page: 0;
     in property <int> registry-pages: 1;
+
+    // Onboarding form state (Create / Open)
+    in-out property <bool> onboarding-create: true;
+    in-out property <bool> onboarding-webdav: false;
+    in-out property <string> form-vault-name;
+    in-out property <string> form-local-path;
+    in-out property <string> form-webdav-url;
+    in-out property <string> form-webdav-path: "vault.kdbx";
+    in-out property <string> form-webdav-user;
+    in-out property <string> form-webdav-secret;
+    in-out property <string> form-password;
+    in-out property <string> form-keyfile;
+    in-out property <bool> form-show-password: false;
+
+    // Returning vault unlock state
+    in-out property <string> selected-vault-id;
+    in-out property <string> selected-vault-name;
+    in-out property <string> selected-vault-provider;
+    in-out property <bool> selected-vault-missing-copy: false;
+    in-out property <bool> unlock-recover: false;
+    in-out property <string> unlock-password;
+    in-out property <string> unlock-keyfile;
+    in-out property <string> unlock-webdav-secret;
+    in-out property <bool> unlock-show-password: false;
+
+    // Unlocked workspace state
+    in property <string> vault-name;
+    in property <string> vault-format;
+    in property <bool> vault-is-legacy: false;
+    in property <string> vault-provider-label;
+    in-out property <string> search-query;
+    in-out property <int> active-filter: 0; // 0=All, 1=Passkeys, 2=Attachments, 3=RecycleBin
+    in property <int> total-entry-count: 0;
+    in property <int> passkey-count: 0;
+    in property <int> attachment-count: 0;
+    in property <int> recycle-bin-count: 0;
+    in property <int> matching-count: 0;
+    in property <int> entry-page: 0;
+    in property <int> entry-pages: 1;
+    in property <[GroupRow]> groups;
+    in property <[EntryRow]> entries;
+
+    // Selected entry detail state
+    in property <bool> has-selected-entry: false;
+    in property <string> detail-title;
+    in property <string> detail-group-path;
+    in property <string> detail-username;
+    in property <string> detail-password;
+    in-out property <bool> detail-password-revealed: false;
+    in property <string> detail-url;
+    in property <string> detail-tags;
+    in property <string> detail-notes;
+    in property <bool> detail-has-passkey: false;
+    in property <string> detail-passkey-rp;
+    in property <string> detail-passkey-user;
+    in property <string> detail-passkey-cred;
+    in property <[CustomFieldRow]> detail-custom-fields;
+    in property <[AttachmentRow]> detail-attachments;
+    in property <int> detail-history-count: 0;
+
+    // Callbacks (typed Rust commands submitted off UI thread)
     callback retry();
     callback change-page(int);
+    callback start-onboarding(bool); // true = create, false = open
+    callback cancel-to-startup();
+    callback submit-onboarding();
+    callback choose-vault(string, string, string, bool); // id, name, provider, offline-present
+    callback submit-unlock();
+    callback select-group(string);
+    callback search-changed(string);
+    callback select-filter(int);
+    callback change-entry-page(int);
+    callback select-entry(string);
+    callback lock-vault();
 
     init => { Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
     changed dark => { Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
@@ -31,9 +142,23 @@ export component AppWindow inherits Window {
     property <color> ink: root.dark ? #edf0e9 : #202c25;
     property <color> muted: root.dark ? #acb7ad : #617066;
     property <color> surface: root.dark ? #232925 : #ffffff;
+    property <color> surface-alt: root.dark ? #1e2420 : #faf9f6;
     property <color> line: root.dark ? #39453c : #dce2da;
+    property <color> accent: #305c43;
+    property <color> accent-soft: root.dark ? #263d30 : #e7f1eb;
+    property <color> danger: root.dark ? #e57373 : #b3261e;
+    property <color> warn-bg: root.dark ? #382e1e : #fdf4e3;
+    property <color> warn-fg: root.dark ? #f2c97d : #7a4f01;
 
     MenuBar {
+        Menu {
+            title: @tr("Vault");
+            MenuItem {
+                title: @tr("Lock Vault");
+                enabled: root.screen == "workspace";
+                activated => { root.lock-vault(); }
+            }
+        }
         Menu {
             title: @tr("Help");
             MenuItem {
@@ -43,65 +168,145 @@ export component AppWindow inherits Window {
         }
     }
 
-    VerticalLayout {
+    // ==================== STARTUP / REGISTRY SCREEN ====================
+    if root.screen == "startup": VerticalLayout {
         padding: 32px;
-        spacing: 24px;
+        spacing: 20px;
+
         HorizontalLayout {
             spacing: 14px;
             Rectangle {
                 width: 44px; height: 44px; border-radius: 12px;
-                background: #305c43;
-                Text { text: "M"; color: white; font-size: 25px; font-weight: 700;
-                    horizontal-alignment: center; vertical-alignment: center; }
+                background: root.accent;
+                Text {
+                    text: "M"; color: white; font-size: 24px; font-weight: 700;
+                    horizontal-alignment: center; vertical-alignment: center;
+                }
             }
             VerticalLayout {
-                Text { text: "MyKeePass"; color: root.ink; font-size: 23px; font-weight: 700; }
+                Text { text: "MyKeePass"; color: root.ink; font-size: 22px; font-weight: 700; }
                 Text { text: @tr("Your vaults, under your control"); color: root.muted; }
             }
             Rectangle { horizontal-stretch: 1; background: transparent; }
-            Button { text: @tr("About"); clicked => { root.about-visible = true; } }
+            Button {
+                text: root.dark ? @tr("Light") : @tr("Dark");
+                clicked => { root.dark = !root.dark; }
+            }
+            Button {
+                text: @tr("About");
+                clicked => { root.about-visible = true; }
+            }
         }
+
         Rectangle { height: 1px; background: root.line; }
+
         if root.busy: VerticalLayout {
-            alignment: center; spacing: 18px;
+            alignment: center; spacing: 18px; vertical-stretch: 1;
             Spinner { width: 32px; height: 32px; }
-            Text { text: @tr("Loading your vault registry…"); color: root.ink; horizontal-alignment: center; }
+            Text { text: root.busy-message; color: root.ink; horizontal-alignment: center; }
         }
+
         if !root.busy && root.error != "": VerticalLayout {
-            alignment: center; spacing: 16px;
-            Text { text: @tr("Unable to load vaults"); color: root.ink; font-size: 24px; horizontal-alignment: center; }
-            Text { text: root.error; color: root.muted; wrap: word-wrap; horizontal-alignment: center; }
-            Button { text: @tr("Retry"); clicked => { root.retry(); } }
+            alignment: center; spacing: 16px; vertical-stretch: 1;
+            Text { text: @tr("Unable to load vaults"); color: root.ink; font-size: 22px; horizontal-alignment: center; }
+            Text { text: root.error; color: root.danger; wrap: word-wrap; horizontal-alignment: center; }
+            HorizontalLayout {
+                alignment: center;
+                Button { text: @tr("Retry"); clicked => { root.retry(); } }
+            }
         }
+
         if !root.busy && root.error == "": VerticalLayout {
             spacing: 16px;
-            Text { text: root.vaults.length == 0 ? @tr("A private place for your passwords") : @tr("Your vaults");
-                color: root.ink; font-size: 30px; font-weight: 700; }
-            Text { text: root.vaults.length == 0 ? @tr("Keep your passwords in encrypted KeePass vaults, with private offline copies.") : @tr("Encrypted working copies are kept on this device for offline access.");
-                color: root.muted; wrap: word-wrap; }
+            vertical-stretch: 1;
+
+            HorizontalLayout {
+                spacing: 12px;
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 4px;
+                    Text {
+                        text: root.vaults.length == 0 ? @tr("A private place for your passwords") : @tr("Your vaults");
+                        color: root.ink; font-size: 26px; font-weight: 700;
+                    }
+                    Text {
+                        text: root.vaults.length == 0
+                            ? @tr("Create a new KDBX 4.1 vault or open an existing vault from local files or WebDAV.")
+                            : @tr("Encrypted working copies are kept on this device for offline access.");
+                        color: root.muted; wrap: word-wrap;
+                    }
+                }
+                Button {
+                    text: @tr("Create Vault");
+                    primary: true;
+                    clicked => { root.start-onboarding(true); }
+                }
+                Button {
+                    text: @tr("Open Vault");
+                    clicked => { root.start-onboarding(false); }
+                }
+            }
+
+            if root.notice != "": Rectangle {
+                background: root.accent-soft; border-color: root.line; border-width: 1px; border-radius: 8px;
+                HorizontalLayout {
+                    padding: 10px;
+                    Text { text: root.notice; color: root.ink; wrap: word-wrap; }
+                }
+            }
+
             if root.vaults.length == 0: Rectangle {
                 background: root.surface; border-color: root.line; border-width: 1px;
                 border-radius: 12px; vertical-stretch: 1;
                 VerticalLayout {
-                    padding: 36px; alignment: center; spacing: 16px;
-                    Text { text: @tr("No vaults registered yet"); color: root.ink; font-size: 22px;
-                        font-weight: 600; horizontal-alignment: center; }
-                    Text { text: @tr("Vault creation and unlock are being migrated from the Iced desktop app.");
-                        color: root.muted; wrap: word-wrap; horizontal-alignment: center; }
+                    padding: 36px; alignment: center; spacing: 14px;
+                    Text {
+                        text: @tr("No vaults registered yet"); color: root.ink; font-size: 20px;
+                        font-weight: 600; horizontal-alignment: center;
+                    }
+                    Text {
+                        text: @tr("Choose Create Vault or Open Vault above to bind a local file or WebDAV vault.");
+                        color: root.muted; wrap: word-wrap; horizontal-alignment: center;
+                    }
                 }
             }
+
             if root.vaults.length > 0: ListView {
+                vertical-stretch: 1;
                 for vault in root.vaults: Rectangle {
-                    height: 80px; background: root.surface;
-                    border-color: root.line; border-width: 1px;
-                    VerticalLayout {
-                        padding: 18px; spacing: 6px;
-                        Text { text: vault.name; color: root.ink; font-size: 18px; font-weight: 600; }
-                        Text { text: vault.provider; color: root.muted; }
+                    height: 82px;
+                    background: root.surface;
+                    border-color: root.line;
+                    border-width: 1px;
+                    HorizontalLayout {
+                        padding: 16px;
+                        spacing: 12px;
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 4px;
+                            alignment: center;
+                            Text { text: vault.name; color: root.ink; font-size: 16px; font-weight: 600; }
+                            Text {
+                                text: vault.offline-present ? vault.provider : vault.provider + " · offline copy missing";
+                                color: vault.offline-present ? root.muted : root.warn-fg;
+                                font-size: 13px;
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            Button {
+                                text: vault.offline-present ? @tr("Unlock") : @tr("Recover");
+                                primary: vault.offline-present;
+                                clicked => {
+                                    root.choose-vault(vault.id, vault.name, vault.provider, vault.offline-present);
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
+
         if !root.busy && root.error == "" && root.registry-pages > 1: HorizontalLayout {
             spacing: 16px;
             Button {
@@ -118,10 +323,588 @@ export component AppWindow inherits Window {
                 clicked => { root.change-page(root.registry-page + 1); }
             }
         }
-        Text { text: @tr("Slint migration preview · Iced remains the default desktop app");
-            color: root.muted; font-size: 13px; }
+
+        Text {
+            text: @tr("Slint migration S1 · Managed vault vertical slice (Iced remains default)");
+            color: root.muted; font-size: 12px;
+        }
     }
 
+    // ==================== ONBOARDING (CREATE / OPEN) SCREEN ====================
+    if root.screen == "onboarding": VerticalLayout {
+        padding: 32px;
+        spacing: 20px;
+
+        HorizontalLayout {
+            spacing: 12px;
+            Button { text: @tr("← Back"); enabled: !root.busy; clicked => { root.cancel-to-startup(); } }
+            Text {
+                text: root.onboarding-create ? @tr("Create Managed Vault") : @tr("Open Existing Vault");
+                color: root.ink; font-size: 22px; font-weight: 700; vertical-alignment: center;
+                horizontal-stretch: 1;
+            }
+            Button { text: @tr("About"); clicked => { root.about-visible = true; } }
+        }
+
+        Rectangle { height: 1px; background: root.line; }
+
+        Rectangle {
+            background: root.surface; border-color: root.line; border-width: 1px; border-radius: 12px;
+            vertical-stretch: 1;
+            ScrollView {
+                VerticalLayout {
+                    padding: 24px;
+                    spacing: 14px;
+
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Button {
+                            text: @tr("Local File");
+                            primary: !root.onboarding-webdav;
+                            enabled: !root.busy;
+                            clicked => { root.onboarding-webdav = false; }
+                        }
+                        Button {
+                            text: @tr("WebDAV Server");
+                            primary: root.onboarding-webdav;
+                            enabled: !root.busy;
+                            clicked => { root.onboarding-webdav = true; }
+                        }
+                    }
+
+                    if root.onboarding-create: VerticalLayout {
+                        spacing: 6px;
+                        Text { text: @tr("Vault Name"); color: root.ink; font-weight: 600; }
+                        LineEdit {
+                            text <=> root.form-vault-name;
+                            placeholder-text: "Personal";
+                            enabled: !root.busy;
+                        }
+                    }
+
+                    if !root.onboarding-webdav: VerticalLayout {
+                        spacing: 6px;
+                        Text { text: @tr("Local .kdbx File Path"); color: root.ink; font-weight: 600; }
+                        LineEdit {
+                            text <=> root.form-local-path;
+                            placeholder-text: "/path/to/vault.kdbx";
+                            enabled: !root.busy;
+                        }
+                    }
+
+                    if root.onboarding-webdav: VerticalLayout {
+                        spacing: 10px;
+                        Text { text: @tr("WebDAV Base URL"); color: root.ink; font-weight: 600; }
+                        LineEdit {
+                            text <=> root.form-webdav-url;
+                            placeholder-text: "https://cloud.example/remote.php/dav/files/user";
+                            enabled: !root.busy;
+                        }
+                        Text { text: @tr("Remote Vault Path"); color: root.ink; font-weight: 600; }
+                        LineEdit {
+                            text <=> root.form-webdav-path;
+                            placeholder-text: "Passwords/vault.kdbx";
+                            enabled: !root.busy;
+                        }
+                        HorizontalLayout {
+                            spacing: 12px;
+                            VerticalLayout {
+                                horizontal-stretch: 1; spacing: 6px;
+                                Text { text: @tr("WebDAV Username (optional)"); color: root.ink; font-weight: 600; }
+                                LineEdit { text <=> root.form-webdav-user; enabled: !root.busy; }
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1; spacing: 6px;
+                                Text { text: @tr("WebDAV Password / Token"); color: root.ink; font-weight: 600; }
+                                LineEdit {
+                                    text <=> root.form-webdav-secret;
+                                    input-type: password;
+                                    enabled: !root.busy;
+                                }
+                            }
+                        }
+                    }
+
+                    VerticalLayout {
+                        spacing: 6px;
+                        Text { text: @tr("Master Password"); color: root.ink; font-weight: 600; }
+                        LineEdit {
+                            text <=> root.form-password;
+                            input-type: root.form-show-password ? text : password;
+                            placeholder-text: "Enter master password";
+                            enabled: !root.busy;
+                            accepted => { root.submit-onboarding(); }
+                        }
+                        CheckBox {
+                            text: @tr("Show password");
+                            checked <=> root.form-show-password;
+                            enabled: !root.busy;
+                        }
+                    }
+
+                    VerticalLayout {
+                        spacing: 6px;
+                        Text { text: @tr("Keyfile Path (optional)"); color: root.ink; font-weight: 600; }
+                        LineEdit {
+                            text <=> root.form-keyfile;
+                            placeholder-text: "/path/to/keyfile.keyx";
+                            enabled: !root.busy;
+                        }
+                    }
+
+                    if root.error != "": Text {
+                        text: root.error; color: root.danger; wrap: word-wrap;
+                    }
+
+                    HorizontalLayout {
+                        spacing: 12px;
+                        if root.busy: Spinner { width: 24px; height: 24px; }
+                        if root.busy: Text { text: root.busy-message; color: root.muted; vertical-alignment: center; }
+                        Rectangle { horizontal-stretch: 1; background: transparent; }
+                        Button {
+                            text: root.onboarding-create ? @tr("Create & Unlock") : @tr("Open & Unlock");
+                            primary: true;
+                            enabled: !root.busy;
+                            clicked => { root.submit-onboarding(); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ==================== RETURNING VAULT UNLOCK SCREEN ====================
+    if root.screen == "unlock": VerticalLayout {
+        padding: 32px;
+        spacing: 20px;
+
+        HorizontalLayout {
+            spacing: 12px;
+            Button { text: @tr("← Vaults"); enabled: !root.busy; clicked => { root.cancel-to-startup(); } }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                Text { text: root.selected-vault-name; color: root.ink; font-size: 22px; font-weight: 700; }
+                Text { text: root.selected-vault-provider; color: root.muted; font-size: 13px; }
+            }
+            Button { text: @tr("About"); clicked => { root.about-visible = true; } }
+        }
+
+        Rectangle { height: 1px; background: root.line; }
+
+        Rectangle {
+            background: root.surface; border-color: root.line; border-width: 1px; border-radius: 12px;
+            vertical-stretch: 1;
+            VerticalLayout {
+                padding: 28px;
+                spacing: 16px;
+                alignment: start;
+
+                if root.selected-vault-missing-copy: Rectangle {
+                    background: root.warn-bg; border-color: root.line; border-width: 1px; border-radius: 8px;
+                    VerticalLayout {
+                        padding: 12px; spacing: 6px;
+                        Text {
+                            text: @tr("The private offline copy is missing. Enable recovery below to download and validate it from storage.");
+                            color: root.warn-fg; wrap: word-wrap;
+                        }
+                        CheckBox {
+                            text: @tr("Recover from configured storage");
+                            checked <=> root.unlock-recover;
+                            enabled: !root.busy;
+                        }
+                    }
+                }
+
+                VerticalLayout {
+                    spacing: 6px;
+                    Text { text: @tr("Master Password"); color: root.ink; font-weight: 600; }
+                    LineEdit {
+                        text <=> root.unlock-password;
+                        input-type: root.unlock-show-password ? text : password;
+                        placeholder-text: "Enter master password";
+                        enabled: !root.busy;
+                        accepted => { root.submit-unlock(); }
+                    }
+                    CheckBox {
+                        text: @tr("Show password");
+                        checked <=> root.unlock-show-password;
+                        enabled: !root.busy;
+                    }
+                }
+
+                VerticalLayout {
+                    spacing: 6px;
+                    Text { text: @tr("Keyfile Path (optional)"); color: root.ink; font-weight: 600; }
+                    LineEdit {
+                        text <=> root.unlock-keyfile;
+                        placeholder-text: "/path/to/keyfile.keyx";
+                        enabled: !root.busy;
+                    }
+                }
+
+                if root.error != "": Text {
+                    text: root.error; color: root.danger; wrap: word-wrap;
+                }
+
+                HorizontalLayout {
+                    spacing: 12px;
+                    if root.busy: Spinner { width: 24px; height: 24px; }
+                    if root.busy: Text { text: root.busy-message; color: root.muted; vertical-alignment: center; }
+                    Rectangle { horizontal-stretch: 1; background: transparent; }
+                    Button {
+                        text: root.unlock-recover ? @tr("Recover & Unlock") : @tr("Unlock");
+                        primary: true;
+                        enabled: !root.busy;
+                        clicked => { root.submit-unlock(); }
+                    }
+                }
+            }
+        }
+    }
+
+    // ==================== UNLOCKED WORKSPACE SCREEN ====================
+    if root.screen == "workspace": VerticalLayout {
+        padding: 16px;
+        spacing: 12px;
+
+        // Top workspace header
+        HorizontalLayout {
+            spacing: 12px;
+            Rectangle {
+                width: 34px; height: 34px; border-radius: 8px; background: root.accent;
+                Text {
+                    text: "M"; color: white; font-size: 18px; font-weight: 700;
+                    horizontal-alignment: center; vertical-alignment: center;
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text { text: root.vault-name; color: root.ink; font-size: 17px; font-weight: 700; vertical-alignment: center; }
+                    Rectangle {
+                        background: root.vault-is-legacy ? root.warn-bg : root.accent-soft;
+                        border-radius: 6px;
+                        HorizontalLayout {
+                            padding-left: 8px; padding-right: 8px; padding-top: 2px; padding-bottom: 2px;
+                            Text {
+                                text: root.vault-format;
+                                color: root.vault-is-legacy ? root.warn-fg : root.ink;
+                                font-size: 12px; font-weight: 600;
+                            }
+                        }
+                    }
+                }
+                Text { text: root.vault-provider-label; color: root.muted; font-size: 12px; }
+            }
+            Rectangle { horizontal-stretch: 1; background: transparent; }
+            if root.notice != "": Text {
+                text: root.notice; color: root.muted; font-size: 12px; vertical-alignment: center;
+            }
+            Button {
+                text: root.dark ? @tr("Light") : @tr("Dark");
+                clicked => { root.dark = !root.dark; }
+            }
+            Button { text: @tr("About"); clicked => { root.about-visible = true; } }
+            Button {
+                text: @tr("Lock");
+                primary: true;
+                clicked => { root.lock-vault(); }
+            }
+        }
+
+        // Dedicated search & quick-filter toolbar row
+        HorizontalLayout {
+            spacing: 8px;
+            LineEdit {
+                horizontal-stretch: 1;
+                text <=> root.search-query;
+                placeholder-text: "Search entries by title, username, URL, or tags…";
+                edited(val) => { root.search-changed(val); }
+            }
+            Button {
+                text: "All (" + root.total-entry-count + ")";
+                primary: root.active-filter == 0;
+                clicked => { root.select-filter(0); }
+            }
+            Button {
+                text: "Passkeys (" + root.passkey-count + ")";
+                primary: root.active-filter == 1;
+                clicked => { root.select-filter(1); }
+            }
+            Button {
+                text: "Files (" + root.attachment-count + ")";
+                primary: root.active-filter == 2;
+                clicked => { root.select-filter(2); }
+            }
+            Button {
+                text: "Trash (" + root.recycle-bin-count + ")";
+                primary: root.active-filter == 3;
+                clicked => { root.select-filter(3); }
+            }
+        }
+
+        // 3-pane workspace body
+        HorizontalLayout {
+            spacing: 12px;
+            vertical-stretch: 1;
+
+            // Left pane: Group tree
+            Rectangle {
+                width: 210px;
+                background: root.surface;
+                border-color: root.line;
+                border-width: 1px;
+                border-radius: 10px;
+                VerticalLayout {
+                    padding: 10px;
+                    spacing: 8px;
+                    Text { text: @tr("Groups"); color: root.muted; font-size: 12px; font-weight: 700; }
+                    ListView {
+                        vertical-stretch: 1;
+                        for grp in root.groups: Rectangle {
+                            height: 36px;
+                            background: grp.selected ? root.accent-soft : transparent;
+                            border-radius: 6px;
+                            TouchArea {
+                                clicked => { root.select-group(grp.uuid); }
+                            }
+                            HorizontalLayout {
+                                padding-left: 8px + grp.depth * 14px;
+                                padding-right: 8px;
+                                spacing: 6px;
+                                Text {
+                                    text: grp.name;
+                                    color: root.ink;
+                                    font-weight: grp.selected ? 700 : 500;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    text: grp.count;
+                                    color: root.muted;
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Middle pane: Virtualized entry list
+            Rectangle {
+                min-width: 270px;
+                horizontal-stretch: 1;
+                background: root.surface;
+                border-color: root.line;
+                border-width: 1px;
+                border-radius: 10px;
+                VerticalLayout {
+                    padding: 10px;
+                    spacing: 8px;
+                    HorizontalLayout {
+                        Text {
+                            text: root.matching-count + " entries";
+                            color: root.muted; font-size: 12px; font-weight: 700;
+                            horizontal-stretch: 1;
+                        }
+                        if root.entry-pages > 1: Text {
+                            text: "Page " + (root.entry-page + 1) + "/" + root.entry-pages;
+                            color: root.muted; font-size: 12px;
+                        }
+                    }
+
+                    if root.entries.length == 0: VerticalLayout {
+                        vertical-stretch: 1;
+                        alignment: center;
+                        Text {
+                            text: @tr("No matching entries");
+                            color: root.muted;
+                            horizontal-alignment: center;
+                        }
+                    }
+
+                    if root.entries.length > 0: ListView {
+                        vertical-stretch: 1;
+                        for item in root.entries: Rectangle {
+                            height: 64px;
+                            background: item.selected ? root.accent-soft : root.surface-alt;
+                            border-color: item.selected ? root.accent : root.line;
+                            border-width: 1px;
+                            border-radius: 6px;
+                            TouchArea {
+                                clicked => { root.select-entry(item.uuid); }
+                            }
+                            VerticalLayout {
+                                padding: 10px;
+                                spacing: 3px;
+                                alignment: center;
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    Text {
+                                        text: item.title != "" ? item.title : "(Untitled)";
+                                        color: root.ink; font-weight: 600;
+                                        horizontal-stretch: 1;
+                                        overflow: elide;
+                                    }
+                                    if item.has-passkey: Text {
+                                        text: "Passkey"; color: root.accent; font-size: 11px; font-weight: 700;
+                                    }
+                                    if item.attachment-count > 0: Text {
+                                        text: item.attachment-count + " file"; color: root.muted; font-size: 11px;
+                                    }
+                                }
+                                Text {
+                                    text: item.username != "" ? item.username : item.url;
+                                    color: root.muted; font-size: 12px;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+                    }
+
+                    if root.entry-pages > 1: HorizontalLayout {
+                        spacing: 8px;
+                        Button {
+                            text: @tr("Prev");
+                            enabled: root.entry-page > 0;
+                            clicked => { root.change-entry-page(root.entry-page - 1); }
+                        }
+                        Rectangle { horizontal-stretch: 1; background: transparent; }
+                        Button {
+                            text: @tr("Next");
+                            enabled: root.entry-page + 1 < root.entry-pages;
+                            clicked => { root.change-entry-page(root.entry-page + 1); }
+                        }
+                    }
+                }
+            }
+
+            // Right pane: Entry detail inspector
+            Rectangle {
+                min-width: 310px;
+                horizontal-stretch: 1;
+                background: root.surface;
+                border-color: root.line;
+                border-width: 1px;
+                border-radius: 10px;
+
+                if !root.has-selected-entry: VerticalLayout {
+                    alignment: center;
+                    padding: 24px;
+                    Text {
+                        text: @tr("Select an entry to inspect details");
+                        color: root.muted; horizontal-alignment: center;
+                    }
+                }
+
+                if root.has-selected-entry: ScrollView {
+                    VerticalLayout {
+                        padding: 18px;
+                        spacing: 14px;
+                        alignment: start;
+
+                        VerticalLayout {
+                            spacing: 4px;
+                            Text {
+                                text: root.detail-title != "" ? root.detail-title : "(Untitled)";
+                                color: root.ink; font-size: 20px; font-weight: 700; wrap: word-wrap;
+                            }
+                            Text { text: root.detail-group-path; color: root.muted; font-size: 12px; wrap: word-wrap; }
+                        }
+
+                        Rectangle { height: 1px; background: root.line; }
+
+                        if root.detail-username != "": VerticalLayout {
+                            spacing: 3px;
+                            Text { text: @tr("Username"); color: root.muted; font-size: 12px; font-weight: 600; }
+                            Text { text: root.detail-username; color: root.ink; wrap: word-wrap; }
+                        }
+
+                        VerticalLayout {
+                            spacing: 4px;
+                            Text { text: @tr("Password"); color: root.muted; font-size: 12px; font-weight: 600; }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Text {
+                                    text: root.detail-password-revealed ? root.detail-password : "••••••••••••";
+                                    color: root.ink;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                    wrap: word-wrap;
+                                }
+                                Button {
+                                    text: root.detail-password-revealed ? @tr("Hide") : @tr("Reveal");
+                                    clicked => { root.detail-password-revealed = !root.detail-password-revealed; }
+                                }
+                            }
+                        }
+
+                        if root.detail-url != "": VerticalLayout {
+                            spacing: 3px;
+                            Text { text: @tr("URL"); color: root.muted; font-size: 12px; font-weight: 600; }
+                            Text { text: root.detail-url; color: root.ink; wrap: char-wrap; }
+                        }
+
+                        if root.detail-tags != "": VerticalLayout {
+                            spacing: 3px;
+                            Text { text: @tr("Tags"); color: root.muted; font-size: 12px; font-weight: 600; }
+                            Text { text: root.detail-tags; color: root.ink; wrap: word-wrap; }
+                        }
+
+                        if root.detail-has-passkey: Rectangle {
+                            background: root.accent-soft; border-color: root.line; border-width: 1px; border-radius: 8px;
+                            VerticalLayout {
+                                padding: 12px; spacing: 4px;
+                                Text { text: @tr("WebAuthn Passkey"); color: root.ink; font-weight: 700; font-size: 13px; }
+                                Text { text: "Relying Party: " + root.detail-passkey-rp; color: root.ink; font-size: 12px; wrap: word-wrap; }
+                                Text { text: "User: " + root.detail-passkey-user; color: root.muted; font-size: 12px; wrap: word-wrap; }
+                                Text { text: "Credential: " + root.detail-passkey-cred; color: root.muted; font-size: 12px; wrap: char-wrap; }
+                            }
+                        }
+
+                        if root.detail-custom-fields.length > 0: VerticalLayout {
+                            spacing: 6px;
+                            Text { text: @tr("Custom Fields"); color: root.muted; font-size: 12px; font-weight: 600; }
+                            for cf in root.detail-custom-fields: VerticalLayout {
+                                spacing: 2px;
+                                Text { text: cf.key; color: root.muted; font-size: 12px; }
+                                Text {
+                                    text: cf.is-protected ? "••••••••" : cf.value;
+                                    color: root.ink; wrap: char-wrap;
+                                }
+                            }
+                        }
+
+                        if root.detail-attachments.length > 0: VerticalLayout {
+                            spacing: 6px;
+                            Text { text: @tr("Attachments"); color: root.muted; font-size: 12px; font-weight: 600; }
+                            for att in root.detail-attachments: HorizontalLayout {
+                                spacing: 8px;
+                                Text { text: att.name; color: root.ink; horizontal-stretch: 1; overflow: elide; }
+                                Text { text: att.size-label; color: root.muted; font-size: 12px; }
+                            }
+                        }
+
+                        if root.detail-notes != "": VerticalLayout {
+                            spacing: 3px;
+                            Text { text: @tr("Notes"); color: root.muted; font-size: 12px; font-weight: 600; }
+                            Text { text: root.detail-notes; color: root.ink; wrap: word-wrap; }
+                        }
+
+                        if root.detail-history-count > 0: Text {
+                            text: root.detail-history-count + " previous history snapshots preserved";
+                            color: root.muted; font-size: 12px;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ==================== ABOUT DIALOG OVERLAY ====================
     if root.about-visible: Rectangle {
         background: root.surface;
         border-color: root.line; border-width: 1px; border-radius: 12px;

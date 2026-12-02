@@ -2,10 +2,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::path::PathBuf;
-use std::sync::mpsc::{TrySendError, sync_channel};
+use std::sync::{Arc, OnceLock};
 
-use mykeepass_slint_app::{apply_startup, load_startup_page, native_window};
-use mykeepass_slint_view::AppWindow;
+use mykeepass_app_model::{AppCommand, AppController, ControllerConfig};
+use mykeepass_desktop_config::AppPaths;
+use mykeepass_slint_app::{IsolatedMemorySecrets, handle_event, native_window, wire_callbacks};
 use slint::ComponentHandle;
 
 fn data_dir(args: &[String]) -> Result<Option<PathBuf>, String> {
@@ -24,68 +25,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         return Ok(());
     };
+
     let ui = native_window()?;
     let weak = ui.as_weak();
-    let (requests, receiver) = sync_channel::<i32>(1);
-    let worker = std::thread::Builder::new()
-        .name("slint-startup".into())
-        .spawn(move || {
-            while let Ok(page) = receiver.recv() {
-                let snapshot = load_startup_page(root.clone(), page);
-                if weak
-                    .upgrade_in_event_loop(move |ui| {
-                        ui.set_busy(false);
-                        match snapshot {
-                            Ok(snapshot) => apply_startup(&ui, snapshot),
-                            Err(error) => ui.set_error(error.into()),
-                        }
-                    })
-                    .is_err()
-                {
-                    break;
+    let controller_slot: Arc<OnceLock<Arc<AppController>>> = Arc::new(OnceLock::new());
+    let slot_for_sink = Arc::clone(&controller_slot);
+
+    let paths = AppPaths::resolve(Some(root));
+    let secrets = Arc::new(IsolatedMemorySecrets::default());
+    let controller = Arc::new(AppController::new(
+        ControllerConfig::new(paths, secrets),
+        Arc::new(move |event| {
+            let weak = weak.clone();
+            let slot = Arc::clone(&slot_for_sink);
+            let _ = weak.upgrade_in_event_loop(move |ui| {
+                if let Some(ctrl) = slot.get() {
+                    handle_event(&ui, ctrl, event);
                 }
-            }
-        })?;
-    let weak = ui.as_weak();
-    let retry = requests.clone();
-    ui.on_retry(move || {
-        if let Some(ui) = weak.upgrade() {
-            request_page(&ui, &retry, ui.get_registry_page());
-        }
-    });
-    let weak = ui.as_weak();
-    let pages = requests.clone();
-    ui.on_change_page(move |page| {
-        if let Some(ui) = weak.upgrade() {
-            request_page(&ui, &pages, page);
-        }
-    });
-    requests.try_send(0)?;
+            });
+        }),
+    )?);
+    let _ = controller_slot.set(Arc::clone(&controller));
+
+    wire_callbacks(&ui, &controller);
+    controller.submit(AppCommand::LoadStartup { page: 0 });
+
     let result = ui.run();
-    // Drop the callback's sender before joining. The join happens after the UI
-    // event loop ends, so filesystem completion cannot block an active window.
     drop(ui);
-    drop(requests);
-    worker.join().map_err(|_| "Startup worker failed")?;
+    drop(controller);
     result?;
     Ok(())
-}
-
-// One in-flight worker request: page/retry callbacks only submit bounded work.
-fn request_page(ui: &AppWindow, requests: &std::sync::mpsc::SyncSender<i32>, page: i32) {
-    if ui.get_busy() {
-        return;
-    }
-    match requests.try_send(page) {
-        Ok(()) => {
-            ui.set_error("".into());
-            ui.set_busy(true);
-        }
-        Err(TrySendError::Full(_)) => {}
-        Err(TrySendError::Disconnected(_)) => {
-            ui.set_error("Startup worker stopped; restart the preview".into());
-        }
-    }
 }
 
 #[cfg(test)]
