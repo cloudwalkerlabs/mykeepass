@@ -13,7 +13,8 @@ hard invariants.
   fetch/entry-level merge/conditional atomic publish workflow. Implement
   [PLAN S1–S3](PLAN.md#immediate-priority--managed-vault-storage-and-unified-sync-iced)
   in the current Iced app, including managed-vault startup, per-vault Storage
-  settings, offline/pending status, recovery and legacy migration. KMP work is
+  settings, offline/pending status and recovery. The app is pre-release; no
+  legacy-data migration is required. KMP work is
   out of scope for this priority. The completed phases below describe the older
   file-first implementation and do not satisfy ADR 0009.
 
@@ -239,7 +240,8 @@ Every PR must pass all of the following before merge:
 
 Implement [managed storage S1–S3](PLAN.md#immediate-priority--managed-vault-storage-and-unified-sync-iced)
 in Iced first: private working copies and registry, local/WebDAV provider parity,
-durable sync recovery, then startup/settings and legacy migration under ADR 0009.
+durable sync recovery, then startup/settings under ADR 0009. No legacy-data
+migration is required for this pre-release app.
 Use isolated state and loopback WebDAV tests. KMP/Compose work is deferred for
 this task; preserve its existing gates and historical evidence below.
 

@@ -115,19 +115,18 @@ entry-level reconciliation rather than unconditional replacement.
    Removing a vault registration must explicitly warn if private unsynced changes
    would be deleted; it must not delete the chosen storage target implicitly.
 
-### Rollout and migration
+### Pre-release implementation scope
 
 Implement in the current Iced desktop app, extending the Rust storage and vault
 services before screens. KMP/Compose work is out of scope for this change; it is
 not a prerequisite for the storage correction. Do not describe the historical
 Iced implementation as already compliant.
 
-Migrate legacy recent-file/WebDAV configurations explicitly: preserve the original
-file and settings, create the private copy only after successful unlock/validation,
-and let the user confirm the intended single storage target. If legacy local and
-WebDAV copies differ, merge them before completing migration; retain originals
-and recovery backups. Failures/cancellation must be retryable without erasing
-legacy state. Do not migrate by opening arbitrary real user vaults in tests.
+The app is pre-release. No migration of earlier app data, recent-file lists or
+WebDAV settings is required. Implement the managed-vault model directly with
+fresh app state; do not add legacy compatibility or migration flows. Opening an
+existing user-selected KDBX remains a supported primary workflow, as described
+above.
 
 ## Consequences
 
@@ -135,7 +134,7 @@ legacy state. Do not migrate by opening arbitrary real user vaults in tests.
   Users choose where a vault is stored rather than where the app's working copy
   lives; offline edits remain durable independently of provider availability.
 - The existing merger and WebDAV transport remain reusable. A managed-vault
-  registry, local provider, durable sync state, recovery/migration flows and new
+  registry, local provider, durable sync state, recovery flows and new
   service/UI contracts are required; completed historical phases do not satisfy
   this decision by themselves.
 - Private encrypted copies and backups consume extra disk space and must follow
@@ -144,5 +143,5 @@ legacy state. Do not migrate by opening arbitrary real user vaults in tests.
   only a scheduling hint, not a replacement for fetch/merge/conditional publish.
 - Verification must cover both providers, process interruption between commits,
   concurrent writers, offline restart/unlock, lock during sync, lossless conflicts,
-  missing targets/copies, access repair and migration, using isolated state and
+  missing targets/copies and access repair, using isolated state and
   ephemeral loopback WebDAV only.

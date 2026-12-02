@@ -49,7 +49,7 @@ it in the current Iced app; KMP/Compose changes are out of scope for this work.
   interruption before/after each private commit/publication boundary. Lock/quit
   tests prove durable accepted edits and rejection of stale completions.
 
-### S3 — Iced startup, storage settings and migration
+### S3 — Iced startup and storage settings
 
 - Startup: loading → managed-vault chooser (**Create vault** / **Open existing
   vault**) → **Local file** / **WebDAV** → native path picker or server/resource/
@@ -78,15 +78,14 @@ it in the current Iced app; KMP/Compose changes are out of scope for this work.
   to an absent destination before switching the binding. Preserve the previous
   target. Removing a registration warns before deleting private unsynced changes
   and never implicitly deletes the user's storage target.
-- Migrate legacy recent-file/WebDAV settings after unlock/validation, preserving
-  originals and recovery backups. Ask which single target to retain when both
-  were configured; merge differing copies before completion. Cancellation and
-  failure leave legacy state recoverable.
+- The app is pre-release: implement against fresh app state without migrating
+  earlier recent-file/WebDAV configurations or adding legacy compatibility.
+  Opening existing user-selected KDBX databases remains part of the normal flow.
 - **Acceptance:** isolated `iced_test` flows cover first launch, create/open on
   both providers, existing-target collision, returning offline unlock, missing
   private-copy recovery, auth/key/access failure, sync status, change-storage,
-  removal warnings and retryable migration. Include responsive loading and
-  lock-during-sync regressions; test WebDAV only on `127.0.0.1:0`.
+  and removal warnings. Include responsive loading and lock-during-sync
+  regressions; test WebDAV only on `127.0.0.1:0`.
 
 ## Separate migration track
 
@@ -216,7 +215,7 @@ optional WebDAV settings with the managed-vault/storage workflow.
 
 ## Phase 5 — Full Release Verification & v0.1.0 Launch
 
-- Complete ADR 0009 / S1–S3 storage, startup and migration acceptance gates
+- Complete ADR 0009 / S1–S3 storage and startup acceptance gates
   before release qualification.
 
 - Run full `build.yml` verification across macOS universal DMG + Homebrew Cask,

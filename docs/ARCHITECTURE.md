@@ -362,7 +362,9 @@ selected storage; a missing private copy offers recovery. Per-vault **Storage**
 settings replace optional WebDAV settings for both providers. Workspace status
 distinguishes **Saved on this device**, pending/offline/errors and **Synced to
 storage**, with last success and retry. Storage changes validate/merge before
-switching the binding; migration preserves legacy files and pending edits.
+switching the binding. The app is pre-release; no migration of earlier app data
+or settings is required. Existing user-selected KDBX files use the normal Open
+flow.
 These changes target Iced; the following describes its current feature set.
 
 - **Iced (`tiny-skia`) UI:** Unlock/Create view, 3-pane workspace (Group Tree | Searchable Entry List | Entry Inspector with attachments, passkey indicator, and history diff/restore), Password Generator modal, WebDAV Sync status pill & settings, Browser Integration settings & approval modals.
