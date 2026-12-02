@@ -89,7 +89,10 @@ generation passes and contains the notice. The global license list is unchanged.
 - `tools/run_isolated_desktop.sh` disables D-Bus service activation as well as
   isolating X11/runtime/data/config/cache. Initial Linux capture exposed portal
   activation and a temporary document mount; both are cleaned up. Repeat via
-  this tighter wrapper before accepting Linux evidence.
+  this tighter wrapper before accepting Linux evidence. The repeated run now
+  passes cleanly without portal activation: [raw Linux startup samples](benchmarks/slint-s0/linux-startup.json),
+  20 fresh native release processes, i7-6820HQ / AC, median **110.0565 ms**,
+  p95 **111.975 ms**. Initial portal-affected measurements are discarded.
 - Retained native startup diagnostic raw report:
   [macOS](benchmarks/slint-s0/macos-startup.json), 20 fresh processes at
   `f545150`, M3 Max / 36 GiB / AC: median **351.2395 ms**, p95 **370.677 ms**.
@@ -98,9 +101,19 @@ generation passes and contains the notice. The global license list is unchanged.
   [paged registry](screenshots/slint-s0-registry-pages.png) and
   [minimum pager](screenshots/slint-s0-registry-pages-minimum.png). Native
   snapshot excludes OS title/menu chrome; the app contents are actual winit
-  software output. Linux/Windows native results remain pending.
+  software output. [Native Linux](screenshots/slint-s0-native-linux.png) also
+  passes on the isolated X11/software backend; Windows native CI is pending.
 - The headless production-KDF diagnostic now takes 20 unlock samples to match
   the minimum distribution protocol; it remains explicitly headless.
+- Screenshot harness now advances a fake platform clock after rendering so
+  disabled/enabled button transitions settle before capture; minimum-window
+  evidence was regenerated and visually checked.
+- Running the retained opt-in headless baseline exposed a stale task driver:
+  it dropped the registry follow-up after config load. It now drives both
+  stages before asserting readiness. Release diagnostic passes: startup n=20
+  p95 0.338 ms; changed-query 10k search n=50 p95 1.216 ms; typed worker
+  receipt n=200 p95 0.012 ms; production-KDF unlock n=20 p95 114.816 ms.
+  These headless values do **not** satisfy native window/resource gates.
 - S0 paging suite: 5 tests pass (including rendered pointer delivery), policy
   checker and all 9 policy tests pass. Native measurements are next.
 

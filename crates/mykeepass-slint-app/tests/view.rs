@@ -1,14 +1,23 @@
 //! Real Slint software rendering with no display, tray, keychain or clipboard.
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::time::Duration;
 
 use mykeepass_slint_view::{AppWindow, VaultRow};
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
 use slint::platform::{Platform, WindowAdapter};
 use slint::{ComponentHandle, PhysicalSize, Rgb8Pixel, SharedPixelBuffer};
 
+thread_local! {
+    static RENDER_TIME: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+}
+
 struct IsolatedDisplay(Rc<MinimalSoftwareWindow>);
 impl Platform for IsolatedDisplay {
+    fn duration_since_start(&self) -> Duration {
+        RENDER_TIME.get()
+    }
+
     fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
         Ok(self.0.clone())
     }
@@ -20,6 +29,14 @@ fn render(window: &MinimalSoftwareWindow, width: u32, height: u32) -> SharedPixe
     // Slint. Pump them as the real event loop does before drawing the frame.
     slint::platform::update_timers_and_animations();
     let mut buffer = SharedPixelBuffer::new(width, height);
+    window.request_redraw();
+    window.draw_if_needed(|renderer| {
+        renderer.render(buffer.make_mut_slice(), width as usize);
+    });
+    // Settle widget state transitions before retaining screenshot evidence.
+    // Fake platform time avoids sleeps and OS scheduling-dependent captures.
+    RENDER_TIME.set(RENDER_TIME.get() + Duration::from_secs(1));
+    slint::platform::update_timers_and_animations();
     window.request_redraw();
     window.draw_if_needed(|renderer| {
         renderer.render(buffer.make_mut_slice(), width as usize);

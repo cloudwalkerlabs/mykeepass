@@ -1,0 +1,109 @@
+{
+  "revision": "f545150",
+  "os": "Linux-6.18.66-1-lts-x86_64-with-glibc2.44",
+  "machine": "x86_64",
+  "hardware": "Intel Core i7-6820HQ x86_64 8 logical CPUs",
+  "power_state": "AC; compilation finished",
+  "display": "X11",
+  "renderer": "Iced tiny-skia",
+  "build": "caller-supplied release benchmark; verify build command in evidence",
+  "native_services": "injected memory clipboard/keychain; unavailable biometrics; no tray",
+  "scope": "fresh-process, fresh-data rendered-ready acknowledgement including readback",
+  "limitations": [
+    "not an installed/signed package; no OS cache flush between processes",
+    "timing starts inside main; process_exit_ms separately includes process launch/exit",
+    "no RSS, KDF, tray-only, keyboard-input or physical presentation qualification"
+  ],
+  "samples": [
+    {
+      "ready_frame_ack_ms": 74.095,
+      "process_exit_ms": 78.46705600013593
+    },
+    {
+      "ready_frame_ack_ms": 111.58,
+      "process_exit_ms": 116.50866500031043
+    },
+    {
+      "ready_frame_ack_ms": 111.921,
+      "process_exit_ms": 116.84185299964156
+    },
+    {
+      "ready_frame_ack_ms": 112.145,
+      "process_exit_ms": 116.90258799990261
+    },
+    {
+      "ready_frame_ack_ms": 110.198,
+      "process_exit_ms": 114.79171200016935
+    },
+    {
+      "ready_frame_ack_ms": 110.751,
+      "process_exit_ms": 115.90841099996396
+    },
+    {
+      "ready_frame_ack_ms": 108.707,
+      "process_exit_ms": 112.84970599990629
+    },
+    {
+      "ready_frame_ack_ms": 108.928,
+      "process_exit_ms": 113.93320300021514
+    },
+    {
+      "ready_frame_ack_ms": 109.954,
+      "process_exit_ms": 114.29718599993066
+    },
+    {
+      "ready_frame_ack_ms": 105.777,
+      "process_exit_ms": 110.85163500001727
+    },
+    {
+      "ready_frame_ack_ms": 111.182,
+      "process_exit_ms": 115.07812499985448
+    },
+    {
+      "ready_frame_ack_ms": 109.095,
+      "process_exit_ms": 113.29419200001212
+    },
+    {
+      "ready_frame_ack_ms": 111.351,
+      "process_exit_ms": 115.37091899981533
+    },
+    {
+      "ready_frame_ack_ms": 106.547,
+      "process_exit_ms": 110.7141379998211
+    },
+    {
+      "ready_frame_ack_ms": 108.713,
+      "process_exit_ms": 113.88757100030489
+    },
+    {
+      "ready_frame_ack_ms": 106.597,
+      "process_exit_ms": 111.53366700000333
+    },
+    {
+      "ready_frame_ack_ms": 110.041,
+      "process_exit_ms": 115.07005900011791
+    },
+    {
+      "ready_frame_ack_ms": 111.975,
+      "process_exit_ms": 116.88203399990016
+    },
+    {
+      "ready_frame_ack_ms": 111.772,
+      "process_exit_ms": 116.03815199987366
+    },
+    {
+      "ready_frame_ack_ms": 110.072,
+      "process_exit_ms": 114.19822200014096
+    }
+  ],
+  "ready_frame_ack": {
+    "n": 20,
+    "median_ms": 110.0565,
+    "p95_ms": 111.975
+  },
+  "process_exit": {
+    "n": 20,
+    "median_ms": 114.54444900005001,
+    "p95_ms": 116.88203399990016
+  }
+}
