@@ -2,13 +2,14 @@
 //! passkey summary, file attachments, `<History>` viewer & restore) and Edit / New Entry form.
 
 use iced::widget::{
-    button, checkbox, column, container, pick_list, row, rule, scrollable, space, text, text_input,
+    button, checkbox, column, container, pick_list, row, rule, scrollable, space, text_input,
 };
 use iced::{Alignment, Element, Length};
 use iced_fonts::lucide;
 use secrecy::ExposeSecret;
 use uuid::Uuid;
 
+use super::text;
 use crate::state::{
     EntryDetailView, EntryDraft, GroupNodeView, Message, MyKeePassApp, UiVaultSnapshot,
 };
@@ -38,10 +39,12 @@ pub fn view<'a>(app: &'a MyKeePassApp, snap: &'a UiVaultSnapshot) -> Element<'a,
         empty_state(&palette)
     };
 
-    container(scrollable(
-        container(content).padding(20).width(Length::Fill),
-    ))
-    .width(Length::Fill)
+    container(
+        scrollable(container(content).padding(20).width(Length::Fill))
+            .style(theme::scroll_style)
+            .direction(theme::scroll_rail()),
+    )
+    .width(Length::FillPortion(6))
     .height(Length::Fill)
     .style(theme::canvas_style)
     .into()
@@ -51,12 +54,12 @@ fn empty_state<'a>(palette: &Palette) -> Element<'a, Message> {
     container(
         column![
             lucide::key_round().size(36).color(palette.text_muted),
-            text("Select an entry to inspect").size(17),
+            text("Select an entry to inspect").size(18),
             text("Choose an item from the list, search with the top bar, or create a new entry.")
-                .size(13)
+                .size(15)
                 .color(palette.text_muted),
             button(
-                row![lucide::plus().size(14), text("Create New Entry").size(13)]
+                row![lucide::plus().size(14), text("Create New Entry").size(15)]
                     .spacing(6)
                     .align_y(Alignment::Center),
             )
@@ -87,34 +90,40 @@ fn detail_view<'a>(
         detail.title.as_str()
     };
 
-    let header = row![
+    let header = column![
         column![
-            text(title_text).size(22),
-            text(&detail.group_path).size(12).color(palette.text_muted),
+            text(title_text)
+                .size(26)
+                .width(Length::Fill)
+                .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+            text(&detail.group_path).size(14).color(palette.text_muted),
         ]
-        .spacing(3),
-        space::horizontal(),
-        button(
-            row![lucide::pencil().size(14), text("Edit").size(13)]
-                .spacing(6)
-                .align_y(Alignment::Center),
-        )
-        .padding([8, 14])
-        .style(theme::primary_button)
-        .on_press(Message::StartEditEntry),
-        button(
-            row![lucide::trash().size(14), text("Delete").size(13)]
-                .spacing(6)
-                .align_y(Alignment::Center),
-        )
-        .padding([8, 12])
-        .style(theme::danger_button)
-        .on_press(Message::DeleteSelectedEntry { permanent: false }),
+        .spacing(5)
+        .width(Length::Fill),
+        row![
+            button(
+                row![lucide::pencil().size(14), text("Edit").size(15)]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+            )
+            .padding([8, 14])
+            .style(theme::primary_button)
+            .on_press(Message::StartEditEntry),
+            button(
+                row![lucide::trash().size(14), text("Delete").size(15)]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+            )
+            .padding([8, 12])
+            .style(theme::danger_button)
+            .on_press(Message::DeleteSelectedEntry { permanent: false }),
+        ]
+        .spacing(8),
     ]
     .spacing(8)
-    .align_y(Alignment::Center);
+    .align_x(Alignment::Start);
 
-    let mut sections = column![header].spacing(14);
+    let mut sections = column![header].spacing(20);
 
     // Core credentials card
     let pw_plain = detail.password.expose_secret();
@@ -139,7 +148,7 @@ fn detail_view<'a>(
             &palette,
             row![
                 button(
-                    row![lucide::copy().size(13), text("Copy").size(12)]
+                    row![lucide::copy().size(13), text("Copy").size(14)]
                         .spacing(5)
                         .align_y(Alignment::Center),
                 )
@@ -151,15 +160,15 @@ fn detail_view<'a>(
         rule::horizontal(1),
         column![
             row![
-                text("Password").size(12).color(palette.text_muted),
+                text("Password").size(14).color(palette.text_muted),
                 space::horizontal(),
-                container(text(format!("{strength_label} ({entropy:.0} bits)")).size(10))
+                container(text(format!("{strength_label} ({entropy:.0} bits)")).size(12))
                     .padding([2, 7])
                     .style(move |_| theme::pill_style(strength_color)),
             ]
             .align_y(Alignment::Center),
             row![
-                container(text(password_display).size(14))
+                container(text(password_display).size(16))
                     .padding([7, 10])
                     .width(Length::Fill)
                     .style(theme::subtle_box_style),
@@ -172,7 +181,7 @@ fn detail_view<'a>(
                 .style(theme::secondary_button)
                 .on_press(Message::ToggleInspectorRevealPassword),
                 button(
-                    row![lucide::copy().size(13), text("Copy").size(12)]
+                    row![lucide::copy().size(13), text("Copy").size(14)]
                         .spacing(5)
                         .align_y(Alignment::Center),
                 )
@@ -194,7 +203,7 @@ fn detail_view<'a>(
             &palette,
             row![
                 button(
-                    row![lucide::copy().size(13), text("Copy").size(12)]
+                    row![lucide::copy().size(13), text("Copy").size(14)]
                         .spacing(5)
                         .align_y(Alignment::Center),
                 )
@@ -214,14 +223,14 @@ fn detail_view<'a>(
             .filter(|s| !s.is_empty())
         {
             tag_row = tag_row.push(
-                container(text(tag).size(11))
+                container(text(tag).size(13))
                     .padding([3, 8])
                     .style(move |_| theme::pill_style(palette.accent)),
             );
         }
         creds_col = creds_col
             .push(rule::horizontal(1))
-            .push(column![text("Tags").size(12).color(palette.text_muted), tag_row].spacing(6));
+            .push(column![text("Tags").size(14).color(palette.text_muted), tag_row].spacing(6));
     }
 
     sections = sections.push(
@@ -238,9 +247,9 @@ fn detail_view<'a>(
                 column![
                     row![
                         lucide::fingerprint().size(16).color(palette.info),
-                        text("WebAuthn Passkey (KPEX_PASSKEY_*)").size(14),
+                        text("Passkey").size(16),
                         space::horizontal(),
-                        container(text("Portable").size(10))
+                        container(text("Portable").size(12))
                             .padding([2, 7])
                             .style(move |_| theme::pill_style(palette.info)),
                     ]
@@ -249,19 +258,19 @@ fn detail_view<'a>(
                     rule::horizontal(1),
                     row![
                         column![
-                            text("Relying Party").size(11).color(palette.text_muted),
-                            text(&pk.relying_party).size(13),
+                            text("Relying Party").size(13).color(palette.text_muted),
+                            text(&pk.relying_party).size(15),
                         ]
                         .width(Length::Fill),
                         column![
-                            text("Account").size(11).color(palette.text_muted),
-                            text(&pk.username).size(13),
+                            text("Account").size(13).color(palette.text_muted),
+                            text(&pk.username).size(15),
                         ]
                         .width(Length::Fill),
                     ]
                     .spacing(12),
                     text(format!("Credential ID: {}", pk.credential_id_preview))
-                        .size(11)
+                        .size(13)
                         .color(palette.text_muted),
                 ]
                 .spacing(8),
@@ -277,8 +286,11 @@ fn detail_view<'a>(
         sections = sections.push(
             container(
                 column![
-                    text("Notes").size(12).color(palette.text_muted),
-                    text(&detail.notes).size(13),
+                    text("Notes").size(14).color(palette.text_muted),
+                    text(&detail.notes)
+                        .size(15)
+                        .width(Length::Fill)
+                        .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
                 ]
                 .spacing(6),
             )
@@ -291,7 +303,7 @@ fn detail_view<'a>(
     // Custom fields card
     if !detail.custom_fields.is_empty() {
         let mut cf_col =
-            column![text("Custom Fields").size(12).color(palette.text_muted)].spacing(8);
+            column![text("Custom Fields").size(14).color(palette.text_muted)].spacing(8);
         for cf in &detail.custom_fields {
             let revealed = !cf.protected || app.revealed_custom_fields.iter().any(|k| k == &cf.key);
             let display_val = if revealed {
@@ -323,8 +335,11 @@ fn detail_view<'a>(
                 container(
                     row![
                         column![
-                            text(&cf.key).size(11).color(palette.text_muted),
-                            text(display_val).size(13),
+                            text(&cf.key).size(13).color(palette.text_muted),
+                            text(display_val)
+                                .size(15)
+                                .width(Length::Fill)
+                                .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
                         ]
                         .spacing(2)
                         .width(Length::Fill),
@@ -333,7 +348,8 @@ fn detail_view<'a>(
                     .spacing(8)
                     .align_y(Alignment::Center),
                 )
-                .padding(10)
+                .padding(14)
+                .width(Length::Fill)
                 .style(theme::subtle_box_style),
             );
         }
@@ -349,10 +365,10 @@ fn detail_view<'a>(
     let mut att_col = column![
         row![
             lucide::paperclip().size(14).color(palette.accent),
-            text(format!("Attachments ({})", detail.attachments.len())).size(13),
+            text(format!("Attachments ({})", detail.attachments.len())).size(15),
             space::horizontal(),
             button(
-                row![lucide::plus().size(12), text("Attach File").size(12)]
+                row![lucide::plus().size(12), text("Attach File").size(14)]
                     .spacing(5)
                     .align_y(Alignment::Center),
             )
@@ -372,7 +388,7 @@ fn detail_view<'a>(
     if detail.attachments.is_empty() {
         att_col = att_col.push(
             text("No files attached to this entry.")
-                .size(12)
+                .size(14)
                 .color(palette.text_muted),
         );
     } else {
@@ -382,14 +398,14 @@ fn detail_view<'a>(
                     row![
                         lucide::file().size(14).color(palette.text_muted),
                         column![
-                            text(&att.name).size(13),
+                            text(&att.name).size(15),
                             text(format_bytes(att.size_bytes))
-                                .size(11)
+                                .size(13)
                                 .color(palette.text_muted),
                         ]
                         .width(Length::Fill),
                         button(
-                            row![lucide::download().size(12), text("Export").size(12)]
+                            row![lucide::download().size(12), text("Export").size(14)]
                                 .spacing(4)
                                 .align_y(Alignment::Center),
                         )
@@ -425,7 +441,7 @@ fn detail_view<'a>(
     let mut hist_col = column![
         row![
             lucide::history().size(14).color(palette.accent),
-            text(format!("History ({} snapshots)", detail.history.len())).size(13),
+            text(format!("History ({} snapshots)", detail.history.len())).size(15),
             space::horizontal(),
             button(
                 text(if app.history_expanded {
@@ -433,7 +449,7 @@ fn detail_view<'a>(
                 } else {
                     "Show History"
                 })
-                .size(12),
+                .size(14),
             )
             .padding([5, 10])
             .style(theme::secondary_button)
@@ -448,7 +464,7 @@ fn detail_view<'a>(
         if detail.history.is_empty() {
             hist_col = hist_col.push(
                 text("No previous revisions recorded yet.")
-                    .size(12)
+                    .size(14)
                     .color(palette.text_muted),
             );
         } else {
@@ -470,13 +486,13 @@ fn detail_view<'a>(
                     container(
                         row![
                             column![
-                                text(ts).size(12),
-                                text(diff_summary).size(11).color(palette.text_muted),
+                                text(ts).size(14),
+                                text(diff_summary).size(13).color(palette.text_muted),
                             ]
                             .spacing(2)
                             .width(Length::Fill),
                             button(
-                                row![lucide::rotate_ccw().size(12), text("Restore").size(12)]
+                                row![lucide::rotate_ccw().size(12), text("Restore").size(14)]
                                     .spacing(5)
                                     .align_y(Alignment::Center),
                             )
@@ -513,11 +529,11 @@ fn detail_view<'a>(
     sections = sections.push(
         row![
             text(format!("Created: {created}"))
-                .size(11)
+                .size(13)
                 .color(palette.text_muted),
             space::horizontal(),
             text(format!("Modified: {modified}"))
-                .size(11)
+                .size(13)
                 .color(palette.text_muted),
         ]
         .padding([0, 4]),
@@ -552,14 +568,14 @@ fn edit_form<'a>(
         .cloned();
 
     let header = row![
-        text(heading).size(20),
+        text(heading).size(21),
         space::horizontal(),
-        button(text("Cancel").size(13))
+        button(text("Cancel").size(15))
             .padding([8, 14])
             .style(theme::secondary_button)
             .on_press(Message::CancelEditEntry),
         button(
-            row![lucide::check().size(14), text("Save Entry").size(13)]
+            row![lucide::check().size(14), text("Save Entry").size(15)]
                 .spacing(6)
                 .align_y(Alignment::Center),
         )
@@ -572,15 +588,19 @@ fn edit_form<'a>(
 
     let mut form = column![
         column![
-            text("Group").size(12).color(palette.text_muted),
+            text("Group").size(14).color(palette.text_muted),
             pick_list(group_options, selected_group, |opt| {
                 Message::DraftGroupChanged(opt.uuid)
             })
+            .style(theme::pick_list_style)
+            .menu_style(theme::menu_style)
+            .padding(10)
+            .font(theme::UI_FONT)
             .width(Length::Fill),
         ]
         .spacing(4),
         column![
-            text("Title *").size(12).color(palette.text_muted),
+            text("Title *").size(14).color(palette.text_muted),
             text_input("e.g. GitHub Account", &draft.title)
                 .id(super::ids::DRAFT_TITLE)
                 .on_input(Message::DraftTitleChanged)
@@ -589,7 +609,7 @@ fn edit_form<'a>(
         ]
         .spacing(4),
         column![
-            text("Username").size(12).color(palette.text_muted),
+            text("Username").size(14).color(palette.text_muted),
             text_input("alice@example.com", &draft.username)
                 .id(super::ids::DRAFT_USERNAME)
                 .on_input(Message::DraftUsernameChanged)
@@ -598,7 +618,7 @@ fn edit_form<'a>(
         ]
         .spacing(4),
         column![
-            text("Password").size(12).color(palette.text_muted),
+            text("Password").size(14).color(palette.text_muted),
             row![
                 text_input("Enter or generate password", &draft.password)
                     .secure(!draft.reveal_password)
@@ -616,7 +636,7 @@ fn edit_form<'a>(
                 .style(theme::secondary_button)
                 .on_press(Message::ToggleDraftRevealPassword),
                 button(
-                    row![lucide::sparkles().size(13), text("Generate").size(12)]
+                    row![lucide::sparkles().size(13), text("Generate").size(14)]
                         .spacing(5)
                         .align_y(Alignment::Center),
                 )
@@ -628,7 +648,7 @@ fn edit_form<'a>(
         ]
         .spacing(4),
         column![
-            text("URL").size(12).color(palette.text_muted),
+            text("URL").size(14).color(palette.text_muted),
             text_input("https://example.com", &draft.url)
                 .id(super::ids::DRAFT_URL)
                 .on_input(Message::DraftUrlChanged)
@@ -638,7 +658,7 @@ fn edit_form<'a>(
         .spacing(4),
         column![
             text("Tags (semicolon-separated)")
-                .size(12)
+                .size(14)
                 .color(palette.text_muted),
             text_input("work;cloud;prod", &draft.tags)
                 .id(super::ids::DRAFT_TAGS)
@@ -648,7 +668,7 @@ fn edit_form<'a>(
         ]
         .spacing(4),
         column![
-            text("Notes").size(12).color(palette.text_muted),
+            text("Notes").size(14).color(palette.text_muted),
             text_input("Additional notes...", &draft.notes)
                 .id(super::ids::DRAFT_NOTES)
                 .on_input(Message::DraftNotesChanged)
@@ -660,7 +680,7 @@ fn edit_form<'a>(
     .spacing(12);
 
     // Custom fields section in editor
-    let mut cf_col = column![rule::horizontal(1), text("Custom Fields").size(13),].spacing(8);
+    let mut cf_col = column![rule::horizontal(1), text("Custom Fields").size(15),].spacing(8);
 
     for (idx, cf) in draft.custom_fields.iter().enumerate() {
         let display_val = if cf.protected {
@@ -671,9 +691,9 @@ fn edit_form<'a>(
         cf_col = cf_col.push(
             container(
                 row![
-                    text(&cf.key).size(12),
-                    text(":").size(12).color(palette.text_muted),
-                    text(display_val).size(12).color(palette.text_muted),
+                    text(&cf.key).size(14),
+                    text(":").size(14).color(palette.text_muted),
+                    text(display_val).size(14).color(palette.text_muted),
                     space::horizontal(),
                     button(lucide::x().size(12))
                         .padding([3, 7])
@@ -705,7 +725,7 @@ fn edit_form<'a>(
                 .label("Secret")
                 .on_toggle(Message::DraftNewFieldProtectedToggled)
                 .size(15),
-            button(text("Add").size(12))
+            button(text("Add").size(14))
                 .padding([8, 12])
                 .style(theme::secondary_button)
                 .on_press(Message::DraftAddCustomField),
@@ -722,7 +742,7 @@ fn edit_form<'a>(
                 button(
                     row![
                         lucide::trash().size(13),
-                        text("Move to Recycle Bin").size(12)
+                        text("Move to Recycle Bin").size(14)
                     ]
                     .spacing(5)
                     .align_y(Alignment::Center),
@@ -730,7 +750,7 @@ fn edit_form<'a>(
                 .padding([7, 12])
                 .style(theme::danger_button)
                 .on_press(Message::DeleteSelectedEntry { permanent: false }),
-                button(text("Delete Permanently").size(12))
+                button(text("Delete Permanently").size(14))
                     .padding([7, 12])
                     .style(theme::danger_button)
                     .on_press(Message::DeleteSelectedEntry { permanent: true }),
@@ -746,7 +766,7 @@ fn edit_form<'a>(
             .width(Length::Fill)
             .style(theme::card_style),
     ]
-    .spacing(14)
+    .spacing(20)
     .into()
 }
 
@@ -758,8 +778,11 @@ fn field_row<'a>(
 ) -> Element<'a, Message> {
     row![
         column![
-            text(label).size(12).color(palette.text_muted),
-            text(value).size(14),
+            text(label).size(14).color(palette.text_muted),
+            text(value)
+                .size(16)
+                .width(Length::Fill)
+                .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
         ]
         .spacing(3)
         .width(Length::Fill),

@@ -1,9 +1,10 @@
 //! Unlock Existing Vault / Create New Vault screen.
 
-use iced::widget::{button, column, container, row, rule, scrollable, space, text, text_input};
+use iced::widget::{button, column, container, row, rule, scrollable, space, text_input};
 use iced::{Alignment, Element, Length};
 use iced_fonts::lucide;
 
+use super::text;
 use crate::cli::VERSION;
 use crate::state::{Message, MyKeePassApp, NoticeLevel, UnlockMode};
 use crate::theme::{self, Palette};
@@ -20,11 +21,11 @@ pub fn view(app: &MyKeePassApp) -> Element<'_, Message> {
             .padding(10)
             .style(move |_| theme::pill_style(palette.accent)),
         column![
-            text("MyKeePass").size(24),
+            text("MyKeePass").size(25),
             text(format!(
-                "Pure-Rust KDBX 4.1 Password Manager  •  v{VERSION}"
+                "A little peace of mind for your passwords  •  v{VERSION}"
             ))
-            .size(12)
+            .size(14)
             .color(palette.text_muted),
         ]
         .spacing(2),
@@ -34,7 +35,7 @@ pub fn view(app: &MyKeePassApp) -> Element<'_, Message> {
 
     let mode_tabs = row![
         button(
-            row![lucide::lock_open().size(14), text("Unlock Vault").size(14)]
+            row![lucide::lock_open().size(14), text("Unlock Vault").size(16)]
                 .spacing(6)
                 .align_y(Alignment::Center),
         )
@@ -43,7 +44,7 @@ pub fn view(app: &MyKeePassApp) -> Element<'_, Message> {
         .style(theme::chip_button(app.unlock.mode == UnlockMode::Unlock))
         .on_press_maybe(ready.then_some(Message::SetUnlockMode(UnlockMode::Unlock))),
         button(
-            row![lucide::plus().size(14), text("Create New Vault").size(14)]
+            row![lucide::plus().size(14), text("Create New Vault").size(16)]
                 .spacing(6)
                 .align_y(Alignment::Center),
         )
@@ -59,7 +60,7 @@ pub fn view(app: &MyKeePassApp) -> Element<'_, Message> {
     // Recent vaults quick picker (Unlock mode only)
     if app.unlock.mode == UnlockMode::Unlock && !app.config.recent_vaults.is_empty() {
         let mut recent_col =
-            column![text("Recent Vaults").size(12).color(palette.text_muted),].spacing(4);
+            column![text("Recent Vaults").size(14).color(palette.text_muted),].spacing(4);
         for recent in app.config.recent_vaults.iter().take(4) {
             let file_label = recent.file_name().map_or_else(
                 || recent.display().to_string(),
@@ -70,10 +71,10 @@ pub fn view(app: &MyKeePassApp) -> Element<'_, Message> {
                 button(
                     row![
                         lucide::database().size(13).color(palette.accent),
-                        text(file_label).size(13),
+                        text(file_label).size(15),
                         space::horizontal(),
                         text(recent.display().to_string())
-                            .size(11)
+                            .size(13)
                             .color(palette.text_muted),
                     ]
                     .spacing(8)
@@ -92,7 +93,7 @@ pub fn view(app: &MyKeePassApp) -> Element<'_, Message> {
     if app.unlock.mode == UnlockMode::Create {
         form = form.push(
             column![
-                text("Vault Name").size(12).color(palette.text_muted),
+                text("Vault Name").size(14).color(palette.text_muted),
                 text_input("Personal Vault", &app.unlock.new_vault_name)
                     .id(super::ids::UNLOCK_VAULT_NAME)
                     .on_input_maybe(ready.then_some(Message::NewVaultNameChanged))
@@ -111,7 +112,7 @@ pub fn view(app: &MyKeePassApp) -> Element<'_, Message> {
     };
     form = form.push(
         column![
-            text(path_label).size(12).color(palette.text_muted),
+            text(path_label).size(14).color(palette.text_muted),
             row![
                 text_input("/path/to/vault.kdbx", &app.unlock.vault_path_input)
                     .id(super::ids::UNLOCK_VAULT_PATH)
@@ -121,7 +122,7 @@ pub fn view(app: &MyKeePassApp) -> Element<'_, Message> {
                     .width(Length::Fill)
                     .style(theme::input_style),
                 button(
-                    row![lucide::folder_open().size(14), text("Browse").size(13)]
+                    row![lucide::folder_open().size(14), text("Browse").size(15)]
                         .spacing(6)
                         .align_y(Alignment::Center),
                 )
@@ -137,7 +138,7 @@ pub fn view(app: &MyKeePassApp) -> Element<'_, Message> {
     // Master Password input + Show/Hide
     form = form.push(
         column![
-            text("Master Password").size(12).color(palette.text_muted),
+            text("Master Password").size(14).color(palette.text_muted),
             row![
                 text_input("Enter master password", &app.unlock.password)
                     .secure(!app.unlock.show_password)
@@ -166,7 +167,7 @@ pub fn view(app: &MyKeePassApp) -> Element<'_, Message> {
         form = form.push(
             column![
                 text("Confirm Master Password")
-                    .size(12)
+                    .size(14)
                     .color(palette.text_muted),
                 text_input("Re-enter master password", &app.unlock.confirm_password)
                     .secure(!app.unlock.show_password)
@@ -190,7 +191,7 @@ pub fn view(app: &MyKeePassApp) -> Element<'_, Message> {
         .padding(10)
         .width(Length::Fill)
         .style(theme::input_style),
-        button(text("Keyfile").size(13))
+        button(text("Keyfile").size(15))
             .padding([10, 12])
             .style(theme::secondary_button)
             .on_press_maybe(ready.then_some(Message::BrowseKeyfilePath)),
@@ -199,7 +200,7 @@ pub fn view(app: &MyKeePassApp) -> Element<'_, Message> {
 
     if app.unlock.mode == UnlockMode::Create {
         keyfile_row = keyfile_row.push(
-            button(text("Generate .keyx").size(13))
+            button(text("Generate .keyx").size(15))
                 .padding([10, 12])
                 .style(theme::secondary_button)
                 .on_press_maybe(
@@ -219,7 +220,7 @@ pub fn view(app: &MyKeePassApp) -> Element<'_, Message> {
     form = form.push(
         column![
             text("Keyfile (Optional)")
-                .size(12)
+                .size(14)
                 .color(palette.text_muted),
             keyfile_row,
         ]
@@ -232,7 +233,7 @@ pub fn view(app: &MyKeePassApp) -> Element<'_, Message> {
             container(
                 row![
                     lucide::circle_alert().size(15).color(palette.danger),
-                    text(err).size(13),
+                    text(err).size(15),
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
@@ -249,7 +250,7 @@ pub fn view(app: &MyKeePassApp) -> Element<'_, Message> {
             NoticeLevel::Info => palette.info,
         };
         form = form.push(
-            container(text(&notice.text).size(13))
+            container(text(&notice.text).size(15))
                 .padding(10)
                 .width(Length::Fill)
                 .style(move |_| theme::banner_style(color)),
@@ -268,7 +269,7 @@ pub fn view(app: &MyKeePassApp) -> Element<'_, Message> {
     };
     let mut actions = row![
         button(
-            row![lucide::key_round().size(15), text(primary_label).size(14),]
+            row![lucide::key_round().size(15), text(primary_label).size(16),]
                 .spacing(8)
                 .align_y(Alignment::Center),
         )
@@ -284,7 +285,7 @@ pub fn view(app: &MyKeePassApp) -> Element<'_, Message> {
             button(
                 row![
                     lucide::fingerprint().size(15),
-                    text("Biometric Unlock").size(14),
+                    text("Biometric Unlock").size(16),
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
@@ -296,12 +297,12 @@ pub fn view(app: &MyKeePassApp) -> Element<'_, Message> {
     }
 
     let footer = row![
-        text("Zero-unsafe pure Rust • KDBX 4.1 • Local-first")
-            .size(11)
+        text("Your passwords, safely on your device")
+            .size(13)
             .color(palette.text_muted),
         space::horizontal(),
         button(
-            row![lucide::settings().size(13), text("Settings").size(12)]
+            row![lucide::settings().size(13), text("Settings").size(14)]
                 .spacing(5)
                 .align_y(Alignment::Center),
         )
@@ -328,12 +329,16 @@ pub fn view(app: &MyKeePassApp) -> Element<'_, Message> {
     .width(Length::Fill)
     .style(theme::card_style);
 
-    container(scrollable(
-        container(card)
-            .width(Length::Fill)
-            .center_x(Length::Fill)
-            .padding(32),
-    ))
+    container(
+        scrollable(
+            container(card)
+                .width(Length::Fill)
+                .center_x(Length::Fill)
+                .padding(32),
+        )
+        .style(theme::scroll_style)
+        .direction(theme::scroll_rail()),
+    )
     .width(Length::Fill)
     .height(Length::Fill)
     .center_y(Length::Fill)

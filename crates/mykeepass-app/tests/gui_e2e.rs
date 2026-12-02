@@ -76,7 +76,14 @@ impl Gui {
             let _: Simulator<'_, Message> =
                 Simulator::with_settings(settings, view::root(&self.app));
         });
-        Simulator::with_size(iced::Settings::default(), size, view::root(&self.app))
+        Simulator::with_size(
+            iced::Settings {
+                default_font: mykeepass_app::theme::UI_FONT,
+                ..iced::Settings::default()
+            },
+            size,
+            view::root(&self.app),
+        )
     }
 
     fn interact(
@@ -252,7 +259,7 @@ fn create_and_reopen_vault_after_idle_lock() -> TestResult {
     let mut gui = Gui::new()?;
     gui.create("Personal Vault")?;
     gui.add_entry("Mail", "alex")?;
-    gui.click("Sync & Settings")?;
+    gui.click("Settings")?;
     gui.fill(ids::SETTINGS_AUTO_LOCK, "1")?;
     gui.click("Save Settings")?;
     assert_eq!(
@@ -361,7 +368,7 @@ fn filters_and_inspects_passkeys_from_keepassxc() -> TestResult {
     gui.click("Passkeys")?;
     assert_eq!(gui.entry_titles()?, ["GitHub Passkey Login"]);
     gui.click("GitHub Passkey Login")?;
-    gui.visible("WebAuthn Passkey (KPEX_PASSKEY_*)")
+    gui.visible("Passkey")
 }
 
 #[test]
@@ -459,7 +466,8 @@ fn capture_readme_screenshots() -> TestResult {
     gui.click("Generator")?;
     gui.screenshot(output, "generator.png")?;
     gui.click("Done")?;
-    gui.click("Sync & Settings")?;
+    gui.click("Settings")?;
+    gui.click("Sync")?;
     gui.fill(ids::SETTINGS_BASE_URL, "https://cloud.example.com/dav/")?;
     gui.screenshot(output, "webdav-settings.png")?;
     Ok(())
@@ -474,7 +482,8 @@ async fn saves_webdav_settings_and_uploads_vault_in_background() -> TestResult {
     let mut gui = Gui::with_config(config)?;
     gui.create("Personal Vault")?;
     gui.add_entry("Synced Entry", "alex")?;
-    gui.click("Sync & Settings")?;
+    gui.click("Settings")?;
+    gui.click("Sync")?;
     gui.fill(ids::SETTINGS_BASE_URL, &url)?;
     gui.fill(ids::SETTINGS_REMOTE_PATH, "desktop.kdbx")?;
     gui.click(Id::new(ids::SETTINGS_ENABLE_WEBDAV))?;
@@ -2731,5 +2740,124 @@ async fn search_projection_coalesces_input_and_rejects_results_after_lock() -> T
             .len(),
         count
     );
+    Ok(())
+}
+
+#[test]
+fn settings_sections_preserve_edits_and_hide_advanced_options() -> TestResult {
+    let mut gui = Gui::new()?;
+    gui.create("Personal Vault")?;
+    gui.click("Settings")?;
+    gui.fill(ids::SETTINGS_AUTO_LOCK, "7")?;
+    gui.click("Sync")?;
+    gui.fill(ids::SETTINGS_BASE_URL, "https://cloud.example.com/dav/")?;
+    assert!(
+        gui.simulator((1240.0, 780.0))
+            .find("Upload Strategy")
+            .is_err()
+    );
+    gui.click("Advanced options")?;
+    gui.visible("Upload Strategy")?;
+    gui.click("General")?;
+    assert_eq!(gui.app.settings_modal.auto_lock_minutes_input, "7");
+    gui.click("Sync")?;
+    assert_eq!(
+        gui.app.settings_modal.base_url,
+        "https://cloud.example.com/dav/"
+    );
+    gui.visible("Upload Strategy")?;
+    gui.click("Cancel")?;
+    gui.click("Settings")?;
+    assert!(!gui.app.settings_modal.sync_tab);
+    assert!(!gui.app.settings_modal.advanced_sync);
+    assert_eq!(gui.app.settings_modal.auto_lock_minutes_input, "15");
+    Ok(())
+}
+
+#[test]
+#[ignore = "writes isolated UI polish previews to MYKEEPASS_SCREENSHOT_DIR"]
+fn capture_ui_polish() -> TestResult {
+    let output = std::env::var_os("MYKEEPASS_SCREENSHOT_DIR").ok_or("set screenshot directory")?;
+    let output = Path::new(&output);
+    let mut gui = Gui::new()?;
+    gui.create("Personal Vault")?;
+    for (title, user) in [
+        ("Amazon", "alex@example.com"),
+        ("Email", "alex@example.com"),
+        ("Cloud Storage", "alex@example.com"),
+        ("Travel", "alex"),
+        ("Music", "alex"),
+        ("Photography", "alex"),
+        ("Home", "alex"),
+        ("Banking", "alex"),
+        ("Shopping", "alex"),
+    ] {
+        gui.add_entry(title, user)?;
+    }
+    gui.click("Edit")?;
+    gui.send(Message::DraftUrlChanged(
+        "https://www.example.com/account".into(),
+    ));
+    gui.send(Message::DraftNewFieldKeyChanged("KP2A_URL_1".into()));
+    gui.send(Message::DraftNewFieldValueChanged(format!("https://www.amazon.com/ap/signin?openid.pape.max_auth_age=0&openid.return_to=https%3A%2F%2Fwww.amazon.com%2F{}", "ref%3Dnav_custrec_signin&".repeat(8))));
+    gui.send(Message::DraftAddCustomField);
+    gui.click("Save Entry")?;
+    gui.app.snapshot.as_mut().ok_or("vault locked")?.path = Some(PathBuf::from("personal.kdbx"));
+    for (name, theme) in [
+        ("light", ThemePreference::Light),
+        ("dark", ThemePreference::Dark),
+    ] {
+        gui.app.config.theme = theme;
+        gui.screenshot(output, &format!("{name}-workspace.png"))?;
+        let mut sim = gui.simulator((920.0, 620.0));
+        let _ = sim
+            .snapshot(&gui.app.theme())?
+            .matches_image(output.join(format!("{name}-compact.png")))?;
+        drop(sim);
+        gui.click("Settings")?;
+        gui.screenshot(output, &format!("{name}-general.png"))?;
+        gui.click("Sync")?;
+        gui.screenshot(output, &format!("{name}-sync.png"))?;
+        gui.click("Advanced options")?;
+        gui.screenshot(output, &format!("{name}-advanced.png"))?;
+        gui.click("Cancel")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn long_custom_urls_wrap_within_the_inspector_at_supported_widths() -> TestResult {
+    let mut gui = Gui::new()?;
+    gui.create("Personal Vault")?;
+    gui.add_entry("Shopping", "alex")?;
+    gui.click("Edit")?;
+    let url = format!(
+        "https://example.com/signin?return_to={}",
+        "a%2Fb%3Dc&".repeat(40)
+    );
+    gui.send(Message::DraftNewFieldKeyChanged("KP2A_URL_1".into()));
+    gui.send(Message::DraftNewFieldValueChanged(url.clone()));
+    gui.send(Message::DraftAddCustomField);
+    gui.click("Save Entry")?;
+    for size in [(920.0, 620.0), (1240.0, 780.0), (1600.0, 1000.0)] {
+        let mut sim = gui.simulator(size);
+        let bounds = sim.find(url.as_str())?.bounds();
+        assert!(
+            bounds.height > 50.0,
+            "long URL should occupy multiple lines: {bounds:?}"
+        );
+        assert!(
+            bounds.x + bounds.width < size.0 - 20.0,
+            "URL must leave space for its copy control: {bounds:?}"
+        );
+    }
+    // Wrapping is presentation only; the stored value is unchanged.
+    let detail = gui
+        .app
+        .snapshot
+        .as_ref()
+        .and_then(|s| s.selected_entry.as_ref())
+        .ok_or("missing entry")?;
+    assert_eq!(detail.custom_fields[0].value.expose_secret(), &url);
     Ok(())
 }

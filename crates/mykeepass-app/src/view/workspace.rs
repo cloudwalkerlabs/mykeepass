@@ -1,11 +1,12 @@
 //! Main 3-pane unlocked workspace: Top Toolbar, Group Tree, Searchable Entry List,
 //! Entry Inspector, and Bottom Status Bar.
 
-use iced::widget::{button, column, container, row, rule, scrollable, space, text, text_input};
+use iced::widget::{button, column, container, row, rule, scrollable, space, text_input};
 use iced::{Alignment, Element, Length};
 use iced_fonts::lucide;
 use mykeepass_kdbx::FormatVersion;
 
+use super::text;
 use crate::state::{EntryFilter, Message, MyKeePassApp, NoticeLevel, UiVaultSnapshot};
 use crate::theme::{self, Palette};
 use crate::view::inspector;
@@ -46,7 +47,7 @@ fn top_toolbar<'a>(app: &'a MyKeePassApp, snap: &'a UiVaultSnapshot) -> Element<
 
     let brand = row![
         lucide::shield().size(18).color(palette.accent),
-        text(title_label).size(15),
+        text(title_label).size(17),
     ]
     .spacing(8)
     .align_y(Alignment::Center);
@@ -62,7 +63,7 @@ fn top_toolbar<'a>(app: &'a MyKeePassApp, snap: &'a UiVaultSnapshot) -> Element<
         .width(Length::Fill)
         .style(theme::input_style),
     )
-    .max_width(360)
+    .max_width(640)
     .width(Length::Fill);
 
     let (sync_label, sync_color) =
@@ -70,7 +71,7 @@ fn top_toolbar<'a>(app: &'a MyKeePassApp, snap: &'a UiVaultSnapshot) -> Element<
     let sync_pill = button(
         row![
             lucide::cloud().size(13).color(sync_color),
-            text(sync_label).size(12).color(sync_color),
+            text(sync_label).size(14).color(sync_color),
         ]
         .spacing(6)
         .align_y(Alignment::Center),
@@ -96,7 +97,7 @@ fn top_toolbar<'a>(app: &'a MyKeePassApp, snap: &'a UiVaultSnapshot) -> Element<
 
     let actions = row![
         button(
-            row![lucide::plus().size(14), text("New Entry").size(13)]
+            row![lucide::plus().size(14), text("New Entry").size(15)]
                 .spacing(5)
                 .align_y(Alignment::Center),
         )
@@ -104,7 +105,7 @@ fn top_toolbar<'a>(app: &'a MyKeePassApp, snap: &'a UiVaultSnapshot) -> Element<
         .style(theme::primary_button)
         .on_press(Message::StartNewEntry),
         button(
-            row![lucide::key_round().size(14), text("Generator").size(13)]
+            row![lucide::key_round().size(14), text("Generator").size(15)]
                 .spacing(5)
                 .align_y(Alignment::Center),
         )
@@ -112,7 +113,7 @@ fn top_toolbar<'a>(app: &'a MyKeePassApp, snap: &'a UiVaultSnapshot) -> Element<
         .style(theme::secondary_button)
         .on_press(Message::OpenGenerator { for_editor: false }),
         button(
-            row![lucide::save().size(14), text("Save").size(13)]
+            row![lucide::save().size(14), text("Save").size(15)]
                 .spacing(5)
                 .align_y(Alignment::Center),
         )
@@ -121,18 +122,15 @@ fn top_toolbar<'a>(app: &'a MyKeePassApp, snap: &'a UiVaultSnapshot) -> Element<
         .on_press(Message::SaveVault),
         sync_pill,
         button(
-            row![
-                lucide::settings().size(14),
-                text("Sync & Settings").size(13)
-            ]
-            .spacing(5)
-            .align_y(Alignment::Center),
+            row![lucide::settings().size(14), text("Settings").size(15)]
+                .spacing(5)
+                .align_y(Alignment::Center),
         )
         .padding([7, 11])
         .style(theme::secondary_button)
         .on_press(Message::OpenSettings),
         button(
-            row![lucide::lock().size(14), text("Lock").size(13)]
+            row![lucide::lock().size(14), text("Lock").size(15)]
                 .spacing(5)
                 .align_y(Alignment::Center),
         )
@@ -144,15 +142,13 @@ fn top_toolbar<'a>(app: &'a MyKeePassApp, snap: &'a UiVaultSnapshot) -> Element<
     .align_y(Alignment::Center);
 
     container(
-        row![
-            brand,
-            space::horizontal(),
+        column![
+            row![brand, space::horizontal(), actions]
+                .spacing(12)
+                .align_y(Alignment::Center),
             search_box,
-            space::horizontal(),
-            actions
         ]
-        .spacing(12)
-        .align_y(Alignment::Center),
+        .spacing(14),
     )
     .padding([10, 14])
     .width(Length::Fill)
@@ -166,7 +162,7 @@ fn group_tree_pane<'a>(app: &'a MyKeePassApp, snap: &'a UiVaultSnapshot) -> Elem
     let palette = Palette::from_theme(&active_theme);
 
     let header = row![
-        text("GROUPS").size(11).color(palette.text_muted),
+        text("Groups").size(13).color(palette.text_muted),
         space::horizontal(),
         container(
             button(lucide::folder_plus().size(14))
@@ -200,20 +196,20 @@ fn group_tree_pane<'a>(app: &'a MyKeePassApp, snap: &'a UiVaultSnapshot) -> Elem
         tree_col = tree_col.push(
             container(
                 column![
-                    text("New Subgroup").size(11).color(palette.text_muted),
+                    text("New Subgroup").size(13).color(palette.text_muted),
                     text_input("Group name", new_name)
                         .id(super::ids::NEW_GROUP_NAME)
                         .on_input(Message::NewGroupNameChanged)
                         .on_submit(Message::CreateGroupConfirm)
                         .padding(6)
-                        .size(13)
+                        .size(15)
                         .style(theme::input_style),
                     row![
-                        button(text("Add").size(12))
+                        button(text("Add").size(14))
                             .padding([4, 10])
                             .style(theme::primary_button)
                             .on_press(Message::CreateGroupConfirm),
-                        button(text("Cancel").size(12))
+                        button(text("Cancel").size(14))
                             .padding([4, 8])
                             .style(theme::secondary_button)
                             .on_press(Message::CancelGroupForm),
@@ -232,20 +228,20 @@ fn group_tree_pane<'a>(app: &'a MyKeePassApp, snap: &'a UiVaultSnapshot) -> Elem
         tree_col = tree_col.push(
             container(
                 column![
-                    text("Rename Group").size(11).color(palette.text_muted),
+                    text("Rename Group").size(13).color(palette.text_muted),
                     text_input("New name", rename_val)
                         .id(super::ids::RENAME_GROUP_NAME)
                         .on_input(Message::RenameGroupNameChanged)
                         .on_submit(Message::ConfirmRenameGroup)
                         .padding(6)
-                        .size(13)
+                        .size(15)
                         .style(theme::input_style),
                     row![
-                        button(text("Rename").size(12))
+                        button(text("Rename").size(14))
                             .padding([4, 10])
                             .style(theme::primary_button)
                             .on_press(Message::ConfirmRenameGroup),
-                        button(text("Cancel").size(12))
+                        button(text("Cancel").size(14))
                             .padding([4, 8])
                             .style(theme::secondary_button)
                             .on_press(Message::CancelGroupForm),
@@ -265,9 +261,9 @@ fn group_tree_pane<'a>(app: &'a MyKeePassApp, snap: &'a UiVaultSnapshot) -> Elem
         snap.groups.len(),
         app.group_list_offset,
         app.group_list_height,
-        36.0,
+        42.0,
     );
-    tree_col = tree_col.push(space::vertical().height(row_span(group_window.start, 36.0)));
+    tree_col = tree_col.push(space::vertical().height(row_span(group_window.start, 42.0)));
     for node in &snap.groups[group_window.clone()] {
         let selected = app.selected_group == Some(node.uuid);
         let indent = u16::try_from(node.depth.min(6) * 14).unwrap_or(0);
@@ -287,11 +283,11 @@ fn group_tree_pane<'a>(app: &'a MyKeePassApp, snap: &'a UiVaultSnapshot) -> Elem
             space::horizontal().width(Length::Fixed(f32::from(indent))),
             icon,
             text(&node.name)
-                .size(13)
+                .size(15)
                 .wrapping(iced::widget::text::Wrapping::None),
             space::horizontal(),
             text(node.total_entries.to_string())
-                .size(11)
+                .size(13)
                 .color(palette.text_muted),
         ]
         .spacing(7)
@@ -300,24 +296,24 @@ fn group_tree_pane<'a>(app: &'a MyKeePassApp, snap: &'a UiVaultSnapshot) -> Elem
         tree_col = tree_col.push(
             container(
                 button(row_content)
-                    .height(32)
+                    .height(38)
                     .clip(true)
                     .width(Length::Fill)
                     .padding([7, 8])
                     .style(theme::list_row_button(selected))
                     .on_press(Message::SelectGroup(node.uuid)),
             )
-            .height(36),
+            .height(42),
         );
     }
 
     tree_col = tree_col
-        .push(space::vertical().height(row_span(snap.groups.len() - group_window.end, 36.0)));
+        .push(space::vertical().height(row_span(snap.groups.len() - group_window.end, 42.0)));
 
     // Quick Filters section
     let filters = column![
         rule::horizontal(1),
-        text("VIEWS").size(11).color(palette.text_muted),
+        text("Collections").size(13).color(palette.text_muted),
         filter_row(
             "All Entries",
             snap.total_entry_count,
@@ -354,6 +350,8 @@ fn group_tree_pane<'a>(app: &'a MyKeePassApp, snap: &'a UiVaultSnapshot) -> Elem
             header,
             forms,
             scrollable(tree_col)
+                .style(theme::scroll_style)
+                .direction(theme::scroll_rail())
                 .on_scroll(|viewport| Message::GroupListScrolled(
                     viewport.absolute_offset().y,
                     viewport.bounds().height
@@ -364,7 +362,8 @@ fn group_tree_pane<'a>(app: &'a MyKeePassApp, snap: &'a UiVaultSnapshot) -> Elem
         .spacing(10),
     )
     .padding(12)
-    .width(Length::Fixed(240.0))
+    .width(Length::FillPortion(2))
+    .max_width(240)
     .height(Length::Fill)
     .style(theme::sidebar_style)
     .into()
@@ -379,9 +378,9 @@ fn filter_row<'a>(
 ) -> Element<'a, Message> {
     button(
         row![
-            text(label).size(13),
+            text(label).size(15),
             space::horizontal(),
-            text(count.to_string()).size(11).color(palette.text_muted),
+            text(count.to_string()).size(13).color(palette.text_muted),
         ]
         .align_y(Alignment::Center),
     )
@@ -409,14 +408,14 @@ fn entry_list_pane<'a>(app: &'a MyKeePassApp, snap: &'a UiVaultSnapshot) -> Elem
     };
 
     let mut header = row![
-        text(list_title).size(12).color(palette.text_muted),
+        text(list_title).size(14).color(palette.text_muted),
         space::horizontal(),
     ]
     .align_y(Alignment::Center);
 
     if !app.search_query.is_empty() {
         header = header.push(
-            button(text("Clear").size(11))
+            button(text("Clear").size(13))
                 .padding([3, 8])
                 .style(theme::secondary_button)
                 .on_press(Message::ClearSearch),
@@ -430,9 +429,9 @@ fn entry_list_pane<'a>(app: &'a MyKeePassApp, snap: &'a UiVaultSnapshot) -> Elem
             container(
                 column![
                     lucide::search().size(24).color(palette.text_muted),
-                    text("No matching entries").size(14),
+                    text("No matching entries").size(16),
                     text("Create a new entry or adjust your search query.")
-                        .size(12)
+                        .size(14)
                         .color(palette.text_muted),
                 ]
                 .spacing(6)
@@ -448,7 +447,7 @@ fn entry_list_pane<'a>(app: &'a MyKeePassApp, snap: &'a UiVaultSnapshot) -> Elem
             app.entry_list_offset,
             app.entry_list_height,
         );
-        list_col = list_col.push(space::vertical().height(row_span(window.start, 68.0)));
+        list_col = list_col.push(space::vertical().height(row_span(window.start, 80.0)));
         for hit in &snap.entries[window.clone()] {
             let selected = app.selected_entry_uuid == Some(hit.entry_uuid);
             let title = if hit.title.is_empty() {
@@ -460,7 +459,7 @@ fn entry_list_pane<'a>(app: &'a MyKeePassApp, snap: &'a UiVaultSnapshot) -> Elem
             let mut badges = row![].spacing(5).align_y(Alignment::Center);
             if hit.has_passkey {
                 badges = badges.push(
-                    container(text("Passkey").size(10))
+                    container(text("Passkey").size(12))
                         .padding([2, 6])
                         .style(move |_| theme::pill_style(palette.info)),
                 );
@@ -470,7 +469,7 @@ fn entry_list_pane<'a>(app: &'a MyKeePassApp, snap: &'a UiVaultSnapshot) -> Elem
                     container(
                         row![
                             lucide::paperclip().size(10),
-                            text(hit.attachment_count.to_string()).size(10),
+                            text(hit.attachment_count.to_string()).size(12),
                         ]
                         .spacing(3)
                         .align_y(Alignment::Center),
@@ -491,7 +490,7 @@ fn entry_list_pane<'a>(app: &'a MyKeePassApp, snap: &'a UiVaultSnapshot) -> Elem
             let card = column![
                 row![
                     text(title)
-                        .size(14)
+                        .size(16)
                         .wrapping(iced::widget::text::Wrapping::None),
                     space::horizontal(),
                     badges
@@ -499,7 +498,7 @@ fn entry_list_pane<'a>(app: &'a MyKeePassApp, snap: &'a UiVaultSnapshot) -> Elem
                 .spacing(6)
                 .align_y(Alignment::Center),
                 text(subtitle)
-                    .size(12)
+                    .size(14)
                     .wrapping(iced::widget::text::Wrapping::None)
                     .color(palette.text_muted),
             ]
@@ -508,24 +507,26 @@ fn entry_list_pane<'a>(app: &'a MyKeePassApp, snap: &'a UiVaultSnapshot) -> Elem
             list_col = list_col.push(
                 container(
                     button(card)
-                        .height(Length::Fixed(64.0))
+                        .height(Length::Fixed(76.0))
                         .clip(true)
                         .width(Length::Fill)
                         .padding([9, 10])
                         .style(theme::list_row_button(selected))
                         .on_press(Message::SelectEntry(hit.entry_uuid)),
                 )
-                .height(Length::Fixed(68.0)),
+                .height(Length::Fixed(80.0)),
             );
         }
         list_col = list_col
-            .push(space::vertical().height(row_span(snap.entries.len() - window.end, 68.0)));
+            .push(space::vertical().height(row_span(snap.entries.len() - window.end, 80.0)));
     }
 
     container(
         column![
             header,
             scrollable(list_col)
+                .style(theme::scroll_style)
+                .direction(theme::scroll_rail())
                 .id(iced::widget::Id::new("entry-list"))
                 .on_scroll(|viewport| Message::EntryListScrolled(
                     viewport.absolute_offset().y,
@@ -536,7 +537,8 @@ fn entry_list_pane<'a>(app: &'a MyKeePassApp, snap: &'a UiVaultSnapshot) -> Elem
         .spacing(10),
     )
     .padding(12)
-    .width(Length::Fixed(320.0))
+    .width(Length::FillPortion(3))
+    .max_width(340)
     .height(Length::Fill)
     .style(theme::canvas_style)
     .into()
@@ -558,8 +560,8 @@ fn status_bar<'a>(app: &'a MyKeePassApp, snap: &'a UiVaultSnapshot) -> Element<'
     };
 
     let mut left = row![
-        text(path_str).size(11).color(palette.text_muted),
-        container(text(version_text).size(10))
+        text(path_str).size(13).color(palette.text_muted),
+        container(text(version_text).size(12))
             .padding([2, 7])
             .style(
                 move |_| theme::pill_style(if snap.format_version == FormatVersion::V3_1 {
@@ -574,7 +576,7 @@ fn status_bar<'a>(app: &'a MyKeePassApp, snap: &'a UiVaultSnapshot) -> Element<'
 
     if snap.format_version == FormatVersion::V3_1 {
         left = left.push(
-            button(text("Upgrade to KDBX 4.1").size(11))
+            button(text("Upgrade to KDBX 4.1").size(13))
                 .padding([3, 8])
                 .style(theme::primary_button)
                 .on_press(Message::UpgradeVaultToV41),
@@ -589,9 +591,9 @@ fn status_bar<'a>(app: &'a MyKeePassApp, snap: &'a UiVaultSnapshot) -> Element<'
                 row![
                     lucide::clipboard_check().size(12).color(palette.warning),
                     text(format!("{label} clears in {secs}s"))
-                        .size(11)
+                        .size(13)
                         .color(palette.warning),
-                    button(text("Clear").size(10))
+                    button(text("Clear").size(12))
                         .padding([2, 6])
                         .style(theme::secondary_button)
                         .on_press(Message::ClearClipboardNow),
@@ -609,7 +611,7 @@ fn status_bar<'a>(app: &'a MyKeePassApp, snap: &'a UiVaultSnapshot) -> Element<'
         let rem = secs % 60;
         right = right.push(
             text(format!("Auto-lock {mins:02}:{rem:02}"))
-                .size(11)
+                .size(13)
                 .color(palette.text_muted),
         );
     }
@@ -624,7 +626,7 @@ fn status_bar<'a>(app: &'a MyKeePassApp, snap: &'a UiVaultSnapshot) -> Element<'
         right = right.push(
             container(
                 row![
-                    text(&notice.text).size(11).color(color),
+                    text(&notice.text).size(13).color(color),
                     button(lucide::x().size(11))
                         .padding([1, 4])
                         .style(theme::secondary_button)
@@ -675,5 +677,5 @@ fn row_span(rows: usize, stride: f32) -> f32 {
 }
 
 pub(crate) fn entry_window(len: usize, offset: f32, height: f32) -> std::ops::Range<usize> {
-    row_window(len, offset, height, 68.0)
+    row_window(len, offset, height, 80.0)
 }

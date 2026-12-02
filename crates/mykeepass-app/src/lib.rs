@@ -80,6 +80,7 @@ pub fn run_gui(launch: LaunchOptions) -> iced::Result {
     .title(MyKeePassApp::title)
     .theme(MyKeePassApp::theme)
     .subscription(MyKeePassApp::subscription)
+    .default_font(theme::UI_FONT)
     .font(iced_fonts::LUCIDE_FONT_BYTES)
     .window(window_settings)
     .run()

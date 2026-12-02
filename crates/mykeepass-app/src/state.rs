@@ -468,6 +468,10 @@ impl GeneratorModalState {
 /// Editable form state for the WebDAV Sync & Security Settings modal.
 #[allow(clippy::struct_excessive_bools)]
 pub struct SettingsModalState {
+    /// Show synchronization settings instead of general preferences.
+    pub sync_tab: bool,
+    /// Reveal less frequently used server options.
+    pub advanced_sync: bool,
     /// Enable WebDAV background sync.
     pub webdav_enabled: bool,
     /// Base URL input.
@@ -507,6 +511,8 @@ pub struct SettingsModalState {
 impl SettingsModalState {
     fn from_config(config: &AppConfig, has_stored_secret: bool) -> Self {
         Self {
+            sync_tab: false,
+            advanced_sync: false,
             webdav_enabled: config.webdav.enabled,
             base_url: config.webdav.base_url.clone(),
             remote_path: config.webdav.remote_path.clone(),
@@ -759,6 +765,10 @@ pub enum Message {
     // --- WebDAV Sync & Settings modal ---
     /// Open Settings / WebDAV Sync modal.
     OpenSettings,
+    /// Switch settings section without discarding edits.
+    SettingsSelectSync(bool),
+    /// Toggle advanced synchronization options.
+    SettingsToggleAdvanced,
     /// Toggle WebDAV sync enabled.
     SettingsToggleWebDav(bool),
     /// Update WebDAV base URL.
@@ -2076,6 +2086,17 @@ impl MyKeePassApp {
                     SettingsModalState::from_config(&self.config, self.credential_present);
                 self.active_modal = Some(ActiveModal::Settings);
                 self.load_credential_presence()
+            }
+            Message::SettingsSelectSync(sync) => {
+                self.settings_modal.sync_tab = sync;
+                iced::widget::operation::snap_to(
+                    "settings-content",
+                    iced::widget::scrollable::RelativeOffset::START,
+                )
+            }
+            Message::SettingsToggleAdvanced => {
+                self.settings_modal.advanced_sync = !self.settings_modal.advanced_sync;
+                Task::none()
             }
             Message::SettingsToggleWebDav(v) => {
                 self.settings_modal.webdav_enabled = v;
