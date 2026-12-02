@@ -21,9 +21,12 @@ new ADRs under `docs/adr/`.
 
 ## Non-negotiable engineering invariants
 
-1. **Zero `unsafe` in workspace crates.** Root `Cargo.toml` enforces
+1. **Zero handwritten `unsafe` in workspace crates.** Root `Cargo.toml` enforces
    `unsafe_code = "forbid"` alongside strict Clippy lints (`unwrap_used`,
-   `expect_used`, `panic`, `dbg_macro` denied in workspace crates).
+   `expect_used`, `panic`, `dbg_macro` denied in workspace crates). ADR 0010's
+   sole generated-only `mykeepass-slint-view` boundary uses `deny` with exact
+   source/manifest checks in `tools/check_slint_policy.py`; its build script
+   and all handwritten application code retain `forbid`.
 2. **Two-tier mobile-ready boundary.** Portable Core crates
    (`mykeepass-kdbx`, `mykeepass-passkey`, `mykeepass-merge`,
    `mykeepass-sync`, `mykeepass-sync-webdav`, `mykeepass-core`) must stay

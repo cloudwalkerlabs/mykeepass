@@ -28,6 +28,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             pkg-config libxkbcommon-dev libwayland-dev libdbus-1-dev \
+            libfontconfig1-dev fonts-dejavu-core \
             dbus-x11 libxkbcommon-x11-0 xauth x11-utils xvfb
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -55,7 +56,7 @@ jobs:
 
           # Enforce the two-tier mobile-ready boundary: Portable Core crates
           # must remain pure Rust with zero desktop crates and zero C FFI.
-          forbidden='^(iced|wgpu|ksni|tray-icon|rfd|arboard|interprocess|keyring|nusb|rusb|openssl-sys|libsodium-sys|slint|i-slint-[^ ]+|jni) '
+          forbidden='^(iced|wgpu|ksni|tray-icon|rfd|arboard|interprocess|keyring|nusb|rusb|openssl-sys|libsodium-sys|slint|i-slint-[^ ]+|mykeepass-desktop-config|jni) '
           for crate in \
             mykeepass-kdbx \
             mykeepass-passkey \
@@ -71,13 +72,10 @@ jobs:
             fi
           done
 
-          # Every remaining workspace crate inherits unsafe_code = forbid.
-          for manifest in crates/*/Cargo.toml; do
-            if ! grep -q '^workspace = true$' "$manifest" || grep -q 'unsafe_code' "$manifest"; then
-              echo "Crate manifest $manifest violates workspace unsafe_code = forbid policy"
-              exit 1
-            fi
-          done
+          # ADR 0010: exactly one generated-only view crate uses deny. Every
+          # other crate and the view build script retain forbid.
+          python3 tools/check_slint_policy.py
+          python3 -m unittest discover -s tools -p 'test_*.py'
 
           cargo audit --deny unsound
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -91,14 +89,33 @@ jobs:
         run: |
           cargo build -p mykeepass-app --locked
           packaging/linux/check_gui.sh target/debug/mykeepass
-      - name: Native Messaging proxy builds without iced
+      - name: Native Messaging proxy builds without a UI toolkit
         run: |
           cargo build -p mykeepass-proxy --locked
-          count=$(cargo tree -p mykeepass-proxy -e normal --locked --prefix none | grep -c '^iced' || true)
+          count=$(cargo tree -p mykeepass-proxy -e normal --locked --prefix none | grep -Ec '^(iced|slint|i-slint-[^ ]+) ' || true)
           if [ "$count" != 0 ]; then
-            echo "iced is in mykeepass-proxy's dependency tree"
+            echo "A UI toolkit is in mykeepass-proxy's dependency tree"
             exit 1
           fi
+
+  slint-windows:
+    name: Slint Windows build and isolated tests
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build -p mykeepass-slint-app --locked
+      - run: cargo test -p mykeepass-slint-app --all-targets --locked
+      - name: Capture Slint software layouts without native services
+        shell: pwsh
+        run: |
+          $env:MYKEEPASS_SCREENSHOT_DIR = Join-Path $env:RUNNER_TEMP "slint-screenshots"
+          cargo test -p mykeepass-slint-app --test view --locked
+      - uses: actions/upload-artifact@v6
+        with:
+          name: slint-windows-software-layouts
+          path: ${{ runner.temp }}/slint-screenshots
 
   # Every dependency's license must be one about.toml accepts: the packages
   # ship their notices, and a new license needs a decision first.

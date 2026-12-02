@@ -1,0 +1,25 @@
+[package]
+name = "mykeepass-slint-app"
+description = "Opt-in MyKeePass Slint desktop shell (migration in progress)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "mykeepass-slint"
+path = "src/main.rs"
+
+[dependencies]
+mykeepass-core.workspace = true
+mykeepass-desktop-config.workspace = true
+mykeepass-slint-view = { path = "../mykeepass-slint-view" }
+slint.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+image.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,47 @@
+# Desktop parity tracking
+
+This table maps the accepted migration checklist to the current Iced oracle.
+It records implementation coverage, **not acceptance** of a partial replacement.
+All names below are tests in `crates/mykeepass-app/tests/gui_e2e.rs` unless a
+different file is named. Keep the Iced regressions until the mapped Slint
+controller **and rendered/input** scenarios pass, including injected faults.
+
+| Area | Iced/shared oracle | Slint replacement status |
+| --- | --- | --- |
+| Startup/registry | `startup_tests::{held_startup_load_keeps_ui_responsive_and_blocks_premature_writes, malformed_startup_config_is_preserved_and_retry_keeps_explicit_vault_path}`; `managed_vault_offline_restart_recovery_and_removal_warning` | S0 startup projection tests cover disposable fresh state, malformed config, returning registration with missing private copy/provider. Rendered test covers loading/error/registry. Onboarding/removal remain S1/S3. |
+| Access/lock | `create_and_reopen_vault_after_idle_lock`, `unlock_worker_keeps_ui_responsive_and_rejects_duplicates`, `lock_discards_late_unlock_completion`, `unlock_worker_failure_allows_retry` | Pending S1. Real KDBX fixture/production-KDF and stale-delivery coverage required. |
+| Groups/search/detail | `ranks_search_results`, `filters_and_inspects_passkeys_from_keepassxc`, `search_projection_coalesces_input_and_rejects_results_after_lock`, `long_custom_urls_wrap_within_the_inspector_at_supported_widths`; `projection_job` synthetic 10k cache tests | Pending S1/S2. No entry values are currently projected. |
+| CRUD/drafts/autosave | `manage_groups_entries_history_and_attachments`, `mutation_worker_preserves_newer_editor_input_and_lock_waits_for_admitted_save`, `lock_cancels_unpolled_mutations_and_discards_old_session_receipts`, `failed_autosave_keeps_changes_and_manual_save_can_retry`, `mutation_after_saved_revision_schedules_another_autosave` | Pending S2; retain lossless engine/merge fixtures. |
+| Generators/keyfiles/upgrade | `generates_password_and_applies_passphrase`, `upgrades_legacy_vault_and_reopens_it`, `keyfile_generation_keeps_ui_responsive_and_does_not_replace_newer_form_input`, `stale_keyfile_picker_and_unpolled_generation_do_not_write_after_lock` | Pending S2. |
+| Attachments/history | `manage_groups_entries_history_and_attachments`, `attachment_import_captures_picker_entry_and_keeps_executor_responsive`, `attachment_read_and_picker_from_an_old_session_cannot_mutate_reopened_vault`, `attachment_commit_finishes_its_save_before_lock_drops_the_vault`, `attachment_export_captures_entry_and_quit_waits_for_started_atomic_write`, `attachment_and_keyfile_failures_allow_retry_without_losing_dirty_changes` | Pending S2. |
+| Managed storage | `managed_create_collision_and_change_storage_merges_before_switching`, `managed_webdav_create_open_auth_failure_and_offline_return`, `managed_lock_cancels_unreachable_storage_change_without_waiting_for_network`, `managed_vault_offline_restart_recovery_and_removal_warning`; `mykeepass-sync` shared local/WebDAV conformance | Pending S1 basic slice/S3 full parity. No transport runs during S0 startup. |
+| Clipboard | `clipboard_copy_keeps_ui_responsive_and_lock_clears_late_native_write`, `clipboard_ownership_read_keeps_ui_responsive_and_preserves_user_content`, `clipboard_cleanup_wait_does_not_keep_the_vault_decrypted`, `clipboard_expiry_runs_without_ui_ticks_and_metadata_never_contains_contents`, `clipboard_clear_failures_preserve_ownership_and_prevent_quit_until_retry`, `clipboard_failed_writes_track_both_possible_values_and_retry_clear` | Pending S3. |
+| Biometrics | `biometric_prompt_waits_on_worker_while_ui_handles_events`, `biometric_status_keeps_views_and_executor_responsive_and_coalesces_paths`, `enrollment_waits_keep_ui_responsive_and_lock_cancels_before_keychain_write`, `admitted_enrollment_write_finishes_before_lock_and_uses_captured_credentials`, `revocation_runs_on_worker_and_quit_waits_for_admitted_delete`, `quit_surfaces_admitted_keychain_failure_instead_of_exiting` | Pending S3, injected services first. |
+| Settings | `settings_sections_preserve_edits_and_hide_advanced_options`; all `settings_tests.rs` worker/fault/stale-modal tests | Pending S3. Config types extracted without behavior changes; their three existing tests retained. |
+| Lifecycle/cleanup | `idle_lock_waits_for_the_shared_vault`, `locking_during_a_save_waits_for_write_and_discards_its_ui_completion`, `quit_flushes_coalesced_newer_edits_before_exit`, `quit_waits_for_admitted_mutation_and_its_autosave`, `clipboard_quit_waits_for_native_clear_before_exit_and_ignores_late_copy_receipt` | Pending S3. Also needs actual native tray/window and keyboard/screen-reader qualification per OS in S4. |
+| Distribution/resources | `packaging/linux/check_gui.sh`; existing packaging/release scripts; `migration_baseline::isolated_iced_baseline` plus `examples/isolated_iced_bench.rs` | S0 adds Windows build/software-render CI; Linux workspace job retained. Native package installs, paired release samples and all numerical gates remain pending S0/S4. |
+
+## Screenshot inventory and reproduction
+
+Iced reference captures already live under `docs/screenshots/managed-*` and
+`*-tiny-skia.png`; refresh them when taking paired native baselines. Ignored
+Iced capture scenarios are `capture_managed_storage`, `capture_ui_polish`, and
+`capture_readme_screenshots`. Always use a fresh `MYKEEPASS_SCREENSHOT_DIR`.
+
+The Slint test uses the actual `.slint` view and `MinimalSoftwareWindow` with
+the software rasterizer. It never opens a display or invokes platform services.
+It captures loading, empty welcome, AboutSlint, dark welcome, 920×620 minimum,
+returning registry and startup error. Registry names are labelled disposable
+fixtures; there is no decrypted vault in these screenshots.
+
+```sh
+shots=$(mktemp -d /tmp/mkp-slint-XXXXXX)
+MYKEEPASS_SCREENSHOT_DIR="$shots" cargo test -p mykeepass-slint-app --test view --locked
+# Inspect the actual PNGs before copying selected evidence into docs/screenshots.
+```
+
+These images demonstrate software rendering and layout. They do **not** establish
+native window performance, production-KDF timings, lifecycle or accessibility
+parity. S0's paired native Iced baseline and S4's three-OS qualification remain
+open; use the fixed measurement protocol in SLINT_MIGRATION, never Cargo timings
+or a headless diagnostic as a substitute.

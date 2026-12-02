@@ -2,8 +2,9 @@
 
 Status: direction accepted in [ADR 0010](adr/0010-slint-desktop-ui.md).
 The superseded KMP/Compose implementation and disposable Slint POCs are removed
-in this PR. Production Slint implementation has not started. **Iced remains the
-working default.** Next: S0. Android/iOS implementation is out of scope.
+in the planning PR. S0 implementation is now in progress; see
+[SLINT_PROGRESS.md](SLINT_PROGRESS.md) for exact code, evidence and next tasks.
+**Iced remains the working default.** Android/iOS implementation is out of scope.
 
 ## MVP and boundaries
 

@@ -8,7 +8,9 @@ The [desktop migration](SLINT_MIGRATION.md) reaches current feature parity,
 qualifies native services/resources/packages, then changes defaults.
 
 KMP/Compose, its dedicated internal JSON-RPC service, native bridge and build/
-contract tooling are removed. The Slint production shell is not implemented yet.
+contract tooling are removed. S0 now has a separate opt-in Slint startup shell
+and generated-only view crate; it does not yet open or edit vaults. See the
+[implementation handoff](SLINT_PROGRESS.md) for validation and remaining gates.
 Mobile apps are deferred; the pure-core and injected-capability boundaries stay
 reusable without introducing a cross-language application bridge.
 
@@ -221,8 +223,13 @@ coordination while reusing the same pure-Rust boundaries.
 
 ## 3. Current Cargo Workspace Layout
 
-Planned Slint/controller modules are described in [SLINT_MIGRATION.md](SLINT_MIGRATION.md);
-they are not present in the current workspace below.
+Slint/controller ownership is described in [SLINT_MIGRATION.md](SLINT_MIGRATION.md).
+S0 adds `mykeepass-slint-view` (generated properties/callbacks only) and
+`mykeepass-slint-app` (isolated preview composition/startup worker). A shared
+`mykeepass-desktop-config` crate owns the existing desktop paths/settings/idle
+tracker; `mykeepass-platform-desktop::config` re-exports the same types for Iced.
+This lets startup load the same registry/config without linking native services.
+The toolkit-independent vault controller is still pending S1.
 
 ```text
 mykeepass/

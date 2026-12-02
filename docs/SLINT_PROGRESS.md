@@ -1,0 +1,151 @@
+# Slint implementation log and next handoff
+
+This is the implementation companion to [SLINT_MIGRATION.md](SLINT_MIGRATION.md).
+The migration is **not complete**. Keep Iced as the package/default binary until
+S0–S4's acceptance evidence exists; do not infer completion from a screenshot.
+
+## Starting revision and scope
+
+- Started 2026-12-02 from fetched `origin/main` **67c2576** on
+  `feat/slint-desktop`, merging it into the existing planning worktree.
+- S0 implementation is in progress. S1–S5 remain pending.
+- Continuation PR: [#16 — Slint S0 foundation and screenshots](https://github.com/cloudwalkerlabs/mykeepass/pull/16)
+  (draft). Branch: `feat/slint-desktop`. Read the PR's current checks before
+  continuing, fix failures, then finish the S0 exit list.
+- No production vaults, keychain, clipboard, provider endpoints or native
+  messaging manifests are used by the preview/tests.
+
+## Current implementation
+
+- Separate `mykeepass-slint-view` and opt-in `mykeepass-slint-app` crates.
+- View code is generated from `.slint` through pinned `slint-build`.
+  The fixed source wrapper uses `deny(unsafe_code)`; only generated macro
+  expansions may apply local unsafe allowances. Generated `unwrap`/`expect`/
+  `panic` lint allowances are confined to the fixed generated module. Build
+  script and all other crates retain `forbid` and workspace Clippy rules.
+- `tools/check_slint_policy.py` checks the exact view wrapper/build script,
+  Rust source allowlist, view manifest, version/features and other manifests.
+  Requires Python 3.11+ (local macOS: `python3.14`). CI invokes it.
+- The preview requires `--data-dir <DISPOSABLE_DIRECTORY>`. Startup loads the
+  existing `AppPaths` config and managed registry on one bounded worker.
+  Loading/error/retry and empty/returning registry views are implemented;
+  **vault creation/unlock/editing are not yet implemented**. No fake action
+  buttons are presented. Registry snapshots currently cap at 200 records and
+  report an explicit error above that cap; S1 needs registry paging.
+- `AboutSlint` is available through Help → About MyKeePass and the About button.
+- No default/packaging cutover. No portable engine code changes.
+- Extracted the unchanged desktop config/path/idle types into
+  `mykeepass-desktop-config`. Existing platform callers re-export the same
+  definitions. Startup needs no native-service linkage. This also avoids a
+  macOS link collision between Slint 1.16.1's muda 0.18 and the current native
+  tray's muda 0.20 in the preview. **Before S3 links native tray services into
+  Slint, resolve these upstream version collisions** (do not suppress duplicate
+  Objective-C symbols). A native `cargo build`, not just `check`, must verify it.
+
+## Dependency findings (do not lose these)
+
+Slint **1.19.1** compiled locally with `std`, `compat-1-18`, `backend-winit`,
+`renderer-software`, `accessibility`, defaults off. Its unconditional
+Apple-non-macOS backend dependency enables Skia defaults and WGPU 30 when
+`cargo tree --target all` unifies targets. Actual desktop graphs did not select
+WGPU, but the existing stronger all-target gate failed. Do not weaken that gate.
+1.17/1.18 have the same Apple backend edge. Pin **1.16.1**, whose Skia default
+is softbuffer without WGPU, and recheck the complete graph/audit before accepting.
+This avoids vendoring or a custom upstream fork; upgrading needs another graph
+review. Desktop runtime is explicitly winit/software regardless of env defaults.
+
+`cargo-about 0.9.2 --fail` accepts scoped LicenseRef clarifications but warns
+that custom LicenseRef text is missing from automatic output. `about.hbs` now
+explicitly includes the reviewed complete royalty-free text and package list;
+the policy checker verifies the appendix/hash and scoped acceptance. The HTML
+generation passes and contains the notice. The global license list is unchanged.
+
+## Verification and next work
+
+### CI follow-up (2026-12-02)
+
+Run `46868899018` passed license generation and packaging lint, but Linux
+Clippy could not compile `yeslogic-fontconfig-sys`: `pkg-config` could not find
+`fontconfig.pc`. The Slint software renderer's Linux font stack needs development
+headers in addition to the runtime fonts used by Iced. CI now installs
+`libfontconfig1-dev` and `fonts-dejavu-core` explicitly. Release packaging still
+builds only the default Iced app/proxy, so its build dependencies are unchanged.
+Replacement CI results will be recorded after the rerun; no gate is bypassed.
+
+### Verified checkpoint: `c1f3321` (2026-12-02)
+
+Local host: macOS 27.2 arm64, Rust 1.100.0; Slint 1.16.1,
+winit/software selected in the launcher, fluent style. Tests use injected
+offscreen `MinimalSoftwareWindow`, never native clipboard/keychain/display.
+
+| Check | Result |
+| --- | --- |
+| `cargo fmt --all --check` / `git diff --check` | Pass |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | Pass |
+| `cargo test --workspace --all-targets --locked` | 151 passed, 4 opt-in tests ignored; includes 54 retained Iced GUI regressions |
+| Final rendered-view check after palette/list layout fixes | Pass; screenshots regenerated and visually inspected |
+| `cargo build -p mykeepass-slint-app --locked`; `mykeepass-slint --help` | Pass, no duplicate native menu symbols in the isolated preview |
+| `python3.14 tools/check_slint_policy.py`; unittest discovery under `tools` | Pass; 9 policy tests |
+| `cargo audit --deny unsound` | Pass, 12 allowed unmaintained warnings; no vulnerability/unsound ignore added |
+| All-target normal/build/dev graph | No `wgpu` or `lru` |
+| Six portable-core crates and proxy normal all-target graphs | No Slint/Iced/native adapters/desktop config |
+| `cargo about generate --locked --offline --fail about.hbs ...` | Pass, expected custom LicenseRef warnings; verified complete explicit notice in generated HTML |
+| Linux/Windows compilation/tests | CI configured; results pending at this checkpoint |
+| Native three-OS baseline, accessibility and installed attribution | Pending; offscreen screenshots do not satisfy these gates |
+
+Reviewed [welcome](screenshots/slint-s0-welcome.png),
+[returning registry](screenshots/slint-s0-registry.png),
+[AboutSlint](screenshots/slint-s0-about.png),
+[dark minimum window](screenshots/slint-s0-minimum-dark.png) and remaining
+`slint-s0-*` PNGs are from the real software rasterizer at 1×, 1100×740 or
+920×620. These show S0 startup only. No resource budget has been measured or
+declared passed. Capture reproduction and scenario mapping are in
+[SLINT_PARITY.md](SLINT_PARITY.md).
+
+### S0 exit checklist
+
+- [x] Pin/review software-only desktop dependencies; keep stronger all-target bans.
+- [x] Confine generated code and generated Clippy allowances; add fail-closed CI checks.
+- [x] Scope royalty-free acceptance, verify/bundle notice, expose AboutSlint.
+- [x] Opt-in launcher, bounded startup worker, shared config/path identity and isolated tests.
+- [x] Inventory retained scenarios and reproducible rendered screenshots.
+- [ ] Confirm Linux/Windows CI results and native shell launch on each OS.
+- [ ] Capture paired native Iced baseline on all three OSes using the fixed
+  protocol, production KDF and isolated session/data. Record revision, hardware,
+  renderer, features, power state, sample distributions, RSS and size.
+- [ ] Installed attribution/native runtime review and baseline evidence accepted.
+
+**S0 is not accepted yet. S1–S5 are not started.** The next agent should finish
+the unchecked S0 gates, then perform the existing-controller extraction below.
+Do not rename this preview as the production app or remove the Iced oracle.
+
+- Initial 1.19.1 `cargo check -p mykeepass-slint-app` passed on macOS arm64.
+- Initial Clippy caught generated `unwrap` calls; scoped generated-module
+  allowance added. Re-run after selecting the final pin.
+- Tests use temp directories; include fresh state, malformed config and a
+  returning registration with missing private copy and unavailable provider.
+- Slint 1.16.1 check passes. `cargo audit --deny unsound` passes with 12 allowed
+  unmaintained warnings (up from the earlier documented eight). `cargo tree
+  --workspace --target all --locked -e normal,build,dev` contains no `wgpu`/`lru`.
+- Policy checker and nine negative/positive security-boundary tests pass.
+- CI adds Windows shell build/isolated tests/software screenshot artifacts;
+  Linux workspace CI covers these crates; macOS validation remains local.
+
+Next, finish S0's graph/license/lint checks, software-rendered screenshot and
+layout harness, CI desktop build coverage, and parity mapping. Capture paired
+native Iced resource baselines on **all three OSes** per the fixed measurement
+protocol; neither mock/headless images nor Cargo timings satisfy that gate.
+Record exact results here as checks complete. Only then start S1 by extracting
+the existing `managed_job`/`vault_job` path and projection worker from Iced into
+the toolkit-independent model; avoid copying a second production controller.
+The parity oracle is `crates/mykeepass-app/tests/gui_e2e.rs`, plus
+`startup_tests.rs`, `settings_tests.rs`, `migration_baseline.rs`, the shared
+managed storage conformance and responsiveness tests.
+
+The explicit per-area [scenario mapping](SLINT_PARITY.md) now identifies the
+retained oracle tests, actual S0 coverage and pending replacement work.
+
+S2 must port CRUD/drafts/generators/keyfiles/upgrades/attachments/history; S3
+must port storage settings/recovery/native services/lifecycle; S4 qualifies all
+three OSes and resources; S5 alone switches defaults and removes Iced. The
+acceptance table and numerical budgets in SLINT_MIGRATION remain unchanged.
