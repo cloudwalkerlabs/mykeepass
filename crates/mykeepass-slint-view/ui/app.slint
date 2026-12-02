@@ -47,7 +47,8 @@ export struct HistoryRow {
 }
 
 export component AppWindow inherits Window {
-    title: root.screen == "workspace" ? "MyKeePass · " + root.vault-name : "MyKeePass";
+    title: root.screen == "workspace" ? "MyKeePass · " + root.vault-name : "MyKeePass — Locked";
+    icon: @image-url("../../../assets/window_icon.png");
     preferred-width: 1160px;
     preferred-height: 760px;
     min-width: 920px;
