@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::sync_channel;
 use std::time::Duration;
 
-use mykeepass_slint_app::{apply_startup, load_startup, native_window};
+use mykeepass_app::{apply_startup, load_startup, native_window};
 use slint::ComponentHandle;
 
 type Capture = Result<(Vec<u8>, u32, u32), String>;

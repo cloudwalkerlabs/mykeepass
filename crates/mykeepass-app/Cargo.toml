@@ -1,6 +1,6 @@
 [package]
 name = "mykeepass-app"
-description = "MyKeePass cross-platform desktop application"
+description = "MyKeePass cross-platform desktop application (Slint)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -16,27 +16,23 @@ name = "mykeepass"
 path = "src/main.rs"
 
 [dependencies]
-chrono.workspace = true
-iced.workspace = true
-iced_fonts.workspace = true
+image.workspace = true
+mykeepass-app-model.workspace = true
 mykeepass-browser.workspace = true
 mykeepass-core.workspace = true
-mykeepass-kdbx.workspace = true
-mykeepass-platform-desktop.workspace = true
-mykeepass-sync.workspace = true
-mykeepass-sync-webdav.workspace = true
+mykeepass-desktop-config.workspace = true
+mykeepass-slint-view = { path = "../mykeepass-slint-view" }
 secrecy.workspace = true
-serde_json.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread"] }
+slint.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
-iced_test.workspace = true
+mykeepass-kdbx.workspace = true
 tempfile = "3"
-tokio = { workspace = true, features = ["net", "io-util", "macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource.workspace = true

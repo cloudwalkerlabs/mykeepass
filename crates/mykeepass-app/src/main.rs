@@ -1,72 +1,82 @@
-//! MyKeePass desktop application entry point (`iced` with `tiny-skia` software renderer).
-
+//! MyKeePass desktop application entry point (Slint).
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::process::ExitCode;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
-use mykeepass_app::{CliCommand, VERSION, help_text, parse_args, run_gui};
+use mykeepass_app::cli::{CliCommand, VERSION, help_text, parse_args};
+use mykeepass_app::{IsolatedMemorySecrets, handle_event, native_window, wire_callbacks};
+use mykeepass_app_model::{AppCommand, AppController, ControllerConfig};
+use mykeepass_desktop_config::AppPaths;
+use slint::ComponentHandle;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    run(&args)
-}
-
-fn run(args: &[String]) -> ExitCode {
-    let command = match parse_args(args) {
-        Ok(cmd) => cmd,
+    let launch = match parse_args(&args) {
+        Ok(CliCommand::Version) => {
+            println!("mykeepass {VERSION}");
+            return ExitCode::SUCCESS;
+        }
+        Ok(CliCommand::Help) => {
+            println!("{}", help_text());
+            return ExitCode::SUCCESS;
+        }
+        Ok(CliCommand::RunGui(opts)) => opts,
         Err(err) => {
-            eprintln!("error: {err}\n");
-            eprintln!("{}", help_text());
+            eprintln!("error: {err}\n\n{}", help_text());
             return ExitCode::from(2);
         }
     };
 
-    match command {
-        CliCommand::Version => {
-            println!("mykeepass {VERSION}");
-            ExitCode::SUCCESS
-        }
-        CliCommand::Help => {
-            println!("{}", help_text());
-            ExitCode::SUCCESS
-        }
-        CliCommand::RunGui(launch) => {
-            let _ = tracing_subscriber::fmt()
-                .with_env_filter(
-                    tracing_subscriber::EnvFilter::try_from_default_env()
-                        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
-                )
-                .try_init();
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .try_init();
 
-            if let Err(err) = run_gui(launch) {
-                eprintln!("mykeepass failed to start GUI: {err}");
-                return ExitCode::FAILURE;
-            }
-            ExitCode::SUCCESS
-        }
+    if let Err(err) = run_gui(launch) {
+        eprintln!("mykeepass failed: {err}");
+        return ExitCode::FAILURE;
     }
+    ExitCode::SUCCESS
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+fn run_gui(launch: mykeepass_app::cli::LaunchOptions) -> Result<(), Box<dyn std::error::Error>> {
+    let ui = native_window()?;
+    let weak = ui.as_weak();
+    let controller_slot: Arc<OnceLock<Arc<AppController>>> = Arc::new(OnceLock::new());
+    let slot_for_sink = Arc::clone(&controller_slot);
 
-    #[test]
-    fn version_flag_succeeds() {
-        let code = run(&["--version".to_owned()]);
-        assert_eq!(code, ExitCode::SUCCESS);
-        assert_ne!(VERSION, "");
+    let paths = AppPaths::resolve(launch.data_dir);
+    let secrets = Arc::new(IsolatedMemorySecrets::default());
+    let controller = Arc::new(AppController::new(
+        ControllerConfig::new(paths, secrets),
+        Arc::new(move |event| {
+            let weak = weak.clone();
+            let slot = Arc::clone(&slot_for_sink);
+            let _ = weak.upgrade_in_event_loop(move |ui| {
+                if let Some(ctrl) = slot.get() {
+                    handle_event(&ui, ctrl, event);
+                }
+            });
+        }),
+    )?);
+    let _ = controller_slot.set(Arc::clone(&controller));
+
+    if let Some(vault_path) = launch.vault_path {
+        ui.set_onboarding_create(false);
+        ui.set_onboarding_webdav(false);
+        ui.set_form_local_path(vault_path.display().to_string().into());
+        ui.set_screen("onboarding".into());
     }
 
-    #[test]
-    fn help_flag_succeeds() {
-        let code = run(&["--help".to_owned()]);
-        assert_eq!(code, ExitCode::SUCCESS);
-    }
+    wire_callbacks(&ui, &controller);
+    controller.submit(AppCommand::LoadStartup { page: 0 });
 
-    #[test]
-    fn unknown_flag_returns_usage_error() {
-        let code = run(&["--not-a-real-flag".to_owned()]);
-        assert_eq!(code, ExitCode::from(2));
+    let result = ui.run();
+    drop(ui);
+    if let Ok(ctrl) = Arc::try_unwrap(controller) {
+        ctrl.shutdown(Duration::from_secs(5));
     }
+    result?;
+    Ok(())
 }

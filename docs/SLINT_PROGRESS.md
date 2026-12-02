@@ -66,8 +66,18 @@ S0–S4's acceptance evidence exists; do not infer completion from a screenshot.
     `tools/run_isolated_desktop.sh` (`docs/screenshots/slint-s4-native-linux-release.png`).
   - Wired `mykeepass-app-model` into CI's all-target UI/native-free boundary
     check and Windows Slint CI test job.
-  - S5 cutover remains the final phase; macOS/Windows native release sign-off
-    notes remain tracked for cross-OS release builds.
+- **S5 cutover implemented** on stacked branch `feat/slint-s5-cutover` (based on `feat/slint-s4-qualification`):
+  - Moved the Slint composition root into `crates/mykeepass-app` (`mykeepass`
+    binary), preserving `dev.fanchao.MyKeePass`, CLI flags (`--data-dir`,
+    `--vault`, `--minimized`, `--help`, `--version`), and managed storage paths.
+  - Added `crates/mykeepass-app/tests/cutover_compat.rs` verifying that
+    persisted Iced-created managed state with pending offline changes unlocks
+    and publishes cleanly under Slint (and fixed `initial_publication`
+    preservation on offline returning unlock).
+  - Removed the temporary `crates/mykeepass-slint-app` crate and all `iced` /
+    `iced_fonts` / `iced_test` dependencies from the workspace.
+  - CI now enforces `ZERO iced/wgpu/lru` across the workspace dependency tree.
+  - Final shipped desktop screenshot retained at `docs/screenshots/slint-s5-shipped-desktop.png`.
 - Continuation PR: [#16 — Slint S0 foundation and screenshots](https://github.com/cloudwalkerlabs/mykeepass/pull/16)
   (merged into `bf5fe07`). Previous branch: `feat/slint-desktop`.
   Continue from `feat/slint-native-baselines`; finish the S0 exit list.
