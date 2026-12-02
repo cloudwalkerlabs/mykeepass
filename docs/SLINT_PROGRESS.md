@@ -31,6 +31,13 @@ S0–S4's acceptance evidence exists; do not infer completion from a screenshot.
   report an explicit error above that cap; S1 needs registry paging.
 - `AboutSlint` is available through Help → About MyKeePass and the About button.
 - No default/packaging cutover. No portable engine code changes.
+- Extracted the unchanged desktop config/path/idle types into
+  `mykeepass-desktop-config`. Existing platform callers re-export the same
+  definitions. Startup needs no native-service linkage. This also avoids a
+  macOS link collision between Slint 1.16.1's muda 0.18 and the current native
+  tray's muda 0.20 in the preview. **Before S3 links native tray services into
+  Slint, resolve these upstream version collisions** (do not suppress duplicate
+  Objective-C symbols). A native `cargo build`, not just `check`, must verify it.
 
 ## Dependency findings (do not lose these)
 
@@ -45,10 +52,10 @@ This avoids vendoring or a custom upstream fork; upgrading needs another graph
 review. Desktop runtime is explicitly winit/software regardless of env defaults.
 
 `cargo-about 0.9.2 --fail` accepts scoped LicenseRef clarifications but warns
-that custom LicenseRef text is missing from generated output. The final notice
-must explicitly include the reviewed royalty-free text and package list, and
-CI must verify inclusion rather than silently accepting those warnings. Global
-license acceptance must remain unchanged. Work on this is in progress.
+that custom LicenseRef text is missing from automatic output. `about.hbs` now
+explicitly includes the reviewed complete royalty-free text and package list;
+the policy checker verifies the appendix/hash and scoped acceptance. The HTML
+generation passes and contains the notice. The global license list is unchanged.
 
 ## Verification and next work
 
@@ -57,6 +64,12 @@ license acceptance must remain unchanged. Work on this is in progress.
   allowance added. Re-run after selecting the final pin.
 - Tests use temp directories; include fresh state, malformed config and a
   returning registration with missing private copy and unavailable provider.
+- Slint 1.16.1 check passes. `cargo audit --deny unsound` passes with 12 allowed
+  unmaintained warnings (up from the earlier documented eight). `cargo tree
+  --workspace --target all --locked -e normal,build,dev` contains no `wgpu`/`lru`.
+- Policy checker and nine negative/positive security-boundary tests pass.
+- CI adds Windows shell build/isolated tests/software screenshot artifacts;
+  Linux workspace CI covers these crates; macOS validation remains local.
 
 Next, finish S0's graph/license/lint checks, software-rendered screenshot and
 layout harness, CI desktop build coverage, and parity mapping. Capture paired

@@ -6,7 +6,10 @@
 
 pub mod biometrics;
 pub mod clipboard;
-pub mod config;
+/// Shared config types, re-exported for existing desktop callers.
+pub mod config {
+    pub use mykeepass_desktop_config::*;
+}
 pub mod dialogs;
 pub mod files;
 pub mod keychain;

@@ -23,8 +23,8 @@ hard invariants.
   script and JVM/Gradle CI jobs are removed. Historical ADRs 0007/0008 are marked
   superseded; their code/evidence remains in Git history. The workspace again
   has no active unsafe exception. The future generated-only Slint exception must
-  be implemented/enforced in S0; the generated-only view boundary is now being
-  introduced and validated (see SLINT_PROGRESS).
+  be implemented/enforced in S0; its exact generated-only view boundary and
+  negative policy tests are now present (see SLINT_PROGRESS).
 
 - **Managed vault storage S1–S3 implemented in Iced:**
   [ADR 0009](adr/0009-private-working-copy-and-unified-storage-sync.md) now has
@@ -193,7 +193,9 @@ future desktop features. See
    (`.github/workflows/ci.yml`), release/packaging automation
    (`.github/workflows/build.yml`), Dependabot (`.github/dependabot.yml`), and
    third-party license checking (`about.toml`, `about.hbs`, `cargo-about`).
-2. **Never bypass `#![forbid(unsafe_code)]`** in workspace crates.
+2. **Never bypass `#![forbid(unsafe_code)]`** in handwritten workspace code.
+   ADR 0010's sole generated-only Slint view exception is enforced by
+   `tools/check_slint_policy.py`; its build script still uses `forbid`.
 3. **Protect the two-tier boundary.** Portable Core crates
    (`mykeepass-kdbx`, `mykeepass-passkey`, `mykeepass-merge`,
    `mykeepass-sync`, `mykeepass-sync-webdav`, `mykeepass-core`) must stay pure

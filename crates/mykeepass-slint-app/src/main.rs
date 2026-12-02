@@ -76,7 +76,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 Err(TrySendError::Full(())) => {}
                 Err(TrySendError::Disconnected(())) => {
-                    ui.set_error("Startup worker stopped; restart the preview".into())
+                    ui.set_error("Startup worker stopped; restart the preview".into());
                 }
             }
         }
@@ -100,7 +100,7 @@ mod tests {
     fn launcher_requires_explicit_isolation() {
         assert!(data_dir(&[]).is_err());
         assert!(data_dir(&["--data-dir".into()]).is_err());
-        assert!(data_dir(&["--data-dir".into(), "".into()]).is_err());
+        assert!(data_dir(&["--data-dir".into(), String::new()]).is_err());
         assert_eq!(data_dir(&["--help".into()]), Ok(None));
         assert_eq!(
             data_dir(&["--data-dir".into(), "/tmp/disposable".into()]),

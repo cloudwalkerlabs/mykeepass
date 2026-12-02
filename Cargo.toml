@@ -10,6 +10,7 @@ members = [
     "crates/mykeepass-core",
     # Desktop & Native Shell Tier (Linux / macOS / Windows / Android / iOS)
     "crates/mykeepass-platform-desktop",
+    "crates/mykeepass-desktop-config",
     "crates/mykeepass-browser",
     "crates/mykeepass-proxy",
     "crates/mykeepass-app",
@@ -42,6 +43,7 @@ mykeepass-sync = { path = "crates/mykeepass-sync" }
 mykeepass-sync-webdav = { path = "crates/mykeepass-sync-webdav" }
 mykeepass-core = { path = "crates/mykeepass-core" }
 mykeepass-platform-desktop = { path = "crates/mykeepass-platform-desktop" }
+mykeepass-desktop-config = { path = "crates/mykeepass-desktop-config" }
 mykeepass-browser = { path = "crates/mykeepass-browser" }
 
 thiserror = "2"

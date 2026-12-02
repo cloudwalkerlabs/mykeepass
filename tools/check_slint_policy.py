@@ -2,6 +2,8 @@
 """Enforce ADR 0010's sole generated-code exception, fail closed on drift."""
 import pathlib
 import tomllib
+import hashlib
+import html
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 VIEW = ROOT / "crates/mykeepass-slint-view"
@@ -56,6 +58,30 @@ def check(root=ROOT):
         "features": ["std", "compat-1-2", "backend-winit", "renderer-software", "accessibility"],
     }, "Slint upgrade/features require graph, license and generated-code review"
     assert dependencies["slint-build"] == "=1.16.1"
+    # cargo-about currently omits custom LicenseRef text. Both the source notice
+    # and its explicit HTML appendix are required; accepting a license alone is
+    # insufficient to bundle it.
+    license_name = "LicenseRef-Slint-Royalty-free-2.0"
+    checksum = "5167f5056e850419106ab6265efbdca7cba4d99c849d1445ca0bbf6a1e2315fe"
+    notice = (root / f"docs/licenses/{license_name}.md").read_bytes()
+    assert hashlib.sha256(notice).hexdigest() == checksum
+    template = (root / "about.hbs").read_text()
+    assert html.escape(notice.decode()) in template, "bundled Slint notice missing"
+    licenses = tomllib.loads((root / "about.toml").read_text())
+    assert not any("LicenseRef" in item or "GPL" in item for item in licenses["accepted"])
+    allowed = {"slint", "i-slint-core", "i-slint-core-macros", "i-slint-common",
+               "i-slint-backend-selector", "i-slint-backend-winit",
+               "i-slint-renderer-software", "slint-macros", "i-slint-compiler"}
+    actual = {name for name, settings in licenses.items()
+              if isinstance(settings, dict) and license_name in settings.get("accepted", [])}
+    assert actual == allowed, "custom license acceptance escaped the reviewed Slint package set"
+    for name in allowed:
+        assert licenses[name] == {
+            "accepted": [license_name],
+            "clarify": {"license": license_name, "files": [{
+                "path": f"LICENSES/{license_name}.md", "checksum": checksum,
+            }]},
+        }
 
 
 if __name__ == "__main__":

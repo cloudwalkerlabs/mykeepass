@@ -1,0 +1,21 @@
+[package]
+name = "mykeepass-desktop-config"
+description = "Shared desktop paths and settings without native service linkage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+dirs.workspace = true
+mykeepass-core.workspace = true
+mykeepass-kdbx.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+rand.workspace = true
+
+[lints]
+workspace = true

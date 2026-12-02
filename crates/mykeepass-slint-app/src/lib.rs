@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use mykeepass_core::managed::{ManagedVaultStore, StorageBinding};
-use mykeepass_platform_desktop::{AppConfig, AppPaths, ThemePreference};
+use mykeepass_desktop_config::{AppConfig, AppPaths, ThemePreference};
 
 /// Maximum registry rows sent in one event-loop update during S0.
 pub const REGISTRY_PAGE_SIZE: usize = 200;
@@ -54,7 +54,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
         let snapshot = load_startup(dir.path().to_owned())?;
-        assert!(snapshot.vaults.is_empty());
+        assert_eq!(snapshot.vaults.len(), 0);
         assert!(!snapshot.dark);
         std::fs::write(dir.path().join("config.json"), b"invalid config")?;
         assert!(load_startup(dir.path().to_owned()).is_err());

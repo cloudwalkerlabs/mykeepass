@@ -19,16 +19,23 @@ panic = "deny"
 dbg_macro = "deny"
 ```
 
-All current workspace crates inherit `unsafe_code = "forbid"`; there are no
-active workspace exceptions. The KMP native bridge and its ADR 0008 exception
+All workspace crates except `mykeepass-slint-view` inherit
+`unsafe_code = "forbid"`. The KMP native bridge and its ADR 0008 exception
 are retired in [ADR 0010](adr/0010-slint-desktop-ui.md).
 
-The Slint plan anticipates one generated-only shell crate with `deny` so Slint's
-local generated allowances can compile. This PR adds no Slint dependency or
-exception. S0 must implement the precise generated-source boundary and CI
-allowlist together. Handwritten app/controller/native adapter code and every
-Portable Core crate keep `forbid`; no handwritten unsafe blocks or application
-ABI exports are authorized by the Slint decision.
+`mykeepass-slint-view` alone uses `deny` so Slint/vtable's generated macro
+expansions can apply local unsafe allowances. Its handwritten `src/lib.rs` is
+an exact, CI-checked wrapper around `slint::include_modules!()`; the compiler
+writes bindings under Cargo's `OUT_DIR`. Its `build.rs` retains `forbid`.
+No handwritten unsafe or application ABI exports are permitted. The generated
+module also allows `clippy::unwrap_used`, `expect_used` and `panic`: Slint 1.16.1
+emits these calls in generated ownership/property bindings. The allowances
+apply only inside the fixed module, never to its build script or controllers.
+`tools/check_slint_policy.py` rejects additional Rust files, symlinks, changed
+wrappers/build script, expanded manifest targets/dependencies, altered feature
+pins and lint exceptions elsewhere. Negative policy tests exercise these gates.
+All handwritten app/controller/native adapter code and Portable Core keep
+workspace `forbid` and strict Clippy.
 
 ### Dependency transparency
 Lower-level desktop/OS dependencies (`tokio`, `interprocess`, `arboard`,
@@ -87,7 +94,9 @@ enabled (matching `cloudwalkerlabs/ferryapp`):
   below with its rationale, mitigation, and removal criteria.
 - **`cargo-about`** (`about.toml` + `about.hbs`) runs on every PR and generates
   `THIRD_PARTY_LICENSES.html`, which is bundled into every OS package. Accepted
-  licenses match `cloudwalkerlabs/ferryapp` (permissive licenses + `MPL-2.0`).
+  global licenses match `cloudwalkerlabs/ferryapp` (permissive + `MPL-2.0`).
+  Only the explicitly named Slint packages may use the royalty-free 2.0
+  application license; see below.
 
 ## 5. Active Audit Exceptions
 
@@ -96,19 +105,32 @@ enabled (matching `cloudwalkerlabs/ferryapp`):
 ## 6. Slint desktop implementation gates
 
 [ADR 0010](adr/0010-slint-desktop-ui.md) selects Slint with direct Rust APIs.
-[Slint S0](SLINT_MIGRATION.md#s0--establish-production-dependencies-and-policy)
-must pin/review the actual normal/build/dev dependency graph, generated-code
-boundary and native backend features before broad UI implementation. Use winit
-and software rendering with default features disabled; `wgpu` and `lru` remain
-banned and no UI/native dependency enters Portable Core. Native dependencies
-inside a UI toolkit do not waive RustCrypto/rustls or pure-core constraints.
+S0 pins Slint/compiler/build to **1.16.1**, defaults off, with `std`,
+`compat-1-2`, `backend-winit`, `renderer-software`, `accessibility`. The launcher
+explicitly selects winit/software. The full normal/build/dev all-target graph
+passes the existing `wgpu`/`lru` bans. Slint 1.19.1 was rejected because its
+Apple-non-macOS backend enables Skia/WGPU defaults in that graph. Do not change
+the gate to hide that edge. See [SLINT_PROGRESS](SLINT_PROGRESS.md).
+Actual Linux/macOS/Windows graphs also need review; desktop-native dependencies
+(fontconfig, DBus, X11/Wayland, platform Objective-C/Windows APIs) stay in the
+shell tier. The all-target union additionally includes upstream iOS Skia; it
+is not selected on supported desktops. No mobile toolchain/target is added.
+Native dependencies do not waive RustCrypto/rustls or pure-core constraints.
 
-The intended Slint license route is the royalty-free application license with
-top-level About-dialog attribution, as specified in ADR 0010. Record exact
-version/license text, scoped `cargo-about` handling, bundled notices and packaged
-attribution in S0. The current permissive/MPL allowlist stays unchanged until
-that dependency is added; do not silently relicense project source or broadly
-accept GPL/custom licenses.
+Only the nine explicitly named Slint runtime/macro packages in `about.toml`
+may use `LicenseRef-Slint-Royalty-free-2.0`. Clarifications pin the upstream
+text SHA-256 to `5167f5056e850419106ab6265efbdca7cba4d99c849d1445ca0bbf6a1e2315fe`.
+The unchanged text is in [docs/licenses](licenses/LicenseRef-Slint-Royalty-free-2.0.md).
+The view exposes `AboutSlint` through Help → About MyKeePass. Installed
+attribution remains a release qualification requirement.
+
+`cargo-about 0.9.2 --fail` accepts the custom license but omits custom LicenseRef
+text from automatic output and emits warnings. `about.hbs` therefore includes
+the complete verified text and covered package list explicitly. The policy
+checker verifies that appendix matches the reviewed text and custom acceptance
+cannot escape those packages. Existing packaging already bundles the generated
+HTML. The global permissive/MPL list and MIT project source remain unchanged;
+GPL and other custom license classes are not broadly accepted.
 
 Typed Rust commands do not eliminate concurrency/secret-copy risks. Review Slint
 text inputs, undo state, reveal/edit fields, stale models, native buffers and

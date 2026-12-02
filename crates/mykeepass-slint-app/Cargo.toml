@@ -13,7 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 mykeepass-core.workspace = true
-mykeepass-platform-desktop.workspace = true
+mykeepass-desktop-config.workspace = true
 mykeepass-slint-view = { path = "../mykeepass-slint-view" }
 slint.workspace = true
 

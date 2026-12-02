@@ -74,6 +74,7 @@ jobs:
           # ADR 0010: exactly one generated-only view crate uses deny. Every
           # other crate and the view build script retain forbid.
           python3 tools/check_slint_policy.py
+          python3 -m unittest discover -s tools -p 'test_*.py'
 
           cargo audit --deny unsound
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -95,6 +96,25 @@ jobs:
             echo "iced is in mykeepass-proxy's dependency tree"
             exit 1
           fi
+
+  slint-windows:
+    name: Slint Windows build and isolated tests
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build -p mykeepass-slint-app --locked
+      - run: cargo test -p mykeepass-slint-app --all-targets --locked
+      - name: Capture Slint software layouts without native services
+        shell: pwsh
+        run: |
+          $env:MYKEEPASS_SCREENSHOT_DIR = Join-Path $env:RUNNER_TEMP "slint-screenshots"
+          cargo test -p mykeepass-slint-app --test view --locked
+      - uses: actions/upload-artifact@v6
+        with:
+          name: slint-windows-software-layouts
+          path: ${{ runner.temp }}/slint-screenshots
 
   # Every dependency's license must be one about.toml accepts: the packages
   # ship their notices, and a new license needs a decision first.
