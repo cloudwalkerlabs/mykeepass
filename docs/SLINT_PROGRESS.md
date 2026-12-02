@@ -82,6 +82,9 @@ The parity oracle is `crates/mykeepass-app/tests/gui_e2e.rs`, plus
 `startup_tests.rs`, `settings_tests.rs`, `migration_baseline.rs`, the shared
 managed storage conformance and responsiveness tests.
 
+The explicit per-area [scenario mapping](SLINT_PARITY.md) now identifies the
+retained oracle tests, actual S0 coverage and pending replacement work.
+
 S2 must port CRUD/drafts/generators/keyfiles/upgrades/attachments/history; S3
 must port storage settings/recovery/native services/lifecycle; S4 qualifies all
 three OSes and resources; S5 alone switches defaults and removes Iced. The

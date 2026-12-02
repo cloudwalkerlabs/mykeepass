@@ -15,6 +15,9 @@ impl Platform for IsolatedDisplay {
 
 fn render(window: &MinimalSoftwareWindow, width: u32, height: u32) -> SharedPixelBuffer<Rgb8Pixel> {
     window.set_size(PhysicalSize::new(width, height));
+    // Property-changed handlers (including Palette updates) are scheduled by
+    // Slint. Pump them as the real event loop does before drawing the frame.
+    slint::platform::update_timers_and_animations();
     let mut buffer = SharedPixelBuffer::new(width, height);
     window.request_redraw();
     window.draw_if_needed(|renderer| {

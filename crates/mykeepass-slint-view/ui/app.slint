@@ -1,4 +1,4 @@
-import { AboutSlint, Button, Spinner, ScrollView } from "std-widgets.slint";
+import { AboutSlint, Button, Spinner, ListView, Palette } from "std-widgets.slint";
 
 export struct VaultRow {
     name: string,
@@ -21,6 +21,9 @@ export component AppWindow inherits Window {
     in property <[VaultRow]> vaults;
     in-out property <bool> about-visible: false;
     callback retry();
+
+    init => { Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
+    changed dark => { Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
 
     property <color> ink: root.dark ? #edf0e9 : #202c25;
     property <color> muted: root.dark ? #acb7ad : #617066;
@@ -84,7 +87,7 @@ export component AppWindow inherits Window {
                         color: root.muted; wrap: word-wrap; horizontal-alignment: center; }
                 }
             }
-            if root.vaults.length > 0: ScrollView {
+            if root.vaults.length > 0: ListView {
                 for vault in root.vaults: Rectangle {
                     height: 80px; background: root.surface;
                     border-color: root.line; border-width: 1px;
