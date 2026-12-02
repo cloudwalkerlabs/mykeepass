@@ -479,10 +479,10 @@ async fn dispatch_dav(
             if overwrite_f && files.contains_key(&dest_path) {
                 return ("412 Precondition Failed".into(), Vec::new(), Vec::new());
             }
-            if let Some(if_match) = headers.get("if-match") {
-                match files.get(&dest_path) {
-                    Some(existing) if existing.etag == if_match.trim() => {}
-                    _ => return ("412 Precondition Failed".into(), Vec::new(), Vec::new()),
+            if let Some(condition) = headers.get("if") {
+                let expected = files.get(&dest_path).map(|file| format!("[{}]", file.etag));
+                if !expected.is_some_and(|etag| condition.contains(&etag)) {
+                    return ("412 Precondition Failed".into(), Vec::new(), Vec::new());
                 }
             }
             let Some(src) = files.remove(path) else {
@@ -814,6 +814,7 @@ async fn e2e_digest_auth_offline_queue_recovery_and_master_key_mismatch()
     let vault = Arc::new(Mutex::new(svc));
 
     let cfg = SyncConfig {
+        managed: None,
         remote_path: "digest.kdbx".into(),
         debounce_duration: Duration::from_millis(50),
         poll_interval: Duration::from_secs(60),

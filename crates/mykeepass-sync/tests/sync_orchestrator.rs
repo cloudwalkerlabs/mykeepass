@@ -28,6 +28,7 @@ struct StoredFile {
 struct MemoryRemote {
     files: Mutex<HashMap<String, StoredFile>>,
     offline: AtomicBool,
+    fail_upload: AtomicBool,
     inject_conflicts: AtomicUsize,
     upload_count: AtomicUsize,
     stat_count: AtomicUsize,
@@ -120,6 +121,9 @@ impl RemoteStorage for MemoryRemote {
         bytes: Vec<u8>,
         condition: UploadCondition,
     ) -> Result<RemoteMetadata, SyncError> {
+        if self.fail_upload.load(Ordering::SeqCst) {
+            return Err(SyncError::Transport("publication interrupted".into()));
+        }
         if self.offline.load(Ordering::SeqCst) {
             return Err(SyncError::Transport("simulated offline".into()));
         }
@@ -174,6 +178,7 @@ impl RemoteStorage for MemoryRemote {
 
 fn fast_config(path: &str) -> SyncConfig {
     SyncConfig {
+        managed: None,
         remote_path: path.to_owned(),
         debounce_duration: Duration::from_millis(60),
         poll_interval: Duration::from_secs(60),
@@ -577,5 +582,186 @@ async fn master_key_mismatch_aborts_safely_and_preserves_local_vault()
     }
 
     handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_publication_preserves_merged_private_copy_across_restart()
+-> Result<(), Box<dyn std::error::Error>> {
+    use mykeepass_core::managed::{ManagedVaultStore, StorageBinding};
+    use mykeepass_sync::{SyncCycleOptions, SyncSessionState, managed::ManagedSync};
+    let dir = temp_dir("durable-publication");
+    let store = ManagedVaultStore::open(dir.join("managed"))?;
+    let mut record = store.allocate(
+        "Durable".into(),
+        StorageBinding::LocalFile(dir.join("external.kdbx")),
+    )?;
+    let path = store.working_path(&record.id)?;
+    let mut local = VaultService::new();
+    local.create_with_config(
+        "Durable",
+        DatabaseConfig::fast_test_v4_1(),
+        MasterCredentials::from_password("test"),
+    );
+    local.save_as(&path)?;
+    record.initial_publication = false;
+    store.save(&record)?;
+    let remote = MemoryRemote::new();
+    let mut external = VaultService::new();
+    external.open_file(&path, MasterCredentials::from_password("test"))?;
+    let root = external.database()?.root.uuid;
+    let mut entry = Entry::new();
+    entry.set_plain_field(FIELD_TITLE, "External change");
+    let remote_id = external.add_entry(root, entry)?;
+    remote.put_raw("vault.kdbx", external.export_bytes()?).await;
+    let mut entry = Entry::new();
+    entry.set_plain_field(FIELD_TITLE, "Offline change");
+    let local_id = local.add_entry(root, entry)?;
+    let vault = Arc::new(Mutex::new(local));
+    let managed = ManagedSync {
+        store: store.clone(),
+        record,
+    };
+    remote.fail_upload.store(true, Ordering::SeqCst);
+    assert!(
+        managed
+            .reconcile(
+                &vault,
+                remote.as_ref(),
+                "vault.kdbx",
+                &mut SyncSessionState::default(),
+                None,
+                SyncCycleOptions::default()
+            )
+            .await
+            .is_err()
+    );
+    vault.lock().await.lock();
+    let mut reopened = VaultService::new();
+    reopened.open_file(&path, MasterCredentials::from_password("test"))?;
+    assert!(reopened.database()?.find_entry(local_id).is_some());
+    assert!(reopened.database()?.find_entry(remote_id).is_some());
+    let record = store.list()?.remove(0);
+    assert!(store.pending(&record)?);
+    remote.fail_upload.store(false, Ordering::SeqCst);
+    let managed = ManagedSync {
+        store: store.clone(),
+        record,
+    };
+    let vault = Arc::new(Mutex::new(reopened));
+    managed
+        .reconcile(
+            &vault,
+            remote.as_ref(),
+            "vault.kdbx",
+            &mut SyncSessionState::default(),
+            None,
+            SyncCycleOptions::default(),
+        )
+        .await?;
+    let record = store.list()?.remove(0);
+    assert!(!store.pending(&record)?);
+    remote.files.lock().await.clear();
+    let mut session = SyncSessionState::default();
+    assert!(matches!(
+        ManagedSync {
+            store: store.clone(),
+            record
+        }
+        .reconcile(
+            &vault,
+            remote.as_ref(),
+            "vault.kdbx",
+            &mut session,
+            None,
+            SyncCycleOptions::default()
+        )
+        .await,
+        Err(SyncError::NotFound(_))
+    ));
+    assert!(remote.files.lock().await.is_empty());
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn local_provider_uses_lossless_merge_and_preserves_missing_target()
+-> Result<(), Box<dyn std::error::Error>> {
+    use mykeepass_sync::{SyncCycleOptions, SyncSessionState, local::LocalFileStorage, sync_once};
+    let dir = temp_dir("local-merge");
+    std::fs::create_dir_all(&dir)?;
+    let private = dir.join("private.kdbx");
+    let target = dir.join("target.kdbx");
+    let mut local = VaultService::new();
+    local.create_with_config(
+        "Shared",
+        DatabaseConfig::fast_test_v4_1(),
+        MasterCredentials::from_password("test"),
+    );
+    let root = local.database()?.root.uuid;
+    let entry = Entry::new();
+    let id = local.add_entry(root, entry)?;
+    local.save_as(&private)?;
+    std::fs::copy(&private, &target)?;
+    let mut external = VaultService::new();
+    external.open_file(&target, MasterCredentials::from_password("test"))?;
+    external.update_entry(id, |entry| entry.set_plain_field(FIELD_TITLE, "External"))?;
+    external.attach_file(id, "remote.txt", b"remote attachment".to_vec(), true)?;
+    let mut external_db = external.database()?.clone();
+    external_db
+        .find_entry_mut(id)
+        .ok_or("missing entry")?
+        .times
+        .last_modification_time = Some(Utc::now() + chrono::Duration::seconds(2));
+    let bytes = external.encrypt_with_active_credentials(&mut external_db)?;
+    mykeepass_kdbx::atomic_write(&target, &bytes)?;
+    let mut entry = Entry::new();
+    entry.set_plain_field(FIELD_TITLE, "Offline");
+    let offline = local.add_entry(root, entry)?;
+    let vault = Arc::new(Mutex::new(local));
+    let provider = LocalFileStorage::coordinated();
+    let mut session = SyncSessionState {
+        target_registered: true,
+        ..SyncSessionState::default()
+    };
+    sync_once(
+        &vault,
+        &provider,
+        &target.display().to_string(),
+        &mut session,
+        None,
+        SyncCycleOptions::default(),
+    )
+    .await?;
+    external.open_file(&target, MasterCredentials::from_password("test"))?;
+    assert!(external.database()?.find_entry(offline).is_some());
+    assert_eq!(
+        external.read_attachment(id, "remote.txt")?.data.as_slice(),
+        b"remote attachment"
+    );
+    assert_eq!(
+        vault
+            .lock()
+            .await
+            .database()?
+            .find_entry(id)
+            .and_then(Entry::title),
+        Some("External")
+    );
+    std::fs::remove_file(&target)?;
+    assert!(matches!(
+        sync_once(
+            &vault,
+            &provider,
+            &target.display().to_string(),
+            &mut session,
+            None,
+            SyncCycleOptions::default()
+        )
+        .await,
+        Err(SyncError::NotFound(_))
+    ));
+    assert!(!target.exists());
+    std::fs::remove_dir_all(dir)?;
     Ok(())
 }

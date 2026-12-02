@@ -16,6 +16,7 @@
 pub mod engine;
 pub mod error;
 pub mod local;
+pub mod managed;
 pub mod orchestrator;
 pub mod storage;
 

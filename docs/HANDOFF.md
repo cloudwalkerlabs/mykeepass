@@ -6,7 +6,7 @@ hard invariants.
 
 ## Current status
 
-- **Immediate priority — storage model correction (accepted, not implemented):**
+- **Immediate priority — storage model correction (S1/S2 engine implemented; S3 UI underway):**
   [ADR 0009](adr/0009-private-working-copy-and-unified-storage-sync.md) requires
   a durable encrypted working copy in app data/state, separate from the user's
   chosen local-file or WebDAV storage. Both providers must use the same
@@ -131,6 +131,13 @@ hard invariants.
   runs locally to avoid slow hosted macOS queues. macOS release packaging
   remains in the build workflow. Headless tests inject the theme preference
   without calling macOS main-thread-only APIs.
+
+S1/S2 foundation now includes a private per-vault registry, ciphertext-based
+publication acknowledgements, local conditional provider, mandatory fetch/merge,
+private commit before upload, and explicit missing-target recovery. Focused core,
+sync, and loopback HTTP/HTTPS WebDAV suites pass on macOS. S3 integration and
+full workspace qualification remain outstanding. Local ordinary-file replacement
+uses the explicitly documented advisory coordination contract in ADR 0009.
 
 ## Desktop UI polish
 
