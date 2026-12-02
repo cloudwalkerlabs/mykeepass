@@ -5,7 +5,7 @@ mod modals;
 mod unlock;
 pub(crate) mod workspace;
 
-use iced::widget::{button, column, container, stack, text};
+use iced::widget::{button, column, container, stack};
 use iced::{Element, Length};
 
 use crate::state::{ActiveModal, Message, MyKeePassApp};
@@ -63,7 +63,7 @@ pub mod ids {
 #[must_use]
 pub fn root(app: &MyKeePassApp) -> Element<'_, Message> {
     let base: Element<'_, Message> = if !app.startup_ready() {
-        let mut content = column![text("Starting MyKeePass…").size(22)].spacing(16);
+        let mut content = column![text("Starting MyKeePass…").size(23)].spacing(16);
         if let Some(error) = app.startup_error() {
             content = content
                 .push(text(error))
@@ -98,4 +98,9 @@ pub fn root(app: &MyKeePassApp) -> Element<'_, Message> {
     } else {
         base_wrapped.into()
     }
+}
+
+/// Shared readable UI text; icons continue to use their own font.
+fn text<'a>(value: impl iced::widget::text::IntoFragment<'a>) -> iced::widget::Text<'a> {
+    iced::widget::text(value).font(theme::UI_FONT)
 }

@@ -236,7 +236,7 @@ mod tests {
         assert!(!Arc::ptr_eq(&first.groups, &changed.groups));
         assert!(changed.groups.iter().any(|group| group.name == "New group"));
         let window =
-            crate::view::workspace::entry_window(first.entries.len(), 68.0 * 9_995.0, 800.0);
+            crate::view::workspace::entry_window(first.entries.len(), 80.0 * 9_995.0, 800.0);
         assert!(window.contains(&9_999));
         assert!(window.len() <= 20);
         eprintln!(

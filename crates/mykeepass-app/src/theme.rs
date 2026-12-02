@@ -4,7 +4,7 @@
 //! under `iced`'s `tiny-skia` software renderer in both Dark and Light themes.
 
 use iced::border::Radius;
-use iced::widget::{button, container, text_input};
+use iced::widget::{button, container, scrollable, text_input};
 use iced::{Background, Border, Color, Theme};
 use mykeepass_sync::SyncStatus;
 
@@ -53,16 +53,16 @@ impl Palette {
     pub fn from_theme(theme: &Theme) -> Self {
         if is_dark(theme) {
             Self {
-                bg_canvas: Color::from_rgb8(0x11, 0x15, 0x1C),
-                bg_sidebar: Color::from_rgb8(0x16, 0x1B, 0x24),
-                bg_surface: Color::from_rgb8(0x1C, 0x23, 0x2F),
-                bg_subtle: Color::from_rgb8(0x14, 0x19, 0x22),
+                bg_canvas: Color::from_rgb8(0x18, 0x1D, 0x1B),
+                bg_sidebar: Color::from_rgb8(0x1D, 0x23, 0x20),
+                bg_surface: Color::from_rgb8(0x24, 0x2B, 0x27),
+                bg_subtle: Color::from_rgb8(0x20, 0x26, 0x23),
                 bg_selected: Color::from_rgb8(0x1B, 0x35, 0x32),
-                bg_hover: Color::from_rgb8(0x23, 0x2C, 0x3A),
-                border: Color::from_rgb8(0x2A, 0x33, 0x42),
+                bg_hover: Color::from_rgb8(0x2D, 0x37, 0x30),
+                border: Color::from_rgb8(0x36, 0x40, 0x39),
                 border_strong: Color::from_rgb8(0x24, 0xB4, 0x7E),
                 text_primary: Color::from_rgb8(0xEB, 0xF0, 0xF7),
-                text_muted: Color::from_rgb8(0x8D, 0x9B, 0xAE),
+                text_muted: Color::from_rgb8(0xAB, 0xB7, 0xAE),
                 accent: Color::from_rgb8(0x1F, 0xB1, 0x7A),
                 accent_hover: Color::from_rgb8(0x29, 0xC7, 0x8B),
                 accent_soft: Color::from_rgba8(0x1F, 0xB1, 0x7A, 0.16),
@@ -73,16 +73,16 @@ impl Palette {
             }
         } else {
             Self {
-                bg_canvas: Color::from_rgb8(0xF3, 0xF5, 0xF9),
-                bg_sidebar: Color::from_rgb8(0xE9, 0xEE, 0xF5),
+                bg_canvas: Color::from_rgb8(0xF7, 0xF7, 0xF4),
+                bg_sidebar: Color::from_rgb8(0xF0, 0xF1, 0xED),
                 bg_surface: Color::from_rgb8(0xFF, 0xFF, 0xFF),
-                bg_subtle: Color::from_rgb8(0xF6, 0xF8, 0xFB),
+                bg_subtle: Color::from_rgb8(0xF6, 0xF7, 0xF3),
                 bg_selected: Color::from_rgb8(0xDB, 0xF4, 0xEA),
                 bg_hover: Color::from_rgb8(0xE5, 0xEB, 0xF3),
-                border: Color::from_rgb8(0xD5, 0xDC, 0xE6),
+                border: Color::from_rgb8(0xE1, 0xE4, 0xDD),
                 border_strong: Color::from_rgb8(0x0F, 0x8F, 0x62),
-                text_primary: Color::from_rgb8(0x14, 0x1A, 0x24),
-                text_muted: Color::from_rgb8(0x5B, 0x67, 0x79),
+                text_primary: Color::from_rgb8(0x29, 0x32, 0x2E),
+                text_muted: Color::from_rgb8(0x64, 0x70, 0x68),
                 accent: Color::from_rgb8(0x0F, 0x96, 0x68),
                 accent_hover: Color::from_rgb8(0x0C, 0x7D, 0x56),
                 accent_soft: Color::from_rgba8(0x0F, 0x96, 0x68, 0.12),
@@ -155,7 +155,7 @@ pub fn card_style(theme: &Theme) -> container::Style {
         border: Border {
             color: p.border,
             width: 1.0,
-            radius: Radius::new(10.0),
+            radius: Radius::new(12.0),
         },
         ..Default::default()
     }
@@ -247,7 +247,7 @@ pub fn primary_button(theme: &Theme, status: button::Status) -> button::Style {
         border: Border {
             color: Color::TRANSPARENT,
             width: 0.0,
-            radius: Radius::new(7.0),
+            radius: Radius::new(12.0),
         },
         ..Default::default()
     }
@@ -272,7 +272,7 @@ pub fn secondary_button(theme: &Theme, status: button::Status) -> button::Style 
         border: Border {
             color: p.border,
             width: 1.0,
-            radius: Radius::new(7.0),
+            radius: Radius::new(12.0),
         },
         ..Default::default()
     }
@@ -298,7 +298,7 @@ pub fn danger_button(theme: &Theme, status: button::Status) -> button::Style {
         border: Border {
             color: Color { a: 0.5, ..p.danger },
             width: 1.0,
-            radius: Radius::new(7.0),
+            radius: Radius::new(12.0),
         },
         ..Default::default()
     }
@@ -328,8 +328,8 @@ pub fn list_row_button(selected: bool) -> impl Fn(&Theme, button::Status) -> but
                 } else {
                     Color::TRANSPARENT
                 },
-                width: if selected { 1.0 } else { 0.0 },
-                radius: Radius::new(7.0),
+                width: 0.0,
+                radius: Radius::new(12.0),
             },
             ..Default::default()
         }
@@ -383,7 +383,7 @@ pub fn input_style(theme: &Theme, status: text_input::Status) -> text_input::Sty
         border: Border {
             color: border_color,
             width: 1.0,
-            radius: Radius::new(7.0),
+            radius: Radius::new(12.0),
         },
         icon: p.text_muted,
         placeholder: p.text_muted,
@@ -448,4 +448,100 @@ pub fn estimate_password_entropy(password: &str) -> f64 {
     }
     let pool_f = f64::from(pool.max(1));
     (password.chars().count() as f64) * pool_f.log2()
+}
+
+/// Native humanist UI face with a modest weight, retaining platform fallback.
+pub const UI_FONT: iced::Font = iced::Font {
+    family: if cfg!(target_os = "macos") {
+        iced::font::Family::Name("Helvetica Neue")
+    } else if cfg!(target_os = "windows") {
+        iced::font::Family::Name("Segoe UI")
+    } else {
+        iced::font::Family::SansSerif
+    },
+    weight: iced::font::Weight::Medium,
+    ..iced::Font::DEFAULT
+};
+
+/// Quiet rounded scrollbars with clear hover and drag feedback.
+#[must_use]
+pub fn scroll_style(theme: &Theme, status: scrollable::Status) -> scrollable::Style {
+    let p = Palette::from_theme(theme);
+    let alpha = match status {
+        scrollable::Status::Active { .. } => 0.32,
+        scrollable::Status::Hovered { .. } => 0.55,
+        scrollable::Status::Dragged { .. } => 0.8,
+    };
+    let rail = scrollable::Rail {
+        background: None,
+        border: Border::default(),
+        scroller: scrollable::Scroller {
+            background: Background::Color(Color {
+                a: alpha,
+                ..p.text_muted
+            }),
+            border: Border {
+                radius: Radius::new(99.0),
+                ..Border::default()
+            },
+        },
+    };
+    scrollable::Style {
+        vertical_rail: rail,
+        horizontal_rail: rail,
+        ..scrollable::default(theme, status)
+    }
+}
+
+/// A slim thumb within a generous pointer target, inset from content.
+#[must_use]
+pub fn scroll_rail() -> scrollable::Direction {
+    scrollable::Direction::Vertical(
+        scrollable::Scrollbar::new()
+            .width(12)
+            .scroller_width(6)
+            .margin(4),
+    )
+}
+
+/// Dropdown fields share the rounded, quiet appearance of text inputs.
+#[must_use]
+pub fn pick_list_style(
+    theme: &Theme,
+    status: iced::widget::pick_list::Status,
+) -> iced::widget::pick_list::Style {
+    let p = Palette::from_theme(theme);
+    iced::widget::pick_list::Style {
+        text_color: p.text_primary,
+        placeholder_color: p.text_muted,
+        handle_color: p.text_muted,
+        background: Background::Color(p.bg_subtle),
+        border: Border {
+            color: if matches!(status, iced::widget::pick_list::Status::Active) {
+                p.border
+            } else {
+                p.border_strong
+            },
+            width: 1.0,
+            radius: Radius::new(10.0),
+        },
+    }
+}
+
+/// Border-only dropdown menus stay inexpensive under the software renderer.
+#[must_use]
+pub fn menu_style(theme: &Theme) -> iced::widget::overlay::menu::Style {
+    let p = Palette::from_theme(theme);
+    iced::widget::overlay::menu::Style {
+        background: p.bg_surface.into(),
+        border: Border {
+            color: p.border,
+            width: 1.0,
+            radius: Radius::new(10.0),
+        },
+        text_color: p.text_primary,
+        selected_text_color: p.text_primary,
+        selected_background: p.bg_selected.into(),
+        shadow: iced::Shadow::default(),
+    }
 }

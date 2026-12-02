@@ -120,6 +120,24 @@ hard invariants.
   remains in the build workflow. Headless tests inject the theme preference
   without calling macOS main-thread-only APIs.
 
+## Desktop UI polish
+
+The default Iced shell uses warmer neutral surfaces, native sans-serif faces
+(Helvetica Neue on macOS, Segoe UI on Windows, system sans-serif elsewhere)
+with medium weight, larger text, roomier virtualized rows, and slim rounded
+scrollbar thumbs. Search has its own toolbar row and pane widths share available
+space. Long URLs and custom values wrap at character boundaries without changing
+stored or copied values. Settings opens to General; Sync has a separate tab with
+advanced server options collapsed initially. Switching sections retains draft
+edits and returns the content scroll position to the top. Cancel discards edits.
+The Compose migration scope and default-shell decision remain as described above.
+
+UI verification uses isolated `iced_test` fixtures. Run the ignored
+`capture_ui_polish` test with `MYKEEPASS_SCREENSHOT_DIR` pointing to a fresh temp
+directory for light/dark workspace, minimum-window, and settings previews. The
+normal suite covers long custom URL layout at 920, 1240, and 1600 logical pixels,
+settings draft retention, advanced-option disclosure, and existing workflows.
+
 ## Ground rules
 
 Desktop responsiveness follow-up: see [the blocking-work audit](UI_BLOCKING_AUDIT.md).
