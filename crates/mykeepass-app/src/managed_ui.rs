@@ -186,6 +186,12 @@ impl MyKeePassApp {
             .display()
             .to_string();
         let _ = crate::managed_job::restore_config(&record.storage, &mut self.config);
+        self.settings_modal = super::SettingsModalState::from_config(&self.config, false);
+        self.managed.storage_path = match &record.storage {
+            StorageBinding::LocalFile(path) => path.display().to_string(),
+            StorageBinding::WebDav { .. } => String::new(),
+        };
+        self.settings_modal_generation = self.settings_modal_generation.wrapping_add(1);
         self.managed.webdav = matches!(record.storage, StorageBinding::WebDav { .. });
         self.managed.selected = Some(record);
         self.unlock.error = None;
@@ -200,6 +206,7 @@ impl MyKeePassApp {
             cancelled.store(true, std::sync::atomic::Ordering::Release);
         }
         self.unlock_operation = None;
+        self.settings_modal_generation = self.settings_modal_generation.wrapping_add(1);
         self.managed.step = OnboardingStep::Chooser;
         self.managed.selected = None;
         self.managed.recover = false;

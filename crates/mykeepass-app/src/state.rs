@@ -1493,19 +1493,40 @@ impl MyKeePassApp {
                 Task::none()
             }
             Message::BrowseStorage => {
-                if self.active_modal != Some(ActiveModal::Settings) || !self.is_unlocked() {
+                let recovery = self.managed.selected.as_ref().is_some_and(|record| {
+                    self.managed
+                        .entries
+                        .iter()
+                        .any(|entry| entry.record.id == record.id && entry.missing)
+                });
+                if (!self.is_unlocked() || self.active_modal != Some(ActiveModal::Settings))
+                    && !recovery
+                {
                     return Task::none();
                 }
                 let generation = self.settings_modal_generation;
                 Task::perform(
-                    async { DesktopFileDialog::pick_vault_save(None, "vault.kdbx").await },
+                    async move {
+                        if recovery {
+                            DesktopFileDialog::pick_vault_open(None).await
+                        } else {
+                            DesktopFileDialog::pick_vault_save(None, "vault.kdbx").await
+                        }
+                    },
                     move |path| Message::StoragePicked(generation, path),
                 )
             }
             Message::StoragePicked(generation, path) => {
+                let recovery = self.managed.selected.as_ref().is_some_and(|record| {
+                    self.managed
+                        .entries
+                        .iter()
+                        .any(|entry| entry.record.id == record.id && entry.missing)
+                });
                 if generation == self.settings_modal_generation
-                    && self.active_modal == Some(ActiveModal::Settings)
-                    && self.is_unlocked()
+                    && !self.unlock_pending()
+                    && ((self.active_modal == Some(ActiveModal::Settings) && self.is_unlocked())
+                        || recovery)
                     && let Some(path) = path
                 {
                     self.managed.storage_path = path.display().to_string();
@@ -2412,6 +2433,7 @@ impl MyKeePassApp {
         self.unlock_operation.is_some()
     }
 
+    #[allow(clippy::too_many_lines)]
     fn start_unlock(&mut self, biometric: bool) -> Task<Message> {
         if self.managed.removing.is_some()
             || self.unlock_pending()
@@ -2464,7 +2486,29 @@ impl MyKeePassApp {
         if self.managed.selected.is_none() {
             storage_config.webdav.credential_key = format!("webdav:{}", Uuid::new_v4());
         }
-        let storage = match self.managed.selected.as_ref() {
+        let mut existing = self.managed.selected.clone();
+        if self.managed.recover
+            && let Some(record) = &mut existing
+        {
+            let candidate = match crate::managed_job::binding(
+                &storage_config,
+                self.managed.webdav,
+                PathBuf::from(self.managed.storage_path.trim()),
+            ) {
+                Ok(binding) => binding,
+                Err(error) => {
+                    self.unlock.error = Some(error);
+                    return Task::none();
+                }
+            };
+            if candidate != record.storage {
+                record.storage = candidate;
+                record.acknowledged_digest = None;
+                record.storage_revision = None;
+                record.last_success = None;
+            }
+        }
+        let storage = match existing.as_ref() {
             Some(record) => record.storage.clone(),
             None => match crate::managed_job::binding(
                 &storage_config,
@@ -2482,7 +2526,7 @@ impl MyKeePassApp {
         self.managed.cancelled = Some(cancelled.clone());
         let request = crate::managed_job::OpenManaged {
             root: self.paths.managed_dir.clone(),
-            existing: self.managed.selected.clone(),
+            existing,
             storage,
             secrets: self.secret_store.clone(),
             secret_input: SecretString::from(self.settings_modal.secret_input.as_str().to_owned()),
@@ -2532,6 +2576,7 @@ impl MyKeePassApp {
             }
         };
         self.managed.cancelled = None;
+        self.settings_modal.clear_secrets();
         self.managed.active = opened.managed.map(|context| *context);
         if let Some(active) = &self.managed.active {
             self.managed.selected = Some(active.record.clone());

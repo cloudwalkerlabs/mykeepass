@@ -91,6 +91,22 @@ pub fn view(app: &MyKeePassApp) -> Element<'_, Message> {
                     .size(14)
                     .color(palette.warning),
             );
+            if app.managed.webdav {
+                form = form.push(webdav_fields(app, ready));
+            } else {
+                form = form.push(
+                    row![
+                        text_input("Storage file for recovery", &app.managed.storage_path)
+                            .padding(10)
+                            .style(theme::input_style)
+                            .on_input_maybe(ready.then_some(Message::StoragePathChanged)),
+                        button(text("Browse"))
+                            .style(theme::secondary_button)
+                            .on_press_maybe(ready.then_some(Message::BrowseStorage)),
+                    ]
+                    .spacing(8),
+                );
+            }
             form = form.push(
                 button(text("Recover from storage"))
                     .on_press_maybe(can_submit.then_some(Message::RecoverPrivateCopy)),

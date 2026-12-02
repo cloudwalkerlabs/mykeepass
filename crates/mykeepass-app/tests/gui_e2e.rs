@@ -3016,6 +3016,7 @@ fn managed_create_collision_and_change_storage_merges_before_switching() -> Test
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)]
 async fn managed_webdav_create_open_auth_failure_and_offline_return() -> TestResult {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("http://{}/dav/", listener.local_addr()?);
@@ -3079,8 +3080,40 @@ async fn managed_webdav_create_open_auth_failure_and_offline_return() -> TestRes
     gui.send(Message::LockVault);
     drop(listener);
     gui.restart();
-    gui.send(Message::SelectManaged(id));
+    gui.send(Message::SelectManaged(id.clone()));
     gui.unlock(PASSWORD)?;
+    gui.send(Message::LockVault);
+    let private = gui.private_path();
+    fs::remove_file(&private)?;
+    gui.restart();
+    gui.send(Message::SelectManaged(id));
+    let recovery = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let repaired_url = format!("http://{}/repaired/", recovery.local_addr()?);
+    gui.send(Message::SettingsBaseUrlChanged(repaired_url.clone()));
+    gui.send(Message::SettingsAuthKindChanged(WebDavAuthKind::Basic));
+    gui.send(Message::SettingsUsernameChanged("test-user".into()));
+    gui.send(Message::SettingsSecretChanged(
+        "test-only-repaired-access".into(),
+    ));
+    gui.send(Message::MasterPasswordChanged(PASSWORD.into()));
+    let recovering = gui.app.update(Message::RecoverPrivateCopy);
+    let (messages, ()) = tokio::try_join!(all_outputs(recovering), async {
+        let mut request = DavRequest::accept(&recovery).await?;
+        assert!(request.line.starts_with("GET /repaired/"));
+        request
+            .reply_body("200 OK", "ETag: \"recovered\"\r\n", &bytes)
+            .await
+    })?;
+    for message in messages {
+        gui.send(message);
+    }
+    assert!(gui.app.is_unlocked(), "{:?}", gui.app.unlock.error);
+    assert!(gui.app.settings_modal.secret_input.is_empty());
+    assert!(private.is_file());
+    assert!(
+        matches!(&gui.app.managed.active.as_ref().ok_or("no active vault")?.record.storage,
+        mykeepass_core::managed::StorageBinding::WebDav { base_url, .. } if base_url == &repaired_url)
+    );
     Ok(())
 }
 
@@ -3160,6 +3193,11 @@ fn capture_managed_storage() -> TestResult {
     gui.add_entry("Email", "alex@example.com")?;
     gui.add_entry("Cloud Storage", "alex@example.com")?;
     gui.add_entry("Travel", "alex")?;
+    gui.send(Message::StartEditEntry);
+    gui.send(Message::DraftPasswordChanged(
+        "synthetic-demo-password-42".into(),
+    ));
+    gui.send(Message::SaveEntryDraft);
     if let Some(active) = &mut gui.app.managed.active {
         active.record.storage = StorageBinding::LocalFile(PathBuf::from("Documents/Personal.kdbx"));
     }
