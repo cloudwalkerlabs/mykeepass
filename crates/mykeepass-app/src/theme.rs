@@ -397,8 +397,8 @@ pub fn input_style(theme: &Theme, status: text_input::Status) -> text_input::Sty
 pub fn sync_status_badge(status: SyncStatus, theme: &Theme) -> (&'static str, Color) {
     let p = Palette::from_theme(theme);
     match status {
-        SyncStatus::Disabled => ("Sync Off", p.text_muted),
-        SyncStatus::Idle => ("Synced", p.success),
+        SyncStatus::Disabled => ("Sync pending", p.text_muted),
+        SyncStatus::Idle => ("Synced to storage", p.success),
         SyncStatus::PausedLocked => ("Sync Paused", p.text_muted),
         SyncStatus::Syncing => ("Syncing...", p.info),
         SyncStatus::OfflineBackoff => ("Offline Retry", p.warning),

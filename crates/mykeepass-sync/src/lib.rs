@@ -15,6 +15,8 @@
 
 pub mod engine;
 pub mod error;
+pub mod local;
+pub mod managed;
 pub mod orchestrator;
 pub mod storage;
 
@@ -22,7 +24,7 @@ pub use crate::engine::{SyncAction, SyncCycleOptions, SyncOutcome, SyncSessionSt
 pub use crate::error::SyncError;
 pub use crate::orchestrator::{SyncConfig, SyncHandle, SyncOrchestrator, SyncSnapshot, SyncStatus};
 pub use crate::storage::{
-    RemoteBlob, RemoteMetadata, RemoteStorage, ServerCapabilities, UploadCondition,
+    RemoteBlob, RemoteMetadata, RemoteStorage, ServerCapabilities, StorageProvider, UploadCondition,
 };
 
 #[cfg(test)]

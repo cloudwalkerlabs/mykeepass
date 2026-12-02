@@ -79,6 +79,8 @@ impl Default for SyncSnapshot {
 /// Configuration for [`SyncOrchestrator`].
 #[derive(Debug, Clone)]
 pub struct SyncConfig {
+    /// Private working copy and durable publication state, when managed.
+    pub managed: Option<crate::managed::ManagedSync>,
     /// Remote path passed to [`RemoteStorage`] (e.g. `"vault.kdbx"`).
     pub remote_path: String,
     /// Debounce window after local edits before syncing (default: 3s).
@@ -101,6 +103,7 @@ impl SyncConfig {
     #[must_use]
     pub fn new(remote_path: impl Into<String>) -> Self {
         Self {
+            managed: None,
             remote_path: remote_path.into(),
             debounce_duration: Duration::from_secs(3),
             poll_interval: Duration::from_secs(300),
@@ -123,6 +126,7 @@ impl SyncConfig {
 }
 
 enum Command {
+    Pause(oneshot::Sender<()>),
     Unlocked,
     Locked,
     LocalChanged,
@@ -178,6 +182,14 @@ impl SyncHandle {
         reply_rx
             .await
             .map_err(|_| SyncError::Transport("sync orchestrator dropped reply".into()))?
+    }
+
+    /// Pauses scheduling after any admitted cycle has completed.
+    pub async fn pause_and_wait(&self) {
+        let (sender, receiver) = oneshot::channel();
+        if self.tx.send(Command::Pause(sender)).await.is_ok() {
+            let _ = receiver.await;
+        }
     }
 
     /// Gracefully stops the background sync task and awaits its completion.
@@ -299,6 +311,10 @@ impl OrchestratorRunner {
                             let result = self.execute_sync().await;
                             let _ = reply.send(result);
                         }
+                        Some(Command::Pause(reply)) => {
+                            self.set_paused_locked();
+                            let _ = reply.send(());
+                        }
                         Some(Command::Shutdown) | None => {
                             debug!("sync orchestrator shutting down");
                             self.snapshot.status = SyncStatus::Disabled;
@@ -367,6 +383,7 @@ impl OrchestratorRunner {
         self.publish();
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn execute_sync(&mut self) -> Result<SyncOutcome, SyncError> {
         if !self.is_vault_unlocked().await {
             self.set_paused_locked();
@@ -374,6 +391,7 @@ impl OrchestratorRunner {
         }
 
         self.snapshot.status = SyncStatus::Syncing;
+        self.snapshot.pending_local_changes = true;
         self.snapshot.next_retry_at = None;
         self.publish();
 
@@ -381,15 +399,28 @@ impl OrchestratorRunner {
             max_conflict_retries: self.config.max_conflict_retries,
             merge_options: self.config.merge_options,
         };
-        let result = sync_once(
-            &self.vault,
-            self.storage.as_ref(),
-            &self.config.remote_path,
-            &mut self.session,
-            self.backup_store.clone(),
-            cycle_options,
-        )
-        .await;
+        let result = if let Some(managed) = &self.config.managed {
+            managed
+                .reconcile(
+                    &self.vault,
+                    self.storage.as_ref(),
+                    &self.config.remote_path,
+                    &mut self.session,
+                    self.backup_store.clone(),
+                    cycle_options,
+                )
+                .await
+        } else {
+            sync_once(
+                &self.vault,
+                self.storage.as_ref(),
+                &self.config.remote_path,
+                &mut self.session,
+                self.backup_store.clone(),
+                cycle_options,
+            )
+            .await
+        };
 
         match result {
             Ok(outcome) => {

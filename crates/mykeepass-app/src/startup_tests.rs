@@ -61,10 +61,11 @@ async fn held_startup_load_keeps_ui_responsive_and_blocks_premature_writes() -> 
     assert!(task::into_stream(app.update(Message::RetryStartup)).is_none());
     assert!(!app.paths.config_file.exists());
     release.send(())?;
-    let _ = app.update(running.await??);
+    let registry = app.update(running.await??);
+    let _ = app.update(next_output(registry).await?);
     assert!(app.startup_ready());
     assert_eq!(app.config.auto_lock_minutes, 37);
-    assert_eq!(app.unlock.vault_path_input, recent.display().to_string());
+    assert_eq!(app.unlock.vault_path_input, "");
     // The settings writer is seeded from loaded config, not placeholder defaults.
     app.settings_worker
         .submit(|config, _, file| config.save(file).map_err(|e| e.to_string()))
@@ -97,11 +98,12 @@ async fn malformed_startup_config_is_preserved_and_retry_keeps_explicit_vault_pa
     config.save(&paths.config_file)?;
     let retry = app.update(Message::RetryStartup);
     assert!(task::into_stream(app.update(Message::RetryStartup)).is_none());
-    let _ = app.update(next_output(retry).await?);
+    let registry = app.update(next_output(retry).await?);
+    let _ = app.update(next_output(registry).await?);
     assert!(app.startup_ready());
     assert_eq!(app.unlock.vault_path_input, explicit.display().to_string());
     let _ = app.update(Message::StartupConfigLoaded(0, Ok(AppConfig::default())));
-    assert_eq!(app.config.last_vault, config.last_vault);
+    assert!(app.config.last_vault.is_none());
     let _ = app.update(Message::SystemThemeLoaded(Some(false)));
     assert!(!app.system_dark_mode);
     Ok(())

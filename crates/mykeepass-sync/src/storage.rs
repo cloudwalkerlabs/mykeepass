@@ -47,13 +47,13 @@ pub enum UploadCondition {
     IfMatch(String),
     /// Upload only if the remote resource does not exist yet (`If-None-Match: *`).
     IfNoneMatchAny,
-    /// Upload unconditionally (fallback when a server does not emit `ETag`s).
+    /// Legacy callers only; providers must reject unsupported unconditional writes.
     Unconditional,
 }
 
 /// Async remote storage abstraction implemented by WebDAV and future cloud providers.
 #[async_trait]
-pub trait RemoteStorage: Send + Sync {
+pub trait StorageProvider: Send + Sync {
     /// Verifies endpoint reachability, authentication, and server capabilities.
     async fn test_connection(&self) -> Result<ServerCapabilities, SyncError>;
 
@@ -78,3 +78,6 @@ pub trait RemoteStorage: Send + Sync {
         condition: UploadCondition,
     ) -> Result<RemoteMetadata, SyncError>;
 }
+
+/// Historical name retained for existing adapters and protocol clients.
+pub use StorageProvider as RemoteStorage;

@@ -32,7 +32,9 @@ struct Gui {
 
 impl Gui {
     fn new() -> TestResult<Self> {
-        Self::with_config(AppConfig::default())
+        let mut gui = Self::with_config(AppConfig::default())?;
+        gui.send(Message::SetUnlockMode(mykeepass_app::UnlockMode::Unlock));
+        Ok(gui)
     }
 
     fn with_config(mut config: AppConfig) -> TestResult<Self> {
@@ -56,7 +58,8 @@ impl Gui {
             system_dark_mode: true,
             use_fast_test_kdf: true,
         };
-        let (app, task) = MyKeePassApp::boot(&launch, deps);
+        let (mut app, task) = MyKeePassApp::boot(&launch, deps);
+        app.background_sync = false;
         let mut gui = Self { app, dir };
         gui.finish(task);
         Ok(gui)
@@ -64,6 +67,40 @@ impl Gui {
 
     fn path(&self, name: &str) -> PathBuf {
         self.dir.path().join(name)
+    }
+
+    fn restart(&mut self) {
+        let launch = LaunchOptions {
+            data_dir: Some(self.app.paths.config_dir.clone()),
+            ..LaunchOptions::default()
+        };
+        let deps = AppDependencies {
+            paths: self.app.paths.clone(),
+            secret_store: self.app.secret_store.clone(),
+            biometric_gate: Arc::new(UnavailableBiometricGate),
+            clipboard_backend: Arc::new(MemoryClipboard::default()),
+            file_access: Arc::new(mykeepass_platform_desktop::LocalFiles),
+            tray: None,
+            system_dark_mode: true,
+            use_fast_test_kdf: true,
+        };
+        let (mut app, boot) = MyKeePassApp::boot(&launch, deps);
+        app.background_sync = false;
+        self.app = app;
+        self.finish(boot);
+    }
+
+    fn private_path(&self) -> PathBuf {
+        self.app.managed.selected.as_ref().map_or_else(
+            || self.path("vault.kdbx"),
+            |record| {
+                self.app
+                    .paths
+                    .managed_dir
+                    .join(&record.id)
+                    .join("working.kdbx")
+            },
+        )
     }
 
     fn simulator(&self, size: (f32, f32)) -> Simulator<'_, Message> {
@@ -164,6 +201,13 @@ impl Gui {
     }
 
     fn fill(&mut self, id: &'static str, value: &str) -> TestResult {
+        if id == ids::UNLOCK_PASSWORD
+            && !self.app.managed.choosing()
+            && self.app.managed.selected.is_none()
+            && !self.app.managed.credentials()
+        {
+            self.send(Message::ContinueStorage);
+        }
         self.interact(|sim| {
             sim.click(Id::new(id))?;
             // Select existing text using Shift+Home from the end. This also
@@ -199,12 +243,17 @@ impl Gui {
 
     fn create(&mut self, name: &str) -> TestResult {
         let path = self.path("vault.kdbx");
-        self.click("Create New Vault")?;
-        self.fill(ids::UNLOCK_VAULT_NAME, name)?;
+        self.click(if self.app.managed.choosing() {
+            "Create vault"
+        } else {
+            "Create New Vault"
+        })?;
         self.fill(
             ids::UNLOCK_VAULT_PATH,
             path.to_str().ok_or("non-UTF-8 test path")?,
         )?;
+        self.click("Continue")?;
+        self.fill(ids::UNLOCK_VAULT_NAME, name)?;
         self.fill(ids::UNLOCK_PASSWORD, PASSWORD)?;
         self.fill(ids::UNLOCK_CONFIRM_PASSWORD, PASSWORD)?;
         self.click("Create & Open Vault")?;
@@ -467,96 +516,67 @@ fn capture_readme_screenshots() -> TestResult {
     gui.screenshot(output, "generator.png")?;
     gui.click("Done")?;
     gui.click("Settings")?;
-    gui.click("Sync")?;
+    gui.click("Storage")?;
+    gui.send(Message::StorageKind(true));
     gui.fill(ids::SETTINGS_BASE_URL, "https://cloud.example.com/dav/")?;
     gui.screenshot(output, "webdav-settings.png")?;
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(flavor = "current_thread")]
 async fn saves_webdav_settings_and_uploads_vault_in_background() -> TestResult {
+    use mykeepass_core::managed::StorageBinding;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("http://{}/dav/", listener.local_addr()?);
-    let mut config = AppConfig::default();
-    config.webdav.auth_kind = WebDavAuthKind::None;
-    let mut gui = Gui::with_config(config)?;
+    let mut gui = Gui::new()?;
     gui.create("Personal Vault")?;
     gui.add_entry("Synced Entry", "alex")?;
+    let previous_bytes = fs::read(gui.path("vault.kdbx"))?;
     gui.click("Settings")?;
-    gui.click("Sync")?;
+    gui.click("Storage")?;
+    gui.send(Message::StorageKind(true));
     gui.fill(ids::SETTINGS_BASE_URL, &url)?;
     gui.fill(ids::SETTINGS_REMOTE_PATH, "desktop.kdbx")?;
-    gui.click(Id::new(ids::SETTINGS_ENABLE_WEBDAV))?;
-
-    let (connection, ()) = tokio::try_join!(
-        async {
-            let mut sim = gui.simulator((1240.0, 1000.0));
-            sim.click("Test Connection")?;
-            let message = sim
-                .into_messages()
-                .next()
-                .ok_or("missing connection test message")?;
-            let mut stream =
-                task::into_stream(gui.app.update(message)).ok_or("missing connection test task")?;
-            let completion = stream.next().await.ok_or("missing connection result")?;
-            match completion {
-                Action::Output(message) => Ok::<_, Box<dyn Error>>(message),
-                _ => Err("unexpected connection test action".into()),
-            }
-        },
-        async {
+    gui.send(Message::SettingsAuthKindChanged(WebDavAuthKind::None));
+    let changing = gui.app.update(Message::ChangeStorage);
+    let (messages, uploaded_bytes) = tokio::try_join!(all_outputs(changing), async {
+        for _ in 0..2 {
             let mut request = DavRequest::accept(&listener).await?;
-            assert_eq!(request.line, "OPTIONS /dav/ HTTP/1.1");
-            request
-                .reply("200 OK", "Allow: OPTIONS, PROPFIND, PUT\r\nDAV: 1\r\n")
-                .await
+            assert_eq!(request.line, "PROPFIND /dav/desktop.kdbx HTTP/1.1");
+            request.reply("404 Not Found", "").await?;
         }
-    )?;
-    gui.send(connection);
-    gui.visible("Connected (ETag concurrency=true, atomic MOVE=false)")?;
-    gui.click("Save Settings")?;
-    let config = AppConfig::load(&gui.app.paths.config_file)?;
-    assert!(config.webdav.enabled);
-    assert_eq!(config.webdav.base_url, url);
-    assert_eq!(config.webdav.auth_kind, WebDavAuthKind::None);
-
-    let mut request = DavRequest::accept(&listener).await?;
-    assert_eq!(request.line, "PROPFIND /dav/desktop.kdbx HTTP/1.1");
-    request.reply("404 Not Found", "").await?;
-    let mut request = DavRequest::accept(&listener).await?;
-    assert_eq!(request.line, "PUT /dav/desktop.kdbx HTTP/1.1");
-    assert_eq!(request.if_none_match.as_deref(), Some("*"));
-    // A sync export may use fresh encryption salts. Open the upload to
-    // verify the contents rather than comparing it to the local ciphertext.
-    let remote = gui.path("remote.kdbx");
-    fs::write(&remote, &request.body)?;
+        let mut request = DavRequest::accept(&listener).await?;
+        assert_eq!(request.line, "PUT /dav/desktop.kdbx HTTP/1.1");
+        assert_eq!(request.if_none_match.as_deref(), Some("*"));
+        request
+            .reply("201 Created", "ETag: \"desktop-1\"\r\n")
+            .await?;
+        Ok::<_, Box<dyn Error>>(request.body)
+    })?;
+    for message in messages {
+        gui.send(message);
+    }
+    let active = gui
+        .app
+        .managed
+        .active
+        .as_ref()
+        .ok_or("missing managed vault")?;
+    assert!(
+        matches!(&active.record.storage, StorageBinding::WebDav { base_url, resource, .. } if base_url == &url && resource == "desktop.kdbx")
+    );
+    assert!(!active.store.pending(&active.record)?);
+    assert_eq!(fs::read(gui.path("vault.kdbx"))?, previous_bytes);
     let mut uploaded = mykeepass_core::VaultService::new();
-    uploaded.open_file(
-        &remote,
-        mykeepass_core::MasterCredentials::new().with_password(PASSWORD),
+    uploaded.open_bytes(
+        &uploaded_bytes,
+        mykeepass_core::MasterCredentials::from_password(PASSWORD),
     )?;
     assert_eq!(uploaded.database()?.root.entries.len(), 1);
-    request
-        .reply("201 Created", "ETag: \"desktop-1\"\r\n")
-        .await?;
-
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            gui.send(Message::Tick(Instant::now()));
-            if gui.app.sync_snapshot.last_sync_at.is_some() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await?;
-    gui.visible("Synced")?;
-    gui.click("Lock")?;
-    assert!(gui.app.sync_handle.is_none());
-    assert_eq!(
-        gui.app.sync_snapshot.status,
-        mykeepass_sync::SyncStatus::PausedLocked
-    );
+    gui.send(Message::LockVault);
+    drop(listener);
+    gui.unlock(PASSWORD)?;
+    assert_eq!(gui.entry_titles()?, ["Synced Entry"]);
     Ok(())
 }
 
@@ -604,6 +624,22 @@ impl DavRequest {
             })
         })
         .await?
+    }
+
+    async fn reply_body(&mut self, status: &str, headers: &str, bytes: &[u8]) -> TestResult {
+        use tokio::io::AsyncWriteExt;
+        self.socket
+            .write_all(
+                format!(
+                    "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    bytes.len()
+                )
+                .as_bytes(),
+            )
+            .await?;
+        self.socket.write_all(bytes).await?;
+        self.socket.shutdown().await?;
+        Ok(())
     }
 
     async fn reply(&mut self, status: &str, headers: &str) -> TestResult {
@@ -667,7 +703,7 @@ fn unlock_worker_keeps_ui_responsive_and_rejects_duplicates() -> TestResult {
     assert_eq!(gui.app.unlock.password.as_str(), PASSWORD);
     assert_eq!(
         gui.app.unlock.vault_path_input,
-        gui.path("vault.kdbx").display().to_string()
+        gui.private_path().display().to_string()
     );
     assert!(task::into_stream(gui.app.update(Message::SubmitUnlockOrCreate)).is_none());
     let now = gui.app.now + Duration::from_secs(1);
@@ -738,20 +774,20 @@ async fn biometric_prompt_waits_on_worker_while_ui_handles_events() -> TestResul
         }
     }
     let mut gui = Gui::new()?;
+    gui.create("Biometric worker")?;
+    gui.send(Message::LockVault);
     let (entered, worker) = std::sync::mpsc::channel();
     let (release, wait) = std::sync::mpsc::channel();
     gui.app.biometric_gate = Arc::new(WaitingGate {
         entered,
         release: std::sync::Mutex::new(wait),
     });
-    gui.send(Message::UnlockVaultPathChanged(
-        gui.path("unused.kdbx").display().to_string(),
-    ));
     let ui_thread = std::thread::current().id();
     let job = gui.app.update(Message::BiometricQuickUnlock);
     let mut stream = task::into_stream(job).ok_or("missing biometric task")?;
     let completion = tokio::spawn(async move { stream.next().await });
-    let worker_thread = worker.recv_timeout(Duration::from_secs(5))?;
+    let worker_thread =
+        tokio::task::spawn_blocking(move || worker.recv_timeout(Duration::from_secs(5))).await??;
     assert_ne!(ui_thread, worker_thread);
     let now = gui.app.now + Duration::from_secs(1);
     gui.send(Message::Tick(now));
@@ -1004,7 +1040,7 @@ async fn quit_flushes_coalesced_newer_edits_before_exit() -> TestResult {
     assert!(matches!(exit.next().await, Some(Action::Exit)));
     let mut reopened = mykeepass_core::VaultService::new();
     reopened.open_file(
-        gui.path("vault.kdbx"),
+        gui.private_path(),
         mykeepass_core::MasterCredentials::from_password(PASSWORD),
     )?;
     assert!(
@@ -1170,7 +1206,7 @@ async fn keychain_status_result_from_an_old_session_cannot_populate_settings() -
         verification_calls: 0.into(),
         fail_reads: false.into(),
     });
-    let key = format!("quick_unlock:v1:{}", gui.path("vault.kdbx").display());
+    let key = format!("quick_unlock:v1:{}", gui.private_path().display());
     backend.set_secret(&key, &[0])?;
     gui.app.biometric_gate = backend.clone();
     gui.app.secret_store = backend.clone();
@@ -1814,7 +1850,7 @@ impl EnrollmentControl {
             fail_write: false.into(),
             fail_delete: false.into(),
         });
-        let key = format!("quick_unlock:v1:{}", gui.path("vault.kdbx").display());
+        let key = format!("quick_unlock:v1:{}", gui.private_path().display());
         if enrolled {
             backend
                 .inner
@@ -1916,8 +1952,7 @@ async fn admitted_enrollment_write_finishes_before_lock_and_uses_captured_creden
         control.backend.clone(),
         control.backend.clone(),
     );
-    let credentials =
-        manager.unseal(&gui.path("vault.kdbx").display().to_string(), "test unseal")?;
+    let credentials = manager.unseal(&gui.private_path().display().to_string(), "test unseal")?;
     assert_eq!(
         credentials
             .password
@@ -2671,7 +2706,7 @@ async fn quit_waits_for_admitted_mutation_and_its_autosave() -> TestResult {
     assert!(matches!(exit.next().await, Some(Action::Exit)));
     let mut reopened = mykeepass_core::VaultService::new();
     reopened.open_file(
-        gui.path("vault.kdbx"),
+        gui.private_path(),
         mykeepass_core::MasterCredentials::from_password(PASSWORD),
     )?;
     assert!(
@@ -2749,23 +2784,24 @@ fn settings_sections_preserve_edits_and_hide_advanced_options() -> TestResult {
     gui.create("Personal Vault")?;
     gui.click("Settings")?;
     gui.fill(ids::SETTINGS_AUTO_LOCK, "7")?;
-    gui.click("Sync")?;
+    gui.click("Storage")?;
+    gui.send(Message::StorageKind(true));
     gui.fill(ids::SETTINGS_BASE_URL, "https://cloud.example.com/dav/")?;
     assert!(
         gui.simulator((1240.0, 780.0))
-            .find("Upload Strategy")
+            .find("Upload strategy")
             .is_err()
     );
-    gui.click("Advanced options")?;
-    gui.visible("Upload Strategy")?;
+    gui.send(Message::SettingsToggleAdvanced);
+    gui.contains("Upload strategy")?;
     gui.click("General")?;
     assert_eq!(gui.app.settings_modal.auto_lock_minutes_input, "7");
-    gui.click("Sync")?;
+    gui.click("Storage")?;
     assert_eq!(
         gui.app.settings_modal.base_url,
         "https://cloud.example.com/dav/"
     );
-    gui.visible("Upload Strategy")?;
+    gui.contains("Upload strategy")?;
     gui.click("Cancel")?;
     gui.click("Settings")?;
     assert!(!gui.app.settings_modal.sync_tab);
@@ -2816,7 +2852,7 @@ fn capture_ui_polish() -> TestResult {
         drop(sim);
         gui.click("Settings")?;
         gui.screenshot(output, &format!("{name}-general.png"))?;
-        gui.click("Sync")?;
+        gui.click("Storage")?;
         gui.screenshot(output, &format!("{name}-sync.png"))?;
         gui.click("Advanced options")?;
         gui.screenshot(output, &format!("{name}-advanced.png"))?;
@@ -2859,5 +2895,325 @@ fn long_custom_urls_wrap_within_the_inspector_at_supported_widths() -> TestResul
         .and_then(|s| s.selected_entry.as_ref())
         .ok_or("missing entry")?;
     assert_eq!(detail.custom_fields[0].value.expose_secret(), &url);
+    Ok(())
+}
+
+#[test]
+fn managed_vault_offline_restart_recovery_and_removal_warning() -> TestResult {
+    let mut gui = Gui::with_config(AppConfig::default())?;
+    gui.visible("Your vaults")?;
+    gui.create("Offline vault")?;
+    let private = gui.private_path();
+    let target = gui.path("vault.kdbx");
+    assert_ne!(private, target);
+    gui.add_entry("Offline edit", "owner")?;
+    let encrypted = fs::read(&private)?;
+    let id = gui
+        .app
+        .managed
+        .active
+        .as_ref()
+        .ok_or("no registration")?
+        .record
+        .id
+        .clone();
+    gui.send(Message::LockVault);
+    fs::remove_file(&target)?;
+    gui.restart();
+    gui.send(Message::SelectManaged(id.clone()));
+    gui.unlock(PASSWORD)?;
+    assert_eq!(gui.entry_titles()?, ["Offline edit"]);
+    gui.send(Message::LockVault);
+    fs::write(&target, &encrypted)?;
+    fs::remove_file(&private)?;
+    gui.restart();
+    gui.send(Message::SelectManaged(id.clone()));
+    gui.send(Message::MasterPasswordChanged("wrong password".into()));
+    gui.send(Message::RecoverPrivateCopy);
+    assert!(!gui.app.is_unlocked());
+    assert!(
+        !private.exists(),
+        "failed validation must not promote staging"
+    );
+    gui.send(Message::MasterPasswordChanged(PASSWORD.into()));
+    gui.send(Message::RecoverPrivateCopy);
+    assert!(gui.app.is_unlocked(), "{:?}", gui.app.unlock.error);
+    assert_eq!(gui.private_path(), private);
+    gui.add_entry("Pending removal", "owner")?;
+    gui.send(Message::LockVault);
+    gui.send(Message::VaultChooser);
+    gui.send(Message::RemoveManaged(id));
+    gui.contains("Unsynced changes will be deleted from this device. They may be the only copy.")?;
+    assert!(private.exists());
+    gui.send(Message::ConfirmRemoveManaged);
+    assert!(!private.exists());
+    assert_eq!(fs::read(target)?, encrypted);
+    Ok(())
+}
+
+#[test]
+fn managed_create_collision_and_change_storage_merges_before_switching() -> TestResult {
+    use mykeepass_core::managed::StorageBinding;
+    use mykeepass_core::{MasterCredentials, VaultService};
+    let mut gui = Gui::new()?;
+    gui.create("Storage changes")?;
+    gui.add_entry("Private edit", "owner")?;
+    let original = gui.path("vault.kdbx");
+    let original_bytes = fs::read(&original)?;
+    let destination = gui.path("destination.kdbx");
+    let mut external = VaultService::new();
+    external.open_file(
+        gui.private_path(),
+        MasterCredentials::from_password(PASSWORD),
+    )?;
+    let root = external.database()?.root.uuid;
+    let mut entry = mykeepass_kdbx::Entry::new();
+    entry.set_plain_field(mykeepass_kdbx::FIELD_TITLE, "Destination edit");
+    external.add_entry(root, entry)?;
+    external.save_as(&destination)?;
+    gui.send(Message::OpenSettings);
+    gui.send(Message::SettingsSelectSync(true));
+    gui.send(Message::StoragePathChanged(
+        destination.display().to_string(),
+    ));
+    gui.send(Message::ChangeStorage);
+    assert!(
+        matches!(&gui.app.managed.active.as_ref().ok_or("missing active")?.record.storage, StorageBinding::LocalFile(path) if path == &destination)
+    );
+    assert_eq!(fs::read(&original)?, original_bytes);
+    assert_eq!(gui.app.vault.try_lock()?.database()?.root.entries.len(), 2);
+    gui.send(Message::OpenSettings);
+    gui.send(Message::SettingsSelectSync(true));
+    let bad = gui.path("bad.kdbx");
+    fs::write(&bad, b"corrupt destination")?;
+    gui.send(Message::StoragePathChanged(bad.display().to_string()));
+    gui.send(Message::ChangeStorage);
+    assert!(
+        matches!(&gui.app.managed.active.as_ref().ok_or("missing active")?.record.storage, StorageBinding::LocalFile(path) if path == &destination)
+    );
+    assert_eq!(fs::read(bad)?, b"corrupt destination");
+    gui.send(Message::LockVault);
+    gui.send(Message::VaultChooser);
+    let registrations = gui.app.managed.entries.len();
+    gui.send(Message::SetUnlockMode(mykeepass_app::UnlockMode::Create));
+    gui.send(Message::UnlockVaultPathChanged(
+        destination.display().to_string(),
+    ));
+    gui.send(Message::MasterPasswordChanged(PASSWORD.into()));
+    gui.send(Message::ConfirmPasswordChanged(PASSWORD.into()));
+    gui.send(Message::SubmitUnlockOrCreate);
+    assert!(!gui.app.is_unlocked());
+    assert!(
+        gui.app
+            .unlock
+            .error
+            .as_ref()
+            .is_some_and(|e| e.contains("already exists"))
+    );
+    gui.send(Message::VaultChooser);
+    assert_eq!(gui.app.managed.entries.len(), registrations);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)]
+async fn managed_webdav_create_open_auth_failure_and_offline_return() -> TestResult {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/dav/", listener.local_addr()?);
+    let mut gui = Gui::new()?;
+    gui.send(Message::SetUnlockMode(mykeepass_app::UnlockMode::Create));
+    gui.send(Message::StorageKind(true));
+    gui.send(Message::SettingsBaseUrlChanged(url.clone()));
+    gui.send(Message::SettingsAuthKindChanged(WebDavAuthKind::None));
+    gui.send(Message::MasterPasswordChanged(PASSWORD.into()));
+    gui.send(Message::ConfirmPasswordChanged(PASSWORD.into()));
+    let opening = gui.app.update(Message::SubmitUnlockOrCreate);
+    let (messages, ()) = tokio::try_join!(all_outputs(opening), async {
+        let mut request = DavRequest::accept(&listener).await?;
+        assert!(request.line.starts_with("PROPFIND"));
+        request.reply("404 Not Found", "").await
+    })?;
+    for message in messages {
+        gui.send(message);
+    }
+    assert!(gui.app.is_unlocked(), "{:?}", gui.app.unlock.error);
+    let active = gui.app.managed.active.as_ref().ok_or("no active vault")?;
+    assert!(active.store.pending(&active.record)?);
+    let bytes = fs::read(gui.private_path())?;
+    gui.send(Message::LockVault);
+    gui.send(Message::VaultChooser);
+    gui.send(Message::SetUnlockMode(mykeepass_app::UnlockMode::Unlock));
+    gui.send(Message::StorageKind(true));
+    gui.send(Message::SettingsBaseUrlChanged(url));
+    gui.send(Message::SettingsAuthKindChanged(WebDavAuthKind::None));
+    gui.send(Message::MasterPasswordChanged(PASSWORD.into()));
+    let opening = gui.app.update(Message::SubmitUnlockOrCreate);
+    let (messages, ()) = tokio::try_join!(all_outputs(opening), async {
+        let mut request = DavRequest::accept(&listener).await?;
+        assert!(request.line.starts_with("GET"));
+        request.reply("401 Unauthorized", "").await
+    })?;
+    for message in messages {
+        gui.send(message);
+    }
+    assert!(!gui.app.is_unlocked());
+    let opening = gui.app.update(Message::SubmitUnlockOrCreate);
+    let (messages, ()) = tokio::try_join!(all_outputs(opening), async {
+        let mut request = DavRequest::accept(&listener).await?;
+        request
+            .reply_body("200 OK", "ETag: \"v1\"\r\n", &bytes)
+            .await
+    })?;
+    for message in messages {
+        gui.send(message);
+    }
+    assert!(gui.app.is_unlocked(), "{:?}", gui.app.unlock.error);
+    let id = gui
+        .app
+        .managed
+        .active
+        .as_ref()
+        .ok_or("no active vault")?
+        .record
+        .id
+        .clone();
+    gui.send(Message::LockVault);
+    drop(listener);
+    gui.restart();
+    gui.send(Message::SelectManaged(id.clone()));
+    gui.unlock(PASSWORD)?;
+    gui.send(Message::LockVault);
+    let private = gui.private_path();
+    fs::remove_file(&private)?;
+    gui.restart();
+    gui.send(Message::SelectManaged(id));
+    let recovery = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let repaired_url = format!("http://{}/repaired/", recovery.local_addr()?);
+    gui.send(Message::SettingsBaseUrlChanged(repaired_url.clone()));
+    gui.send(Message::SettingsAuthKindChanged(WebDavAuthKind::Basic));
+    gui.send(Message::SettingsUsernameChanged("test-user".into()));
+    gui.send(Message::SettingsSecretChanged(
+        "test-only-repaired-access".into(),
+    ));
+    gui.send(Message::MasterPasswordChanged(PASSWORD.into()));
+    let recovering = gui.app.update(Message::RecoverPrivateCopy);
+    let (messages, ()) = tokio::try_join!(all_outputs(recovering), async {
+        let mut request = DavRequest::accept(&recovery).await?;
+        assert!(request.line.starts_with("GET /repaired/"));
+        request
+            .reply_body("200 OK", "ETag: \"recovered\"\r\n", &bytes)
+            .await
+    })?;
+    for message in messages {
+        gui.send(message);
+    }
+    assert!(gui.app.is_unlocked(), "{:?}", gui.app.unlock.error);
+    assert!(gui.app.settings_modal.secret_input.is_empty());
+    assert!(private.is_file());
+    assert!(
+        matches!(&gui.app.managed.active.as_ref().ok_or("no active vault")?.record.storage,
+        mykeepass_core::managed::StorageBinding::WebDav { base_url, .. } if base_url == &repaired_url)
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn managed_lock_cancels_unreachable_storage_change_without_waiting_for_network() -> TestResult
+{
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let mut gui = Gui::new()?;
+    gui.create("Cancellation")?;
+    gui.send(Message::OpenSettings);
+    gui.send(Message::StorageKind(true));
+    gui.send(Message::SettingsBaseUrlChanged(format!(
+        "http://{}/dav/",
+        listener.local_addr()?
+    )));
+    gui.send(Message::SettingsAuthKindChanged(WebDavAuthKind::None));
+    let original = gui
+        .app
+        .managed
+        .active
+        .as_ref()
+        .ok_or("no managed context")?
+        .record
+        .storage
+        .clone();
+    let changing = gui.app.update(Message::ChangeStorage);
+    let running =
+        tokio::spawn(async move { all_outputs(changing).await.map_err(|e| e.to_string()) });
+    let request = DavRequest::accept(&listener).await?;
+    // Hold the provider response indefinitely; lock must cancel transport.
+    let locking = gui.app.update(Message::LockVault);
+    let messages = tokio::time::timeout(Duration::from_secs(2), all_outputs(locking)).await??;
+    for message in messages {
+        gui.send(message);
+    }
+    assert!(!gui.app.is_unlocked());
+    for message in tokio::time::timeout(Duration::from_secs(2), running).await??? {
+        gui.send(message);
+    }
+    assert_eq!(
+        gui.app
+            .managed
+            .active
+            .as_ref()
+            .ok_or("no managed context")?
+            .record
+            .storage,
+        original
+    );
+    drop(request);
+    Ok(())
+}
+
+#[test]
+#[ignore = "writes isolated managed storage screenshots to MYKEEPASS_SCREENSHOT_DIR"]
+fn capture_managed_storage() -> TestResult {
+    use mykeepass_core::managed::StorageBinding;
+    let output = std::env::var_os("MYKEEPASS_SCREENSHOT_DIR").ok_or("set screenshot directory")?;
+    let output = Path::new(&output);
+    let mut gui = Gui::with_config(AppConfig::default())?;
+    gui.screenshot(output, "managed-welcome.png")?;
+    gui.send(Message::SetUnlockMode(mykeepass_app::UnlockMode::Create));
+    gui.send(Message::UnlockVaultPathChanged(
+        "Documents/Personal.kdbx".into(),
+    ));
+    gui.screenshot(output, "managed-create-local.png")?;
+    gui.send(Message::ContinueStorage);
+    gui.screenshot(output, "managed-create-credentials.png")?;
+    gui.send(Message::BackToStorage);
+    gui.send(Message::StorageKind(true));
+    gui.send(Message::SettingsBaseUrlChanged(
+        "https://cloud.example.com/dav/".into(),
+    ));
+    gui.screenshot(output, "managed-create-webdav.png")?;
+    gui.send(Message::VaultChooser);
+    gui.create("Personal vault")?;
+    gui.add_entry("Email", "alex@example.com")?;
+    gui.add_entry("Cloud Storage", "alex@example.com")?;
+    gui.add_entry("Travel", "alex")?;
+    gui.send(Message::StartEditEntry);
+    gui.send(Message::DraftPasswordChanged(
+        "synthetic-demo-password-42".into(),
+    ));
+    gui.send(Message::SaveEntryDraft);
+    if let Some(active) = &mut gui.app.managed.active {
+        active.record.storage = StorageBinding::LocalFile(PathBuf::from("Documents/Personal.kdbx"));
+    }
+    gui.app.config.theme = ThemePreference::Light;
+    gui.screenshot(output, "managed-workspace.png")?;
+    gui.send(Message::OpenSettings);
+    gui.send(Message::SettingsSelectSync(true));
+    gui.screenshot(output, "managed-storage-local.png")?;
+    gui.send(Message::StorageKind(true));
+    gui.send(Message::SettingsBaseUrlChanged(
+        "https://cloud.example.com/dav/".into(),
+    ));
+    gui.screenshot(output, "managed-storage-webdav.png")?;
+    gui.send(Message::CloseModal);
+    gui.send(Message::LockVault);
+    gui.send(Message::VaultChooser);
+    gui.screenshot(output, "managed-vault-chooser.png")?;
     Ok(())
 }

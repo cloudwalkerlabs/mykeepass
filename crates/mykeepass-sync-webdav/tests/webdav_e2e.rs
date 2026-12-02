@@ -479,10 +479,10 @@ async fn dispatch_dav(
             if overwrite_f && files.contains_key(&dest_path) {
                 return ("412 Precondition Failed".into(), Vec::new(), Vec::new());
             }
-            if let Some(if_match) = headers.get("if-match") {
-                match files.get(&dest_path) {
-                    Some(existing) if existing.etag == if_match.trim() => {}
-                    _ => return ("412 Precondition Failed".into(), Vec::new(), Vec::new()),
+            if let Some(condition) = headers.get("if") {
+                let expected = files.get(&dest_path).map(|file| format!("[{}]", file.etag));
+                if !expected.is_some_and(|etag| condition.contains(&etag)) {
+                    return ("412 Precondition Failed".into(), Vec::new(), Vec::new());
                 }
             }
             let Some(src) = files.remove(path) else {
@@ -814,6 +814,7 @@ async fn e2e_digest_auth_offline_queue_recovery_and_master_key_mismatch()
     let vault = Arc::new(Mutex::new(svc));
 
     let cfg = SyncConfig {
+        managed: None,
         remote_path: "digest.kdbx".into(),
         debounce_duration: Duration::from_millis(50),
         poll_interval: Duration::from_secs(60),
@@ -984,5 +985,209 @@ async fn e2e_https_custom_root_ca_pinning() -> Result<(), Box<dyn std::error::Er
     assert_eq!(downloaded.metadata.etag, uploaded.etag);
 
     server_task.abort();
+    Ok(())
+}
+
+/// The exact same merge, durability, and conditional-publication cases run
+/// against ordinary local storage and the real loopback WebDAV adapter.
+#[allow(clippy::too_many_lines)]
+async fn storage_provider_conformance(
+    provider: &dyn RemoteStorage,
+    target: &str,
+    private: &std::path::Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use mykeepass_sync::UploadCondition;
+    let mut local = VaultService::new();
+    local.create_with_config(
+        "Conformance",
+        DatabaseConfig::fast_test_v4_1(),
+        MasterCredentials::from_password("conformance"),
+    );
+    let root = local.database()?.root.uuid;
+    let mut common = Entry::new();
+    common.set_protected_field(FIELD_PASSWORD, SecretString::from("base"));
+    let common_id = local.add_entry(root, common)?;
+    let mut deleted = Entry::new();
+    deleted.times = mykeepass_kdbx::Times::now_at(Utc::now() - chrono::Duration::hours(1));
+    let deleted_id = local.add_entry(root, deleted)?;
+    local.save_as(private)?;
+    let base = std::fs::read(private)?;
+    assert!(provider.stat(target).await?.is_none());
+    let initial = provider
+        .upload_atomic(target, base.clone(), UploadCondition::IfNoneMatchAny)
+        .await?;
+    assert!(matches!(
+        provider
+            .upload_atomic(target, base.clone(), UploadCondition::IfNoneMatchAny)
+            .await,
+        Err(SyncError::Conflict)
+    ));
+    let mut external = VaultService::new();
+    external.open_bytes(&base, MasterCredentials::from_password("conformance"))?;
+    external.update_entry(common_id, |entry| {
+        entry.set_protected_field(FIELD_PASSWORD, SecretString::from("external-version"));
+    })?;
+    let mut entry = Entry::new();
+    entry.set_plain_field(FIELD_TITLE, "External");
+    let external_id = external.add_entry(root, entry)?;
+    external.attach_file(
+        external_id,
+        "external.bin",
+        b"external attachment".to_vec(),
+        true,
+    )?;
+    provider
+        .upload_atomic(
+            target,
+            external.export_bytes()?,
+            UploadCondition::IfMatch(initial.etag.ok_or("missing revision")?),
+        )
+        .await?;
+    local.update_entry(common_id, |entry| {
+        entry.set_protected_field(FIELD_PASSWORD, SecretString::from("offline-version"));
+    })?;
+    local.delete_entry(deleted_id, true)?;
+    let mut entry = Entry::new();
+    entry.set_plain_field(FIELD_TITLE, "Offline");
+    let offline_id = local.add_entry(root, entry)?;
+    local.attach_file(
+        offline_id,
+        "offline.bin",
+        b"offline attachment".to_vec(),
+        false,
+    )?;
+    let vault = Arc::new(Mutex::new(local));
+    let mut session = SyncSessionState {
+        target_registered: true,
+        ..SyncSessionState::default()
+    };
+    let backup: Arc<dyn BackupStore> = Arc::new(LocalBackupStore::with_default_retention(
+        private.with_extension("backups"),
+    ));
+    sync_once(
+        &vault,
+        provider,
+        target,
+        &mut session,
+        Some(backup),
+        SyncCycleOptions::default(),
+    )
+    .await?;
+    let blob = provider.download(target).await?;
+    external.open_bytes(&blob.bytes, MasterCredentials::from_password("conformance"))?;
+    assert!(external.database()?.find_entry(deleted_id).is_none());
+    assert!(
+        external
+            .database()?
+            .deleted_objects
+            .iter()
+            .any(|object| object.uuid == deleted_id)
+    );
+    assert_eq!(
+        external
+            .read_attachment(external_id, "external.bin")?
+            .data
+            .as_slice(),
+        b"external attachment"
+    );
+    assert_eq!(
+        external
+            .read_attachment(offline_id, "offline.bin")?
+            .data
+            .as_slice(),
+        b"offline attachment"
+    );
+    let common = external
+        .database()?
+        .find_entry(common_id)
+        .ok_or("lost shared entry")?;
+    let passwords: Vec<_> = std::iter::once(common)
+        .chain(common.history.iter())
+        .filter_map(Entry::password)
+        .collect();
+    assert!(passwords.contains(&"external-version"));
+    assert!(passwords.contains(&"offline-version"));
+    let bytes = std::fs::read(private)?;
+    let mut reopened = VaultService::new();
+    reopened.open_file(private, MasterCredentials::from_password("conformance"))?;
+    assert!(reopened.database()?.find_entry(external_id).is_some());
+    let condition = UploadCondition::IfMatch(blob.metadata.etag.ok_or("missing revision")?);
+    let (first, second) = tokio::join!(
+        provider.upload_atomic(target, blob.bytes.clone(), condition.clone()),
+        provider.upload_atomic(target, blob.bytes, condition)
+    );
+    assert_eq!(usize::from(first.is_ok()) + usize::from(second.is_ok()), 1);
+    let meta = provider.stat(target).await?.ok_or("missing storage")?;
+    let mut wrong_key = VaultService::new();
+    wrong_key.create_with_config(
+        "Different key",
+        DatabaseConfig::fast_test_v4_1(),
+        MasterCredentials::from_password("different"),
+    );
+    let wrong_meta = provider
+        .upload_atomic(
+            target,
+            wrong_key.export_bytes()?,
+            UploadCondition::IfMatch(meta.etag.ok_or("no revision")?),
+        )
+        .await?;
+    assert!(matches!(
+        sync_once(
+            &vault,
+            provider,
+            target,
+            &mut session,
+            None,
+            SyncCycleOptions::default()
+        )
+        .await,
+        Err(SyncError::MasterKeyMismatch)
+    ));
+    assert_eq!(std::fs::read(private)?, bytes);
+    provider
+        .upload_atomic(
+            target,
+            b"corrupt storage".to_vec(),
+            UploadCondition::IfMatch(wrong_meta.etag.ok_or("no revision")?),
+        )
+        .await?;
+    assert!(
+        sync_once(
+            &vault,
+            provider,
+            target,
+            &mut session,
+            None,
+            SyncCycleOptions::default()
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(std::fs::read(private)?, bytes);
+    assert_eq!(provider.download(target).await?.bytes, b"corrupt storage");
+    Ok(())
+}
+
+#[tokio::test]
+async fn local_and_webdav_share_storage_provider_conformance()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = temp_dir("provider-conformance");
+    std::fs::create_dir_all(&directory)?;
+    let local = mykeepass_sync::local::LocalFileStorage::coordinated();
+    Box::pin(storage_provider_conformance(
+        &local,
+        &directory.join("external.kdbx").display().to_string(),
+        &directory.join("private-local.kdbx"),
+    ))
+    .await?;
+    let server = TestDavServer::start(ServerAuth::None).await?;
+    let webdav = WebDavClient::new(WebDavConfig::new(server.base_url()))?;
+    Box::pin(storage_provider_conformance(
+        &webdav,
+        "conformance.kdbx",
+        &directory.join("private-webdav.kdbx"),
+    ))
+    .await?;
+    std::fs::remove_dir_all(directory)?;
     Ok(())
 }

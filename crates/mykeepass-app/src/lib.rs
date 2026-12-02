@@ -6,6 +6,7 @@
 pub mod cli;
 mod clipboard_state;
 mod file_job;
+mod managed_job;
 mod mutation_job;
 mod projection_job;
 pub use mutation_job::MutationReceipt;

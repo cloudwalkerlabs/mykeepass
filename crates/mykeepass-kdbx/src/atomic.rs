@@ -64,11 +64,14 @@ fn create_unique_sibling_temp(parent: &Path, base_name: &str) -> std::io::Result
         rng.fill_bytes(&mut suffix_bytes);
         let suffix = hex::encode(suffix_bytes);
         let candidate = parent.join(format!(".{base_name}.{suffix}.tmp"));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
         {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&candidate) {
             Ok(file) => return Ok((file, candidate)),
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(err) => return Err(err),

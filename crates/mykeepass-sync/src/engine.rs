@@ -8,7 +8,7 @@ use mykeepass_core::{BackupStore, VaultError, VaultService, VaultWorker};
 use mykeepass_kdbx::{Database, FormatVersion, KdbxError};
 use mykeepass_merge::{MergeOptions, MergeReport, MergeResult, merge_databases_with_options};
 use tokio::sync::Mutex;
-use tracing::{debug, info, warn};
+use tracing::warn;
 
 use crate::{RemoteMetadata, RemoteStorage, SyncError, UploadCondition};
 
@@ -53,6 +53,8 @@ pub struct SyncSessionState {
     pub last_synced_at: Option<DateTime<Utc>>,
     /// Set when local edits were queued while offline or during an in-flight upload.
     pub pending_upload: bool,
+    /// Registered targets may never be silently recreated.
+    pub target_registered: bool,
 }
 
 impl SyncSessionState {
@@ -105,70 +107,33 @@ pub async fn sync_once(
         ));
     }
 
-    // Step 1: Unlocked check & local revision snapshot (short lock, no await).
-    let (local_rev, local_dirty) = {
-        let guard = vault.lock().await;
+    // Persist accepted edits before any provider I/O. A failed/ambiguous cycle
+    // remains pending and is recovered by fetching and merging on the next run.
+    vault_job(vault, |guard| {
         if !guard.is_unlocked() {
             return Err(SyncError::VaultLocked);
         }
-        let rev = guard.revision().ok_or(SyncError::VaultLocked)?;
-        (rev, guard.is_dirty())
-    };
-
-    let local_changed = local_dirty
-        || session.pending_upload
-        || session.last_synced_local_revision != Some(local_rev);
-
-    // Step 2: Lightweight metadata check via `stat`.
-    let remote_meta = storage.stat(remote_path).await?;
-
-    match remote_meta {
-        None => {
-            // Remote does not exist yet -> attempt conditional initial upload (`If-None-Match: *`).
-            match try_initial_upload(vault, storage, remote_path, session).await {
-                Ok(outcome) => return Ok(outcome),
-                Err(SyncError::Conflict) => {
-                    info!(
-                        path = remote_path,
-                        "remote vault appeared concurrently during initial upload; entering merge loop"
-                    );
-                }
-                Err(err) => return Err(err),
+        if guard.is_dirty() && guard.path().is_some() {
+            if guard.format_version()? == FormatVersion::V3_1 {
+                guard.upgrade_to_v4_1()?;
             }
+            guard.save()?;
         }
-        Some(meta) => {
-            let remote_unchanged = session.last_synced_etag.is_some()
-                && meta.etag.is_some()
-                && session.last_synced_etag == meta.etag;
-
-            if remote_unchanged && !local_changed {
-                debug!(path = remote_path, "vault already up to date");
-                session.last_synced_at = Some(Utc::now());
-                return Ok(SyncOutcome {
-                    action: SyncAction::UpToDate,
-                    format: mykeepass_merge::merged_format_version(),
-                    merge_report: MergeReport::default(),
-                    remote: meta,
-                    retries: 0,
-                });
+        Ok(())
+    })
+    .await?;
+    session.pending_upload = true;
+    if storage.stat(remote_path).await?.is_none() {
+        if session.target_registered || session.last_synced_etag.is_some() {
+            return Err(SyncError::NotFound(remote_path.to_owned()));
+        }
+        match try_initial_upload(vault, storage, remote_path, session).await {
+            Ok(outcome) => {
+                session.target_registered = true;
+                return Ok(outcome);
             }
-
-            if remote_unchanged
-                && local_changed
-                && let Some(etag) = meta.etag.clone()
-            {
-                // Fast-path: only local changed and ETag still matches -> conditional PUT directly.
-                match try_direct_local_upload(vault, storage, remote_path, etag, session).await {
-                    Ok(outcome) => return Ok(outcome),
-                    Err(SyncError::Conflict) => {
-                        info!(
-                            path = remote_path,
-                            "HTTP 412 on direct local upload; entering re-fetch and re-merge loop"
-                        );
-                    }
-                    Err(err) => return Err(err),
-                }
-            }
+            Err(SyncError::Conflict) => {}
+            Err(error) => return Err(error),
         }
     }
 
@@ -190,7 +155,14 @@ async fn try_initial_upload(
             guard.upgrade_to_v4_1()?;
         }
         let rev = guard.revision().ok_or(SyncError::VaultLocked)?;
-        let bytes = guard.export_bytes()?;
+        if guard.is_dirty() && guard.path().is_some() {
+            guard.save()?;
+        }
+        let bytes = if let Some(path) = guard.path() {
+            std::fs::read(path).map_err(VaultError::from)?
+        } else {
+            guard.export_bytes()?
+        };
         Ok((bytes, rev))
     })
     .await?;
@@ -218,69 +190,7 @@ async fn try_initial_upload(
     })
 }
 
-async fn try_direct_local_upload(
-    vault: &Arc<Mutex<VaultService>>,
-    storage: &dyn RemoteStorage,
-    remote_path: &str,
-    expected_etag: String,
-    session: &mut SyncSessionState,
-) -> Result<SyncOutcome, SyncError> {
-    let (bytes, exported_rev) = vault_job(vault, |guard| {
-        if !guard.is_unlocked() {
-            return Err(SyncError::VaultLocked);
-        }
-        if guard.format_version()? == FormatVersion::V3_1 {
-            guard.upgrade_to_v4_1()?;
-        }
-        let rev = guard.revision().ok_or(SyncError::VaultLocked)?;
-        let bytes = guard.export_bytes()?;
-        Ok((bytes, rev))
-    })
-    .await?;
-
-    let (bytes, upload_bytes) = compute(move || {
-        let copy = bytes.clone();
-        Ok((bytes, copy))
-    })
-    .await?;
-    let new_meta = storage
-        .upload_atomic(
-            remote_path,
-            upload_bytes,
-            UploadCondition::IfMatch(expected_etag),
-        )
-        .await?;
-
-    // If local vault has an on-disk path and was dirty, ensure local disk matches what we uploaded.
-    let (final_rev, still_pending) = vault_job(vault, move |guard| {
-        Ok(if guard.revision() == Some(exported_rev) {
-            if guard.is_dirty() && guard.path().is_some() {
-                let db = guard.database()?.clone();
-                let new_rev = guard.commit_merged_database(db, Some(&bytes), None)?;
-                (new_rev, false)
-            } else {
-                (exported_rev, false)
-            }
-        } else {
-            (guard.revision().unwrap_or(exported_rev), true)
-        })
-    })
-    .await?;
-
-    session.last_synced_etag.clone_from(&new_meta.etag);
-    session.last_synced_local_revision = Some(final_rev);
-    session.last_synced_at = Some(Utc::now());
-    session.pending_upload = still_pending;
-
-    Ok(SyncOutcome {
-        action: SyncAction::UploadedLocal,
-        format: mykeepass_merge::merged_format_version(),
-        merge_report: MergeReport::default(),
-        remote: new_meta,
-        retries: 0,
-    })
-}
-
+#[allow(clippy::too_many_lines)]
 async fn run_merge_retry_loop(
     vault: &Arc<Mutex<VaultService>>,
     storage: &dyn RemoteStorage,
@@ -289,20 +199,11 @@ async fn run_merge_retry_loop(
     backup_store: Option<Arc<dyn BackupStore>>,
     options: SyncCycleOptions,
 ) -> Result<SyncOutcome, SyncError> {
+    let mut cumulative = MergeReport::default();
     for attempt in 0..=options.max_conflict_retries {
         // 3a. Download remote blob (handle rare case where remote was deleted mid-sync).
         let blob = match storage.download(remote_path).await {
             Ok(blob) => blob,
-            Err(SyncError::NotFound(_)) => {
-                match try_initial_upload(vault, storage, remote_path, session).await {
-                    Ok(mut outcome) => {
-                        outcome.retries = attempt;
-                        return Ok(outcome);
-                    }
-                    Err(SyncError::Conflict) => continue,
-                    Err(err) => return Err(err),
-                }
-            }
             Err(err) => return Err(err),
         };
 
@@ -349,41 +250,49 @@ async fn run_merge_retry_loop(
 
         let condition = match blob.metadata.etag {
             Some(etag) => UploadCondition::IfMatch(etag),
-            None => UploadCondition::Unconditional,
+            None => {
+                return Err(SyncError::Capability(
+                    "storage did not provide a revision for conditional replacement".into(),
+                ));
+            }
         };
 
-        // Keep the local commit ciphertext copy off the executor as well.
+        // Commit the merged encrypted private state and backup before publication.
+        // A lost acknowledgement can never leave storage as the sole merged copy.
         let (upload_bytes, transport_bytes) = compute(move || {
-            let copy = upload_bytes.clone();
-            Ok((upload_bytes, copy))
+            let transport = upload_bytes.clone();
+            Ok((upload_bytes, transport))
         })
         .await?;
+        let committed = commit_before_publish(
+            vault,
+            final_merged_db,
+            upload_bytes,
+            snapshot_rev,
+            backup_store.clone(),
+        )
+        .await?;
+        let Some(committed_rev) = committed else {
+            continue;
+        };
+        accumulate_report(&mut cumulative, &final_report);
         // 3e. Conditional atomic upload with 412 conflict retry.
         match storage
             .upload_atomic(remote_path, transport_bytes, condition)
             .await
         {
             Ok(new_meta) => {
-                // Commit merged database locally with rolling pre-merge backup.
-                let (committed_rev, still_pending) = commit_after_upload(
-                    vault,
-                    final_merged_db,
-                    upload_bytes,
-                    snapshot_rev,
-                    backup_store.clone(),
-                    options.merge_options,
-                )
-                .await?;
-
+                let still_pending = vault.lock().await.revision() != Some(committed_rev);
                 session.last_synced_etag.clone_from(&new_meta.etag);
                 session.last_synced_local_revision = Some(committed_rev);
                 session.last_synced_at = Some(Utc::now());
                 session.pending_upload = still_pending;
+                session.target_registered = true;
 
                 return Ok(SyncOutcome {
                     action: SyncAction::MergedAndUploaded,
                     format: mykeepass_merge::merged_format_version(),
-                    merge_report: final_report,
+                    merge_report: cumulative,
                     remote: new_meta,
                     retries: attempt,
                 });
@@ -508,39 +417,34 @@ async fn commit_pull_only(
     }))
 }
 
-async fn commit_after_upload(
+async fn commit_before_publish(
     vault: &Arc<Mutex<VaultService>>,
-    uploaded_db: Database,
-    uploaded_bytes: Vec<u8>,
-    snapshot_rev: u64,
-    backup_store: Option<Arc<dyn BackupStore>>,
-    merge_options: MergeOptions,
-) -> Result<(u64, bool), SyncError> {
+    database: Database,
+    bytes: Vec<u8>,
+    expected_revision: u64,
+    backup: Option<Arc<dyn BackupStore>>,
+) -> Result<Option<u64>, SyncError> {
     vault_job(vault, move |guard| {
         if !guard.is_unlocked() {
-            // Vault was locked while upload finished; remote has our merged copy safely.
-            return Ok((snapshot_rev, false));
+            return Err(SyncError::VaultLocked);
         }
-
-        if guard.revision() == Some(snapshot_rev) {
-            let rev = guard.commit_merged_database(
-                uploaded_db,
-                Some(&uploaded_bytes),
-                backup_store.as_deref(),
-            )?;
-            Ok((rev, false))
-        } else {
-            // User edited local vault while upload was in flight! Merge those newest
-            // local edits on top of the uploaded state and mark pending_upload = true.
-            let latest_local = guard.database()?;
-            let re_merged =
-                merge_databases_with_options(latest_local, &uploaded_db, merge_options)?;
-            let rev =
-                guard.commit_merged_database(re_merged.database, None, backup_store.as_deref())?;
-            Ok((rev, true))
+        if guard.revision() != Some(expected_revision) {
+            return Ok(None);
         }
+        let revision = guard.commit_merged_database(database, Some(&bytes), backup.as_deref())?;
+        Ok(Some(revision))
     })
     .await
+}
+
+fn accumulate_report(total: &mut MergeReport, next: &MergeReport) {
+    total.entries_added += next.entries_added;
+    total.entries_updated += next.entries_updated;
+    total.entries_deleted += next.entries_deleted;
+    total.conflicts_preserved += next.conflicts_preserved;
+    total.groups_added += next.groups_added;
+    total.groups_updated += next.groups_updated;
+    total.groups_deleted += next.groups_deleted;
 }
 
 fn plan_merge(
@@ -665,15 +569,7 @@ mod worker_tests {
         };
         let shared = vault.clone();
         let committing = tokio::spawn(async move {
-            commit_after_upload(
-                &shared,
-                database,
-                Vec::new(),
-                revision,
-                Some(backup),
-                MergeOptions::default(),
-            )
-            .await
+            commit_before_publish(&shared, database, Vec::new(), revision, Some(backup)).await
         });
         let worker = tokio::time::timeout(Duration::from_secs(5), entered.recv())
             .await?
@@ -699,7 +595,8 @@ mod worker_tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn upload_commit_remerges_new_edits_and_does_not_reopen_locked_vault() -> TestResult {
+    async fn stale_prepublication_commit_preserves_new_edits_and_does_not_reopen_locked_vault()
+    -> TestResult {
         let vault = vault();
         let (uploaded, revision, root) = {
             let guard = vault.lock().await;
@@ -713,16 +610,9 @@ mod worker_tests {
         entry.set_plain_field(FIELD_TITLE, "Edit during upload");
         let uuid = entry.uuid;
         vault.lock().await.add_entry(root, entry)?;
-        let (_, pending) = commit_after_upload(
-            &vault,
-            uploaded.clone(),
-            Vec::new(),
-            revision,
-            None,
-            MergeOptions::default(),
-        )
-        .await?;
-        assert!(pending);
+        let committed =
+            commit_before_publish(&vault, uploaded.clone(), Vec::new(), revision, None).await?;
+        assert!(committed.is_none());
         assert!(vault.lock().await.database()?.find_entry(uuid).is_some());
         VaultWorker::new(vault.clone())
             .run(|vault| {
@@ -730,15 +620,10 @@ mod worker_tests {
                 Ok(())
             })
             .await?;
-        commit_after_upload(
-            &vault,
-            uploaded,
-            Vec::new(),
-            revision,
-            None,
-            MergeOptions::default(),
-        )
-        .await?;
+        assert!(matches!(
+            commit_before_publish(&vault, uploaded, Vec::new(), revision, None).await,
+            Err(SyncError::VaultLocked)
+        ));
         assert!(!vault.lock().await.is_unlocked());
         Ok(())
     }
@@ -764,15 +649,7 @@ mod worker_tests {
         let store = backup.clone();
         let db = database.clone();
         let committing = tokio::spawn(async move {
-            commit_after_upload(
-                &shared,
-                db,
-                Vec::new(),
-                revision,
-                Some(store),
-                MergeOptions::default(),
-            )
-            .await
+            commit_before_publish(&shared, db, Vec::new(), revision, Some(store)).await
         });
         tokio::time::timeout(Duration::from_secs(5), entered.recv())
             .await?
@@ -783,15 +660,7 @@ mod worker_tests {
         assert!(vault.lock().await.is_dirty());
         backup.fail.store(false, Ordering::SeqCst);
         release.send(())?;
-        commit_after_upload(
-            &vault,
-            database,
-            Vec::new(),
-            revision,
-            Some(backup),
-            MergeOptions::default(),
-        )
-        .await?;
+        commit_before_publish(&vault, database, Vec::new(), revision, Some(backup)).await?;
         assert!(vault.lock().await.is_unlocked());
         Ok(())
     }

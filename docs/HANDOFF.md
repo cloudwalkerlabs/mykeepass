@@ -6,6 +6,20 @@ hard invariants.
 
 ## Current status
 
+- **Managed vault storage S1–S3 implemented in Iced:**
+  [ADR 0009](adr/0009-private-working-copy-and-unified-storage-sync.md) now has
+  private encrypted working copies and a stable per-vault registry under local
+  app data, shared local-file/WebDAV fetch/merge/conditional publication, durable
+  pending acknowledgements, and managed startup/Storage settings. Returning
+  vaults unlock offline; missing private copies require explicit validated
+  recovery with local-path or WebDAV-access repair before unlock. Settings reconcile a destination before switching the binding and
+  removal preserves user storage while warning about unsynced private changes.
+  No legacy app-state migration is provided. KMP stays unchanged for this work.
+  Local-file replacement has the explicit advisory-coordination limitation
+  recorded in ADR 0009; noncooperating simultaneous external writes cannot be
+  given filesystem CAS guarantees. Native Linux/Windows qualification remains
+  with CI/release validation; local evidence is macOS arm64.
+
 - **Compose migration M3 implemented (Conditional GO into M4); Iced remains default:**
   [ADR 0007](adr/0007-compose-multiplatform-and-embedded-json-rpc.md) adopts
   shared Compose screens over an embedded Rust JSON-RPC service, and
@@ -120,6 +134,19 @@ hard invariants.
   remains in the build workflow. Headless tests inject the theme preference
   without calling macOS main-thread-only APIs.
 
+Storage verification includes a shared local/WebDAV conformance scenario for
+create collisions, concurrent revisions, conflict history, tombstones,
+attachments, persisted reopen, key mismatch, and corrupt storage. Iced tests
+cover first launch, provider onboarding, offline restart/unlock, staged recovery,
+change-storage, unsynced removal, and cancelling stalled transport on lock.
+Existing responsiveness regressions remain required. macOS arm64 validation
+passes formatting, strict workspace Clippy, workspace tests, dependency boundaries,
+audit (eight permitted warnings), license generation, Protocol v1, and the
+required JVM/Compose/desktop tests with JDK 21. The final Iced suite passes
+54 GUI regressions (three opt-in captures ignored). Capture actual tiny-skia
+previews with the ignored `capture_managed_storage` test and an isolated
+`MYKEEPASS_SCREENSHOT_DIR`; reviewed images live under `docs/screenshots/managed-*`.
+
 ## Desktop UI polish
 
 The default Iced shell uses warmer neutral surfaces, native sans-serif faces
@@ -226,7 +253,12 @@ Every PR must pass all of the following before merge:
 
 ## What to build next
 
-Start [M4 desktop feature parity](COMPOSE_MIGRATION.md#m4--reach-desktop-feature-parity)
+Managed storage S1–S3 is implemented in Iced. Preserve its shared provider
+conformance and private-state/lock/recovery regressions in follow-up work, and
+complete native Linux/Windows qualification through CI/release validation.
+KMP/Compose storage integration remains a separate task, not part of S1–S3.
+
+When resuming the separate Compose migration, start [M4 desktop feature parity](COMPOSE_MIGRATION.md#m4--reach-desktop-feature-parity)
 following M3's Conditional GO gate decision. Extend the frozen protocol contract
 first (before screen work) for M4 parity features (groups, entry CRUD/move,
 generators, attachments, history, WebDAV settings/sync, clipboard, biometrics,

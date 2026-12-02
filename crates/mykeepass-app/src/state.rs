@@ -24,7 +24,6 @@ use mykeepass_platform_desktop::{
     build_secret_store,
 };
 use mykeepass_sync::{RemoteStorage, SyncConfig, SyncHandle, SyncOrchestrator, SyncSnapshot};
-use mykeepass_sync_webdav::WebDavAuth;
 use secrecy::{ExposeSecret, SecretString};
 use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
@@ -39,6 +38,10 @@ use crate::settings_job::{
     PreparedClient, SettingsWorker, build_client, credential_present, resolve_auth,
 };
 use crate::startup_job::{NativeStartup, StartupState};
+
+#[path = "managed_ui.rs"]
+mod managed_ui;
+pub use managed_ui::{ManagedState, OnboardingStep, RegistryEntry};
 
 /// Injected runtime dependencies so tests can substitute hermetic mocks while
 /// production uses native desktop adapters.
@@ -546,6 +549,37 @@ impl SettingsModalState {
 /// Complete message enum driving all Iced UI events, async tasks, and subscriptions.
 #[derive(Debug, Clone)]
 pub enum Message {
+    /// Registry metadata loaded off-thread.
+    RegistryLoaded(u64, Result<Vec<RegistryEntry>, String>),
+    /// Edit the candidate local storage location.
+    StoragePathChanged(String),
+    /// Select a new local storage location.
+    BrowseStorage,
+    /// Local storage picker completion.
+    StoragePicked(u64, Option<PathBuf>),
+    /// Reconcile a candidate provider before changing the registration.
+    ChangeStorage,
+    /// Candidate publication and registration completed.
+    StorageChanged(u64, Result<mykeepass_sync::managed::ManagedSync, String>),
+    /// Choose a registered vault by stable identity.
+    SelectManaged(String),
+    /// Return to the vault chooser or cancel onboarding.
+    VaultChooser,
+    /// Choose WebDAV (true) or local file storage.
+    StorageKind(bool),
+    /// Continue from storage selection to credentials.
+    ContinueStorage,
+    /// Return to storage selection while preserving the draft.
+    BackToStorage,
+    /// Recover a missing private copy by fetching storage.
+    RecoverPrivateCopy,
+    /// Request registration removal, then explicitly confirm.
+    RemoveManaged(String),
+    /// Confirm removal of the private registration only.
+    ConfirmRemoveManaged,
+    /// Completion of private registration removal.
+    ManagedRemoved(Result<String, String>),
+
     /// Initial configuration worker completed.
     StartupConfigLoaded(u64, Result<AppConfig, String>),
     /// Retry a failed initial configuration load.
@@ -820,7 +854,7 @@ pub enum Message {
     /// Trigger an immediate manual WebDAV sync ("Sync Now").
     SyncNow,
     /// Result of an async manual sync call.
-    SyncNowCompleted(Result<String, String>),
+    SyncNowCompleted(u64, Result<String, String>),
 
     // --- Clipboard, timers, keyboard, tray ---
     /// Immediately clear the clipboard if it still holds our copied secret.
@@ -838,6 +872,10 @@ pub enum Message {
 /// Top-level Iced application state for `MyKeePass`.
 #[allow(clippy::struct_excessive_bools)]
 pub struct MyKeePassApp {
+    /// Managed registry and onboarding presentation state.
+    pub managed: ManagedState,
+    /// Scheduler injection for deterministic headless worker tests. Production enables this.
+    pub background_sync: bool,
     /// Resolved paths (`--data-dir` or standard OS directories).
     pub paths: AppPaths,
     /// Persisted non-secret application configuration.
@@ -986,6 +1024,8 @@ impl MyKeePassApp {
             Arc::clone(&deps.secret_store),
         );
         let mut app = Self {
+            managed: ManagedState::default(),
+            background_sync: true,
             settings_worker,
             startup: StartupState::default(),
             mutations: MutationJobs::default(),
@@ -1278,6 +1318,7 @@ impl MyKeePassApp {
             && !matches!(
                 message,
                 Message::StartupConfigLoaded(_, _)
+                    | Message::RegistryLoaded(_, _)
                     | Message::RetryStartup
                     | Message::NativeStartupReady(_)
                     | Message::SystemThemeLoaded(_)
@@ -1331,6 +1372,11 @@ impl MyKeePassApp {
                 message,
                 Message::OpenSettings
                     | Message::SettingsSave
+                    | Message::StorageKind(_)
+                    | Message::StoragePathChanged(_)
+                    | Message::BrowseStorage
+                    | Message::StoragePicked(_, _)
+                    | Message::ChangeStorage
                     | Message::CloseModal
                     | Message::SettingsToggleWebDav(_)
                     | Message::SettingsBaseUrlChanged(_)
@@ -1380,6 +1426,15 @@ impl MyKeePassApp {
             && matches!(
                 message,
                 Message::SetUnlockMode(_)
+                    | Message::StorageKind(_)
+                    | Message::ContinueStorage
+                    | Message::BackToStorage
+                    | Message::SelectManaged(_)
+                    | Message::SettingsBaseUrlChanged(_)
+                    | Message::SettingsRemotePathChanged(_)
+                    | Message::SettingsUsernameChanged(_)
+                    | Message::SettingsSecretChanged(_)
+                    | Message::SettingsAuthKindChanged(_)
                     | Message::UnlockVaultPathChanged(_)
                     | Message::SelectRecentVault(_)
                     | Message::BrowseVaultPath
@@ -1403,13 +1458,14 @@ impl MyKeePassApp {
             message,
             Message::Tick(_)
                 | Message::StartupConfigLoaded(_, _)
+                | Message::RegistryLoaded(_, _)
                 | Message::NativeStartupReady(_)
                 | Message::SystemThemeLoaded(_)
                 | Message::SettingsTestConnectionResult(_, _)
                 | Message::SettingsCredentialsLoaded(_, _)
                 | Message::SettingsSaved(_, _)
                 | Message::SyncClientPrepared(_, _)
-                | Message::SyncNowCompleted(_)
+                | Message::SyncNowCompleted(_, _)
                 | Message::VaultLockCompleted(_, _)
                 | Message::ClipboardCompleted(_, _)
                 | Message::ProjectionCompleted(_, _)
@@ -1429,6 +1485,108 @@ impl MyKeePassApp {
         }
 
         match message {
+            Message::RegistryLoaded(generation, result) => {
+                self.complete_registry(generation, result)
+            }
+            Message::StoragePathChanged(path) => {
+                self.managed.storage_path = path;
+                Task::none()
+            }
+            Message::BrowseStorage => {
+                let recovery = self.managed.selected.as_ref().is_some_and(|record| {
+                    self.managed
+                        .entries
+                        .iter()
+                        .any(|entry| entry.record.id == record.id && entry.missing)
+                });
+                if (!self.is_unlocked() || self.active_modal != Some(ActiveModal::Settings))
+                    && !recovery
+                {
+                    return Task::none();
+                }
+                let generation = self.settings_modal_generation;
+                Task::perform(
+                    async move {
+                        if recovery {
+                            DesktopFileDialog::pick_vault_open(None).await
+                        } else {
+                            DesktopFileDialog::pick_vault_save(None, "vault.kdbx").await
+                        }
+                    },
+                    move |path| Message::StoragePicked(generation, path),
+                )
+            }
+            Message::StoragePicked(generation, path) => {
+                let recovery = self.managed.selected.as_ref().is_some_and(|record| {
+                    self.managed
+                        .entries
+                        .iter()
+                        .any(|entry| entry.record.id == record.id && entry.missing)
+                });
+                if generation == self.settings_modal_generation
+                    && !self.unlock_pending()
+                    && ((self.active_modal == Some(ActiveModal::Settings) && self.is_unlocked())
+                        || recovery)
+                    && let Some(path) = path
+                {
+                    self.managed.storage_path = path.display().to_string();
+                }
+                Task::none()
+            }
+            Message::ChangeStorage => self.change_storage(),
+            Message::StorageChanged(generation, result) => {
+                self.complete_storage_change(generation, result)
+            }
+            Message::SelectManaged(id) => self.select_managed(&id),
+            Message::VaultChooser => self.show_vault_chooser(),
+            Message::ContinueStorage => {
+                if !self.unlock_pending() {
+                    if self.managed.webdav && self.settings_modal.base_url.trim().is_empty() {
+                        self.unlock.error = Some("Enter a WebDAV server URL".into());
+                    } else if !self.managed.webdav && self.unlock.vault_path_input.trim().is_empty()
+                    {
+                        self.unlock.error = Some("Choose a local storage file".into());
+                    } else {
+                        self.managed.step = OnboardingStep::Credentials;
+                        self.unlock.error = None;
+                    }
+                }
+                Task::none()
+            }
+            Message::BackToStorage => {
+                if !self.unlock_pending() {
+                    self.managed.step = OnboardingStep::Storage;
+                }
+                Task::none()
+            }
+            Message::StorageKind(webdav) => {
+                if !self.unlock_pending() {
+                    self.managed.webdav = webdav;
+                }
+                Task::none()
+            }
+            Message::RecoverPrivateCopy => {
+                self.managed.recover = true;
+                self.start_unlock(false)
+            }
+            Message::RemoveManaged(id) => {
+                if !self.unlock_pending() {
+                    self.managed.remove_confirmation = Some(id);
+                }
+                Task::none()
+            }
+            Message::ConfirmRemoveManaged => self.remove_managed(),
+            Message::ManagedRemoved(result) => {
+                self.managed.removing = None;
+                match result {
+                    Ok(id) => {
+                        self.managed.entries.retain(|entry| entry.record.id != id);
+                        self.managed.remove_confirmation = None;
+                    }
+                    Err(error) => self.unlock.error = Some(error),
+                }
+                Task::none()
+            }
             Message::StartupConfigLoaded(id, result) => {
                 if self.startup.active != Some(id) || self.quit_requested {
                     return Task::none();
@@ -1436,12 +1594,6 @@ impl MyKeePassApp {
                 self.startup.active = None;
                 match result {
                     Ok(config) => {
-                        if self.unlock.vault_path_input.is_empty() {
-                            self.unlock.vault_path_input = config
-                                .last_vault
-                                .as_ref()
-                                .map_or_default(|path| path.display().to_string());
-                        }
                         self.settings_worker = SettingsWorker::new(
                             config.clone(),
                             self.paths.config_file.clone(),
@@ -1450,8 +1602,8 @@ impl MyKeePassApp {
                         self.idle_tracker.set_timeout(config.auto_lock_duration());
                         self.settings_modal = SettingsModalState::from_config(&config, false);
                         self.config = config;
-                        self.startup.loaded = true;
                         self.startup.error = None;
+                        return self.load_registry();
                     }
                     Err(error) => self.startup.error = Some(error),
                 }
@@ -1480,10 +1632,19 @@ impl MyKeePassApp {
             Message::NativeStartupReady(result) => self.install_native_startup(result),
             // --- Unlock / Create ---
             Message::SetUnlockMode(mode) => {
+                if self.managed.removing.is_some() {
+                    return Task::none();
+                }
                 if self.unlock.mode != mode {
                     self.file_jobs.invalidate_keyfile();
                 }
                 self.unlock.mode = mode;
+                self.managed.step = OnboardingStep::Storage;
+                self.managed.step = OnboardingStep::Storage;
+                self.managed.selected = None;
+                self.managed.recover = false;
+                self.managed.webdav = false;
+                self.unlock.vault_path_input.clear();
                 self.unlock.error = None;
                 Task::none()
             }
@@ -2084,6 +2245,7 @@ impl MyKeePassApp {
                 self.quick_unlock_status.invalidate();
                 self.settings_modal =
                     SettingsModalState::from_config(&self.config, self.credential_present);
+                self.prepare_storage_form();
                 self.active_modal = Some(ActiveModal::Settings);
                 self.load_credential_presence()
             }
@@ -2178,7 +2340,8 @@ impl MyKeePassApp {
             Message::SettingsTestConnection => self.handle_test_webdav_connection(),
             Message::SettingsTestConnectionResult(generation, result) => {
                 if generation == self.settings_generation
-                    && self.active_modal == Some(ActiveModal::Settings)
+                    && (self.active_modal == Some(ActiveModal::Settings)
+                        || (!self.is_unlocked() && self.managed.webdav))
                 {
                     self.settings_modal.testing_connection = false;
                     self.settings_modal.test_result = Some(match result {
@@ -2202,7 +2365,13 @@ impl MyKeePassApp {
                 }
                 Task::none()
             }
-            Message::SettingsSave => self.handle_save_settings(),
+            Message::SettingsSave => {
+                if self.settings_modal.sync_tab && self.managed.active.is_some() {
+                    self.change_storage()
+                } else {
+                    self.handle_save_settings()
+                }
+            }
             Message::SettingsSaved(generation, result) => {
                 self.complete_settings_save(generation, result);
                 Task::none()
@@ -2220,7 +2389,10 @@ impl MyKeePassApp {
                 Task::none()
             }
             Message::SyncNow => self.handle_sync_now(),
-            Message::SyncNowCompleted(result) => {
+            Message::SyncNowCompleted(generation, result) => {
+                if generation != self.sync_generation || !self.is_unlocked() {
+                    return Task::none();
+                }
                 if !self.is_unlocked() {
                     return Task::none();
                 }
@@ -2261,8 +2433,13 @@ impl MyKeePassApp {
         self.unlock_operation.is_some()
     }
 
+    #[allow(clippy::too_many_lines)]
     fn start_unlock(&mut self, biometric: bool) -> Task<Message> {
-        if self.unlock_pending() || self.is_unlocked() || self.keyfile_pending() {
+        if self.managed.removing.is_some()
+            || self.unlock_pending()
+            || self.is_unlocked()
+            || self.keyfile_pending()
+        {
             return Task::none();
         }
         if self.vault_lock_pending {
@@ -2270,7 +2447,7 @@ impl MyKeePassApp {
             return Task::none();
         }
         let path = self.unlock.vault_path_input.trim();
-        if path.is_empty() {
+        if path.is_empty() && !self.managed.webdav && self.managed.selected.is_none() {
             self.unlock.error = Some("Please enter or browse for a .kdbx vault file path.".into());
             return Task::none();
         }
@@ -2304,27 +2481,75 @@ impl MyKeePassApp {
             };
             (name, config)
         });
-        let request = crate::vault_job::UnlockRequest {
-            path,
-            password,
-            keyfile,
-            create,
-            biometric: biometric.then(|| self.quick_unlock_manager()),
-            backup: Arc::clone(&self.backup_store) as Arc<dyn BackupStore>,
+        let mut storage_config = self.config_from_modal();
+        storage_config.webdav.enabled = self.managed.webdav;
+        if self.managed.selected.is_none() {
+            storage_config.webdav.credential_key = format!("webdav:{}", Uuid::new_v4());
+        }
+        let mut existing = self.managed.selected.clone();
+        if self.managed.recover
+            && let Some(record) = &mut existing
+        {
+            let candidate = match crate::managed_job::binding(
+                &storage_config,
+                self.managed.webdav,
+                PathBuf::from(self.managed.storage_path.trim()),
+            ) {
+                Ok(binding) => binding,
+                Err(error) => {
+                    self.unlock.error = Some(error);
+                    return Task::none();
+                }
+            };
+            if candidate != record.storage {
+                record.storage = candidate;
+                record.acknowledged_digest = None;
+                record.storage_revision = None;
+                record.last_success = None;
+            }
+        }
+        let storage = match existing.as_ref() {
+            Some(record) => record.storage.clone(),
+            None => match crate::managed_job::binding(
+                &storage_config,
+                self.managed.webdav,
+                path.clone(),
+            ) {
+                Ok(binding) => binding,
+                Err(error) => {
+                    self.unlock.error = Some(error);
+                    return Task::none();
+                }
+            },
+        };
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.managed.cancelled = Some(cancelled.clone());
+        let request = crate::managed_job::OpenManaged {
+            root: self.paths.managed_dir.clone(),
+            existing,
+            storage,
+            secrets: self.secret_store.clone(),
+            secret_input: SecretString::from(self.settings_modal.secret_input.as_str().to_owned()),
+            cancelled,
+            recover: self.managed.recover,
+            request: crate::vault_job::UnlockRequest {
+                path,
+                staged: None,
+                password,
+                keyfile,
+                create,
+                biometric: biometric.then(|| self.quick_unlock_manager()),
+                backup: Arc::clone(&self.backup_store) as Arc<dyn BackupStore>,
+            },
         };
         self.file_jobs.invalidate_keyfile();
         self.next_unlock_operation = self.next_unlock_operation.wrapping_add(1);
         let id = self.next_unlock_operation;
         self.unlock_operation = Some(id);
         self.unlock.error = None;
-        Task::perform(
-            async move {
-                tokio::task::spawn_blocking(move || request.run())
-                    .await
-                    .unwrap_or_else(|_| Err("Vault worker failed; please try again.".into()))
-            },
-            move |result| Message::UnlockCompleted(id, result),
-        )
+        Task::perform(request.run(), move |result| {
+            Message::UnlockCompleted(id, result)
+        })
     }
 
     fn complete_unlock(
@@ -2333,6 +2558,9 @@ impl MyKeePassApp {
         result: Result<crate::vault_job::UnlockedVault, String>,
     ) -> Task<Message> {
         if self.unlock_operation != Some(id) {
+            if let Ok(opened) = result {
+                Self::discard_opened(opened);
+            }
             return Task::none();
         }
         self.unlock_operation = None;
@@ -2347,6 +2575,15 @@ impl MyKeePassApp {
                 return Task::none();
             }
         };
+        self.managed.cancelled = None;
+        self.settings_modal.clear_secrets();
+        self.managed.active = opened.managed.map(|context| *context);
+        if let Some(active) = &self.managed.active {
+            self.managed.selected = Some(active.record.clone());
+            let _ = crate::managed_job::restore_config(&active.record.storage, &mut self.config);
+            self.managed.webdav = self.config.webdav.enabled;
+            self.unlock.vault_path_input = opened.path.display().to_string();
+        }
         self.vault = opened.vault;
         self.snapshot = Some(opened.snapshot);
         self.projection_cache = opened.projection_cache;
@@ -2358,19 +2595,10 @@ impl MyKeePassApp {
         self.active_keyfile_for_enroll = opened.keyfile;
         self.unlock.clear_secrets();
         self.unlock.error = None;
-        self.config.record_recent_vault(opened.path);
+
         self.now = Instant::now();
         self.finish_unlock_transition(opened.notice);
-        let path = self.config.last_vault.clone();
-        Task::perform(
-            self.settings_worker.submit(move |config, _, file| {
-                if let Some(path) = path {
-                    config.record_recent_vault(path);
-                }
-                config.save(file).map_err(|e| e.to_string())
-            }),
-            Message::RecentVaultSaved,
-        )
+        self.load_registry()
     }
 
     fn finish_unlock_transition(&mut self, msg: &str) {
@@ -2396,15 +2624,22 @@ impl MyKeePassApp {
 
     /// Clears the workspace immediately, then finishes accepted writes and
     /// locks the vault after persistence and sync release their access.
+    #[allow(clippy::too_many_lines)]
     pub fn lock_vault(&mut self, reason: Option<&str>) -> Task<Message> {
         // Hide the workspace immediately, but finish accepted saves before
         // dropping secrets. A save future may not have been polled yet.
+        if let Some(cancelled) = self.managed.storage_cancel.take() {
+            let _ = cancelled.send(true);
+        }
         self.settings_generation = self.settings_generation.wrapping_add(1);
         self.settings_modal_generation = self.settings_modal_generation.wrapping_add(1);
         self.sync_generation = self.sync_generation.wrapping_add(1);
         self.sync_prepare_requested = false;
         self.sync_preparing = false;
         self.unlock_operation = None;
+        if let Some(cancelled) = self.managed.cancelled.take() {
+            cancelled.store(true, std::sync::atomic::Ordering::Release);
+        }
         self.file_jobs.invalidate();
         self.quick_unlock_status.invalidate();
         self.projection_generation = self.projection_generation.wrapping_add(1);
@@ -2958,16 +3193,17 @@ impl MyKeePassApp {
 
     fn load_credential_presence(&self) -> Task<Message> {
         let generation = self.settings_modal_generation;
+        let config = self.config.clone();
         Task::perform(
             self.settings_worker
-                .submit(|config, secrets, _| credential_present(secrets, config)),
+                .submit(move |_, secrets, _| credential_present(secrets, &config)),
             move |result| Message::SettingsCredentialsLoaded(generation, result),
         )
     }
 
     fn handle_test_webdav_connection(&mut self) -> Task<Message> {
         if self.settings_modal.testing_connection
-            || self.active_modal != Some(ActiveModal::Settings)
+            || (self.active_modal != Some(ActiveModal::Settings) && !self.managed.webdav)
         {
             return Task::none();
         }
@@ -3220,7 +3456,7 @@ impl MyKeePassApp {
             });
         }
 
-        if !self.config.webdav.enabled || !self.is_unlocked() {
+        if !self.background_sync || self.managed.active.is_none() || !self.is_unlocked() {
             self.sync_snapshot = SyncSnapshot::default();
             return;
         }
@@ -3231,15 +3467,17 @@ impl MyKeePassApp {
     fn prepare_sync_client(&mut self) -> Task<Message> {
         self.sync_prepare_requested = false;
         self.sync_preparing = true;
-        let config = self.config.clone();
+        let context = self.managed.active.clone();
         let generation = self.sync_generation;
         Task::perform(
             self.settings_worker.submit(move |_, secrets, _| {
-                let auth =
-                    WebDavAuth::load_from_secret_store(secrets, &config.webdav.credential_key)
-                        .map_err(|e| e.to_string())?
-                        .unwrap_or(WebDavAuth::None);
-                build_client(&config, auth)
+                let context = context.ok_or("No managed vault selected")?;
+                let (provider, _) = crate::managed_job::provider(
+                    &context.record.storage,
+                    secrets,
+                    &SecretString::from(String::new()),
+                )?;
+                Ok(PreparedClient(provider))
             }),
             move |result| Message::SyncClientPrepared(generation, result),
         )
@@ -3259,7 +3497,15 @@ impl MyKeePassApp {
             return;
         };
 
-        let mut sync_cfg = SyncConfig::new(self.config.webdav.remote_path.clone());
+        let Some(context) = self.managed.active.clone() else {
+            return;
+        };
+        let path = match &context.record.storage {
+            mykeepass_core::managed::StorageBinding::LocalFile(path) => path.display().to_string(),
+            mykeepass_core::managed::StorageBinding::WebDav { resource, .. } => resource.clone(),
+        };
+        let mut sync_cfg = SyncConfig::new(path);
+        sync_cfg.managed = Some(context);
         sync_cfg.poll_interval = Duration::from_secs(self.config.webdav.poll_interval_secs.max(15));
 
         let storage: Arc<dyn RemoteStorage> = client.0;
@@ -3274,7 +3520,8 @@ impl MyKeePassApp {
         self.sync_handle = Some(Arc::new(handle));
     }
 
-    fn notify_sync_local_change(&self) {
+    fn notify_sync_local_change(&mut self) {
+        self.sync_snapshot.pending_local_changes = true;
         if let Some(handle) = self.sync_handle.as_ref().map(Arc::clone)
             && let Ok(rt) = tokio::runtime::Handle::try_current()
         {
@@ -3288,13 +3535,14 @@ impl MyKeePassApp {
         if !self.is_unlocked() {
             return Task::none();
         }
-        if !self.config.webdav.enabled {
+        if self.managed.active.is_none() {
             return self.update_inner(Message::OpenSettings);
         }
 
         if let Some(handle) = self.sync_handle.as_ref().map(Arc::clone) {
             self.sync_snapshot.status = mykeepass_sync::SyncStatus::Syncing;
             self.update_tray_status();
+            let generation = self.sync_generation;
             return Task::perform(
                 async move {
                     match handle.sync_now().await {
@@ -3302,7 +3550,7 @@ impl MyKeePassApp {
                         Err(err) => Err(format!("Sync failed: {err}")),
                     }
                 },
-                Message::SyncNowCompleted,
+                move |result| Message::SyncNowCompleted(generation, result),
             );
         }
 

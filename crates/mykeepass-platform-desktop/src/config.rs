@@ -23,6 +23,8 @@ pub struct AppPaths {
     pub config_dir: PathBuf,
     /// Directory where rolling pre-save / pre-merge vault backups are stored.
     pub backup_dir: PathBuf,
+    /// Private encrypted working copies and registry, in app-local data.
+    pub managed_dir: PathBuf,
     /// Path to the JSON configuration file.
     pub config_file: PathBuf,
     /// When `--data-dir` is explicitly specified, secrets use an isolated local file
@@ -43,6 +45,7 @@ impl AppPaths {
             let backup_dir = dir.join("backups");
             let isolated_secrets_file = Some(dir.join("secrets.json"));
             return Self {
+                managed_dir: dir.join("vaults"),
                 config_dir: dir,
                 backup_dir,
                 config_file,
@@ -59,9 +62,11 @@ impl AppPaths {
             .join("backups");
         let config_file = config_dir.join("config.json");
 
+        let managed_dir = backup_dir.parent().unwrap_or(&config_dir).join("vaults");
         Self {
             config_dir,
             backup_dir,
+            managed_dir,
             config_file,
             isolated_secrets_file: None,
         }
@@ -215,8 +220,10 @@ impl Default for WebDavSyncSettings {
 #[serde(default)]
 pub struct AppConfig {
     /// Recently opened vault file paths (most recent first).
+    #[serde(skip)]
     pub recent_vaults: Vec<PathBuf>,
     /// Most recently opened vault path.
+    #[serde(skip)]
     pub last_vault: Option<PathBuf>,
     /// Idle auto-lock timeout in minutes (`0` disables idle auto-lock).
     pub auto_lock_minutes: u64,
@@ -225,6 +232,7 @@ pub struct AppConfig {
     /// Preferred UI color theme.
     pub theme: ThemePreference,
     /// WebDAV background sync settings.
+    #[serde(skip)]
     pub webdav: WebDavSyncSettings,
 }
 
@@ -391,7 +399,14 @@ mod tests {
         cfg.save(&cfg_path)?;
 
         let loaded = AppConfig::load(&cfg_path)?;
-        assert_eq!(loaded, cfg);
+        assert!(loaded.last_vault.is_none());
+        assert_eq!(loaded.webdav, WebDavSyncSettings::default());
+        assert!(
+            !std::fs::read_to_string(&cfg_path)
+                .map_err(|e| PlatformError::Backend(e.to_string()))?
+                .contains("dav.example")
+        );
+        assert_eq!(loaded.auto_lock_minutes, cfg.auto_lock_minutes);
 
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())

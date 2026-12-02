@@ -8,6 +8,9 @@ use thiserror::Error;
 /// Errors returned by remote storage backends and sync orchestration.
 #[derive(Debug, Error)]
 pub enum SyncError {
+    /// Required conditional replacement cannot be guaranteed by the provider.
+    #[error("storage capability unavailable: {0}")]
+    Capability(String),
     /// Upload precondition failed (HTTP 412 / `ETag` mismatch); caller should re-fetch and re-merge.
     #[error("remote vault changed concurrently (etag mismatch)")]
     Conflict,

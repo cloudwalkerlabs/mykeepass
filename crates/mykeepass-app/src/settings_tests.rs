@@ -215,7 +215,11 @@ async fn accepted_settings_save_serializes_recent_paths_and_lock_waits_without_r
     assert_eq!(f.app.active_modal, None);
     let disk = AppConfig::load(&f.app.paths.config_file)?;
     assert_eq!(disk.auto_lock_minutes, 42);
-    assert_eq!(disk.last_vault, Some(recent_path));
+    assert!(disk.last_vault.is_none());
+    assert!(
+        !std::fs::read_to_string(&f.app.paths.config_file)?
+            .contains(&recent_path.display().to_string())
+    );
     assert_eq!(f.app.config.auto_lock_minutes, 42);
     assert!(!std::fs::read_to_string(&f.app.paths.config_file)?.contains("private-password"));
     Ok(())
@@ -295,6 +299,12 @@ async fn client_preparation_and_ca_errors_are_deferred_and_stale_results_are_ign
     )?);
     f.app.config.webdav.enabled = true;
     f.app.config.webdav.base_url = "http://127.0.0.1:1/dav/".into();
+    let store = mykeepass_core::managed::ManagedVaultStore::open(f.dir.path().join("managed"))?;
+    let record = store.allocate(
+        "Private".into(),
+        crate::managed_job::binding(&f.app.config, true, PathBuf::new())?,
+    )?;
+    f.app.managed.active = Some(mykeepass_sync::managed::ManagedSync { store, record });
     f.secrets.pause_read.store(true, Ordering::SeqCst);
     f.app.restart_sync_orchestrator_if_enabled();
     let preparing = f.app.prepare_sync_client();
