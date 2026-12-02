@@ -8,11 +8,15 @@ A cross-platform desktop KeePassXC alternative written in pure Rust (`edition = 
 - **Native WebDAV automatic background sync** with deterministic entry-level merging, ETag `If-Match` concurrency control, rolling pre-merge backups, and a modular `RemoteStorage` trait for future remote backends.
 - **Drop-in `keepassxc-browser` integration** via a lightweight Native Messaging proxy (`mykeepass-proxy`) and pure-Rust NaCl `crypto_box` protocol, supporting both logins and **Passkeys / WebAuthn** (`KPEX_PASSKEY_*`).
 - **Lightweight native desktop UI** in [`iced`](https://iced.rs) (`tiny-skia` renderer), with system tray, auto-lock, timed clipboard auto-clear, and OS biometric quick-unlock.
-- **Mobile-ready architecture**: Portable Core crates have zero C FFI and zero desktop dependencies so native iOS (SwiftUI) and Android (Jetpack Compose) apps can share the core via `UniFFI`.
+- **Direct Rust UI direction**: [Slint will replace Iced on desktop](docs/SLINT_MIGRATION.md) through ordinary Rust APIs. Portable Core stays free of UI/desktop dependencies and C FFI so mobile remains a future option; Android/iOS apps are not in the desktop MVP.
 
 ## Status
 
-The KDBX vault engine, WebDAV sync, and desktop interface are implemented. See the [project handoff](docs/HANDOFF.md) for milestone and verification status.
+The KDBX vault engine, managed local/WebDAV storage, and Iced desktop interface
+are implemented. Slint is the accepted replacement direction; Iced remains the
+default until desktop parity and qualification pass. The superseded KMP/Compose
+integration has been removed. See the [project handoff](docs/HANDOFF.md) and
+[Slint migration plan](docs/SLINT_MIGRATION.md) for milestones and gates.
 
 Desktop YubiKey challenge-response support is deferred. Vaults requiring a
 hardware token must be opened with a compatible password manager. The portable

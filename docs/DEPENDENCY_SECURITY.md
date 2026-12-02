@@ -19,12 +19,16 @@ panic = "deny"
 dbg_macro = "deny"
 ```
 
-Every crate authored in this workspace contains **zero `unsafe` code**, with
-one narrowly scoped shell-tier exception recorded in
-[ADR 0008](adr/0008-minimal-audited-ffi-bridge.md) for the native FFI export
-modules of `crates/mykeepass-bridge` (`src/c_abi.rs` and `src/jni_abi.rs`).
-All Portable Core crates and all existing Desktop Shell crates remain strictly
-`unsafe_code = "forbid"`.
+All current workspace crates inherit `unsafe_code = "forbid"`; there are no
+active workspace exceptions. The KMP native bridge and its ADR 0008 exception
+are retired in [ADR 0010](adr/0010-slint-desktop-ui.md).
+
+The Slint plan anticipates one generated-only shell crate with `deny` so Slint's
+local generated allowances can compile. This PR adds no Slint dependency or
+exception. S0 must implement the precise generated-source boundary and CI
+allowlist together. Handwritten app/controller/native adapter code and every
+Portable Core crate keep `forbid`; no handwritten unsafe blocks or application
+ABI exports are authorized by the Slint decision.
 
 ### Dependency transparency
 Lower-level desktop/OS dependencies (`tokio`, `interprocess`, `arboard`,
@@ -89,46 +93,33 @@ enabled (matching `cloudwalkerlabs/ferryapp`):
 
 *None yet.*
 
-## 6. Planned Compose and JSON-RPC Boundary
+## 6. Slint desktop implementation gates
 
-[ADR 0007](adr/0007-compose-multiplatform-and-embedded-json-rpc.md) retains the
-Rust engine and changes the target application shell. No implementation or
-security exception is introduced by that decision. Existing Iced tiny-skia and
-Cargo dependency guardrails remain active during migration; Compose renderer,
-JVM and native dependencies need their own license/vulnerability inventory and
-measured resource budgets before release qualification.
+[ADR 0010](adr/0010-slint-desktop-ui.md) selects Slint with direct Rust APIs.
+[Slint S0](SLINT_MIGRATION.md#s0--establish-production-dependencies-and-policy)
+must pin/review the actual normal/build/dev dependency graph, generated-code
+boundary and native backend features before broad UI implementation. Use winit
+and software rendering with default features disabled; `wgpu` and `lru` remain
+banned and no UI/native dependency enters Portable Core. Native dependencies
+inside a UI toolkit do not waive RustCrypto/rustls or pure-core constraints.
 
-Native exports belong to the shell-tier bridge (`crates/mykeepass-bridge`),
-never existing Portable Core crates. Under
-[ADR 0008](adr/0008-minimal-audited-ffi-bridge.md), `crates/mykeepass-bridge`
-uses `#![deny(unsafe_code)]` with per-item `#[allow(unsafe_code)]` restricted
-to `src/c_abi.rs` and `src/jni_abi.rs`, mandatory `// SAFETY:` comments,
-`catch_unwind` panic boundaries and opaque handle tables; CI enforces this
-boundary. Engine crypto/TLS remains RustCrypto/rustls.
+The intended Slint license route is the royalty-free application license with
+top-level About-dialog attribution, as specified in ADR 0010. Record exact
+version/license text, scoped `cargo-about` handling, bundled notices and packaged
+attribution in S0. The current permissive/MPL allowlist stays unchanged until
+that dependency is added; do not silently relicense project source or broadly
+accept GPL/custom licenses.
 
-Secret-bearing JSON adds plaintext copies. Redact all protocol diagnostics;
-zeroize Rust-owned buffers/parsed secrets where feasible, including error paths.
-Never claim deterministic erasure for Kotlin strings or parser/OS copies. Keep
-keys/full vault state in Rust, return list metadata by default and make secret
-reveal/edit/fill explicit. Enforce session invalidation on queued output, bounded
-messages/transfers and platform capabilities. JSON-RPC is not an isolation or
-authentication boundary. Native platform buffers also need an explicit lifetime
-review. See migration M0–M6 for verification gates, including iOS cross-process
-writer coordination and mobile credential-provider entry points.
+Typed Rust commands do not eliminate concurrency/secret-copy risks. Review Slint
+text inputs, undo state, reveal/edit fields, stale models, native buffers and
+logs/crash paths. Keep keys/full vault state in Rust, project metadata by default,
+and never reveal/export passkey private keys. Revoke late secret/native delivery
+on lock/vault changes and preserve accepted-write plus clipboard/keychain cleanup
+barriers. Do not claim deterministic zeroization of Slint or OS text buffers.
 
-## M1 portable service secret boundary
-
-`mykeepass-service` remains pure Rust with zero native exports/desktop adapters.
-Owned JSON buffers, typed strings and result values wipe on drop; output uses
-bounded writers without plaintext reallocations. Parser/codec scratch and future
-managed client strings retain the ADR 0007 limitations. Correlation IDs are only
-trusted after envelope validation, and errors never contain input or OS text.
-
-Imported XML may omit `Protected` on a password or private-key value. KDBX
-`EntryValue::Plain` now uses `Zeroizing<String>` and redacts Debug while preserving
-its original XML protection flag and canonical merge encoding. V1 search does
-not match password/private-key values, details classifies passwords and passkey
-attributes as protected, and reveal rejects the passkey namespace. Passkey
-private keys stay Rust-owned regardless of the stored XML flag. The shared
-private-key denial scenario and real-engine regression tests enforce this.
-No unsafe, renderer, TLS, crypto or dependency-policy exception is introduced.
+Imported XML may omit `Protected` on a password or private-key value. The retained
+KDBX `EntryValue::Plain` uses `Zeroizing<String>` and redacted Debug while
+preserving the original XML protection flag and canonical merge encoding. Those
+core protections survive retirement of the JSON-RPC service. Slint's future
+controller/view tests must cover password/private-key exclusion from lists/search
+and passkey private-key denial, including imported fields marked plain.

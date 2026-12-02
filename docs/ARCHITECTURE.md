@@ -1,19 +1,16 @@
 # Architecture
 
 `mykeepass` is a cross-platform KeePassXC alternative with a pure-Rust portable
-engine (`edition = "2024"`, `#![forbid(unsafe_code)]`). The current desktop UI
-uses Iced on Linux, macOS and Windows. [ADR 0007](adr/0007-compose-multiplatform-and-embedded-json-rpc.md)
-selects shared Compose Multiplatform screens for desktop, Android and iOS over
-an embedded Rust JSON-RPC service, and
-[ADR 0008](adr/0008-minimal-audited-ffi-bridge.md) adopts a minimal audited C
-ABI + JNI shell-tier bridge (`crates/mykeepass-bridge`) with a narrowly scoped
-`unsafe` exception. The portable dispatcher (`mykeepass-service`), native bridge
-(`mykeepass-bridge`), typed KMP client (`kmp/client`), and M3 shared Compose
-Multiplatform vertical slice (`kmp/compose-ui`, `kmp/desktop-app`,
-`kmp/android-app`, `kmp/ios-app`) are implemented and verified across Desktop
-JVM, Android emulator, and iOS Simulator; desktop parity (M4) and mobile
-credential providers (M5) are next while Iced remains the default application;
-see [phases M0–M7](COMPOSE_MIGRATION.md).
+engine (`edition = "2024"`, `#![forbid(unsafe_code)]`). Iced remains the current
+Linux/macOS/Windows UI. [ADR 0010](adr/0010-slint-desktop-ui.md) selects Slint as
+its replacement, using typed Rust APIs and a toolkit-independent Rust controller.
+The [desktop migration](SLINT_MIGRATION.md) reaches current feature parity,
+qualifies native services/resources/packages, then changes defaults.
+
+KMP/Compose, its dedicated internal JSON-RPC service, native bridge and build/
+contract tooling are removed. The Slint production shell is not implemented yet.
+Mobile apps are deferred; the pure-core and injected-capability boundaries stay
+reusable without introducing a cross-language application bridge.
 
 ---
 
@@ -23,14 +20,14 @@ see [phases M0–M7](COMPOSE_MIGRATION.md).
 | --- | --- |
 | **GitHub Repo & IDs** | `cloudwalkerlabs/mykeepass`, App ID `dev.fanchao.MyKeePass`, Homebrew `cloudwalkerlabs/tap/mykeepass`, AUR `mykeepass-bin`, APT `mykeepass` |
 | **Current Desktop GUI** | `iced` 0.14 with **`tiny-skia` CPU renderer** (no `wgpu`), `iced_fonts` (`lucide`), `ksni`+`zbus` tray on Linux, `tray-icon`+`mundy` on macOS/Windows |
-| **Target UI & Bridge** | Compose Multiplatform shared screens; typed Kotlin client over in-process JSON-RPC and a minimal native bridge. Iced remains until parity/qualification; ADR 0007 replaces the separate SwiftUI/domain-object UniFFI plan. |
+| **Target Desktop UI** | Slint views with direct typed Rust controller/core APIs; winit/software renderer; no application domain ABI or JSON-RPC bridge. Iced remains until S0–S5 parity/qualification/cutover (ADR 0010). |
 | **Shipped Binaries (v0.1)** | Desktop GUI (`mykeepass`) + Native Messaging proxy (`mykeepass-proxy`). Core remains modular so `mykeepass-cli` can be added anytime. |
 | **KDBX Engine** | Lossless pure-Rust KDBX 4.0/4.1 read/write (+ KDBX 3.1 read) built on RustCrypto + `quick-xml` |
 | **Browser Integration** | Direct hook into `keepassxc-browser` via `mykeepass-proxy` + `interprocess` IPC + pure-Rust NaCl `crypto_box`, including **Passkeys/WebAuthn** (`KPEX_PASSKEY_*`) |
-| **Vault Storage & Sync** | Private encrypted working copy in app data/state; user-selected local file or WebDAV storage; shared fetch/entry-level merge/conditional atomic publish **while unlocked**; credentials in **OS Keychain** ([ADR 0009](adr/0009-private-working-copy-and-unified-storage-sync.md), implemented in Iced; preserve in replacement UIs) |
+| **Vault Storage & Sync** | Private encrypted working copy in app data/state; user-selected local file or WebDAV storage; shared fetch/entry-level merge/conditional atomic publish **while unlocked**; credentials in **OS Keychain** ([ADR 0009](adr/0009-private-working-copy-and-unified-storage-sync.md), implemented in Iced; preserve in Slint) |
 | **v0.1 Feature Set** | Core CRUD & search, password/passphrase generator, Keyfiles, File attachments (`<Binaries>`), Browser login autofill + Passkeys/WebAuthn, System tray + auto-lock + timed clipboard auto-clear, OS Biometric quick-unlock |
 | **Localization & Signing** | English-only for v0.1 (Fluent `i18n-embed` post-v0.1); macOS signed with org `MACOS_CERT_P12` + `LAContext` Touch ID quick-unlock |
-| **Deferred (Post-v0.1)** | TOTP 2FA, additional `RemoteStorage` providers (S3/SFTP/OpenDAL), mobile release (shared Compose/embedded Rust migration starts now; independent qualification gates) |
+| **Deferred (Post-v0.1)** | TOTP 2FA, additional `RemoteStorage` providers (S3/SFTP/OpenDAL), Android/iOS implementation (future Slint option, not part of the desktop MVP) |
 | **Distribution Channels** | Full `cloudwalkerlabs/ferryapp` parity: GitHub Releases (GPG-signed `SHA256SUMS.asc`), GitHub Pages + signed APT repo (`debian:12`/`13`), Homebrew tap, Arch AUR (`mykeepass-bin`), Windows NSIS installer |
 
 ---
@@ -157,73 +154,58 @@ further edits to a newly inserted entry retain its UUID.
 
 The current and target shells share a strict two-tier boundary:
 
-1. **Portable Headless Core Tier (Zero desktop deps, Zero C FFI):** existing
-   Rust KDBX, passkey, merge, sync and core crates retain their boundaries and
-   RustCrypto/rustls dependencies. `mykeepass-service` adds strict typed JSON-RPC
-   request decoding, bounded routing and the M1 vault slice without native
-   exports or desktop dependencies. One authoritative `VaultWorker` serializes
-   edits, autosave and Rust-internal sync commits; lifecycle controls revoke
-   delivery independently and await persistence plus injected native cleanup.
-2. **Platform Shell Tier:** the working Iced desktop and native adapters remain
-   during migration. Planned Compose desktop/Android/iOS shells use a typed
-   Kotlin client and minimal engine lifecycle/message bridge. Native exports
-   stay in a separate shell-tier bridge crate, subject to the zero-unsafe gate.
-   Native OS services use asynchronous platform request/reply messages.
+1. **Portable Headless Core Tier (zero desktop dependencies and C FFI):** KDBX,
+   passkey, merge, sync, WebDAV and core crates retain RustCrypto/rustls and their
+   injected capability traits. One authoritative `VaultWorker` serializes edits,
+   autosave and sync commits. No Slint/Iced types or native exports enter this tier.
+2. **Platform Shell Tier:** Iced remains working during migration. The planned
+   Slint view binds to a safe Rust application model/controller, which calls
+   existing workers/services directly. Reuse native desktop adapters through
+   core traits. Keep the model free of toolkit/native dependencies so future
+   mobile shells can reuse it without a mandatory domain bridge.
 
-The target protocol is in-process, with bounded queues and worker dispatch;
-there is no localhost listener or mandatory subprocess. Session/revision checks,
-lock barriers and secret delivery rules apply across the transport. The iOS app
-and credential extension embed independent engines and require cross-process
-storage coordination. See ADR 0007 for the contract and security decisions;
-the portable service is in the workspace, while the bridge is still planned.
-The [versioned M0 contract](../protocol/README.md) now defines the initial M1
-methods, ownership, lifecycle barriers and bounded routing/transfer semantics.
-[Performance budgets](../protocol/BUDGETS.md) include measured headless Iced
-diagnostics; native packaged startup/window/tray baselines remain open.
-M1 passes transport-free correctness gates; actual native adapters, Kotlin clients
-and Compose feasibility/performance remain separately gated.
+The model owns bounded commands/results, session/revision generations, draft
+state and delivery invalidation. Direct Rust integration preserves the same
+lock/quit persistence and native cleanup barriers; it does not allow synchronous
+KDFs, file/native IPC or database-sized projections in callbacks. Slint row models
+contain bounded metadata projections, not a second decrypted database. Secret
+text/native buffers need explicit lifetime review and clear-on-lock behavior.
+See [ADR 0010](adr/0010-slint-desktop-ui.md) and the
+[module map and gates](SLINT_MIGRATION.md#rust-integration-and-module-ownership).
+
+The former `mykeepass-service` JSON-RPC dispatcher, native bridge and KMP client
+are retired. This does not change the external KeePassXC-Browser Native Messaging
+protocol. Historical design/evidence is retained in Git, not as an active runtime.
 
 ```mermaid
 flowchart TB
-    subgraph Desktop["Desktop Shell Tier (Linux / macOS / Windows)"]
-        UI["mykeepass-app (Iced tiny-skia GUI + Tray + Clipboard)"]
-        DesktopOS["mykeepass-platform-desktop (Keychain / Biometrics / Clipboard)"]
-        BrowserSrv["mykeepass-browser (keepassxc-browser NaCl Server)"]
-        Proxy["mykeepass-proxy (Browser Native Messaging Binary)"]
-        Ext["keepassxc-browser Extension"]
+    subgraph Desktop["Desktop shell tier: Linux / macOS / Windows"]
+        Iced["Current Iced desktop (default until cutover)"]
+        Slint["Planned Slint view + Rust bindings"]
+        Model["Planned safe Rust app model / controller"]
+        DesktopOS["Desktop adapters: keychain / biometrics / clipboard / tray"]
+        BrowserSrv["Browser integration"]
+        Proxy["Native Messaging proxy"]
+        Ext["keepassxc-browser extension"]
     end
-
-    subgraph Mobile["Planned Compose Shells (ADR 0007)"]
-        FFI["Minimal native message bridge + JSON-RPC service"]
-        ComposeDesktop["Compose Desktop"]
-        iOS["Compose iOS + independent credential extension engine"]
-        Android["Compose Android + native credential providers"]
+    subgraph PortableCore["Portable Core: pure Rust, no UI/native dependencies"]
+        Core["VaultService / VaultWorker / capability traits"]
+        Passkey["Passkey codec / crypto"]
+        Sync["Storage / sync orchestration"]
+        WebDAV["WebDAV transport + rustls"]
+        Merge["Lossless entry-level merge"]
+        KDBX["KDBX / RustCrypto"]
     end
-
-    subgraph PortableCore["Portable Headless Core Tier (100% Pure Rust, Zero C FFI, Mobile-Ready)"]
-        Core["mykeepass-core (Vault Service, Traits, Search, Generator, Auto-Lock)"]
-        Passkey["mykeepass-passkey (WebAuthn / FIDO2 + KPEX_PASSKEY_* Codec)"]
-        Merge["mykeepass-merge (Deterministic Entry-Level Merger)"]
-        Sync["mykeepass-sync (RemoteStorage Trait + Background Sync Orchestrator)"]
-        WebDAV["mykeepass-sync-webdav (reqwest + rustls + ETag If-Match)"]
-        KDBX["mykeepass-kdbx (Lossless KDBX 4.0/4.1 + Attachments + Keyfiles)"]
-    end
-
-    Ext <-->|"stdin/stdout JSON"| Proxy
-    Proxy <-->|"Unix Socket / Named Pipe"| BrowserSrv
-    BrowserSrv <--> Core
-    BrowserSrv <--> Passkey
-    UI <--> Core
-    UI <--> Sync
-    DesktopOS -.->|"implements core traits"| Core
-
-    ComposeDesktop -.-> FFI
-    iOS -.-> FFI
-    Android -.-> FFI
-    FFI -.-> Core
-    FFI -.-> Passkey
-    FFI -.-> Sync
-
+    Slint -.->|"typed Rust commands and snapshots"| Model
+    Model -.-> Core
+    Model -.-> Sync
+    Iced --> Core
+    Iced --> Sync
+    DesktopOS -.->|"implements injected traits"| Core
+    Ext <-->|"Native Messaging JSON"| Proxy
+    Proxy <-->|"local IPC"| BrowserSrv
+    BrowserSrv --> Core
+    BrowserSrv --> Passkey
     Core --> KDBX
     Core --> Passkey
     Sync --> Merge
@@ -231,9 +213,16 @@ flowchart TB
     Merge --> KDBX
 ```
 
+Mobile implementation is not in this diagram/MVP. A future mobile project must
+qualify its own lifecycle, secure storage, credential extensions and cross-process
+coordination while reusing the same pure-Rust boundaries.
+
 ---
 
-## 3. Cargo Workspace Layout
+## 3. Current Cargo Workspace Layout
+
+Planned Slint/controller modules are described in [SLINT_MIGRATION.md](SLINT_MIGRATION.md);
+they are not present in the current workspace below.
 
 ```text
 mykeepass/
@@ -259,7 +248,6 @@ mykeepass/
 │   ├── mykeepass-sync/                  # [Core] RemoteStorage trait, background sync orchestrator
 │   ├── mykeepass-sync-webdav/           # [Core] WebDAV provider (PROPFIND, ETag If-Match, Basic/Digest/Bearer)
 │   ├── mykeepass-core/                  # [Core] Vault service, platform traits, search, password generator
-│   ├── mykeepass-service/               # [Core] Portable JSON-RPC vault dispatcher, scoped capabilities, lifecycle barriers
 │   ├── mykeepass-platform-desktop/      # [Desktop] OS Keychain, Biometrics, Clipboard
 │   ├── mykeepass-browser/               # [Desktop] keepassxc-browser NaCl server + interprocess IPC
 │   ├── mykeepass-proxy/                 # [Desktop] Minimal standalone Native Messaging proxy binary
@@ -294,7 +282,7 @@ mykeepass/
 - **NaCl `crypto_box` protocol:** Pure-Rust Curve25519 + XSalsa20 + Poly1305 (`crypto_box`), wire-compatible with `tweetnacl-js` in `keepassxc-browser`:
   - Pairing & session: `change-public-keys`, `get-databasehash`, `associate`, `test-associate` (associations stored in root group `CustomData` under `KeePassXC-Browser Settings`).
   - Credentials: `get-logins`, `set-login`, `generate-password`, `lock-database`, `database-locked`/`database-unlocked`, `get-database-groups`, `create-new-group`.
-  - Passkeys: `passkeys-register`, `passkeys-get` with mandatory explicit Iced consent modals.
+  - Passkeys: `passkeys-register`, `passkeys-get` with mandatory explicit Slint consent screens (planned product Phase 4).
 - **Portable Passkey Engine (`mykeepass-passkey`):**
   - Implements the portable `KPEX_PASSKEY_*` schema (`KPEX_PASSKEY_CREDENTIAL_ID`, `KPEX_PASSKEY_PRIVATE_KEY_PEM`, `KPEX_PASSKEY_RELYING_PARTY`, `KPEX_PASSKEY_USERNAME`, `KPEX_PASSKEY_USER_HANDLE`, `KPEX_PASSKEY_FLAG_BE`), compatible with KeePassXC, KeePassDX, Strongbox, and KeePassium.
   - Pure-Rust WebAuthn cryptography: ES256 (`p256`), EdDSA (`ed25519-dalek`), CBOR/COSE (`ciborium`).
@@ -323,8 +311,8 @@ claimed as arbitrary-writer CAS. Unsupported operations return capability errors
 or recreate a missing registered target. The private-copy commit and provider
 publication need durable recovery across interruptions, not a distributed atomic
 transaction. See [PLAN S1–S3](PLAN.md#s1--managed-vault-persistence-and-provider-contract)
-for implementation and acceptance evidence in the current Iced app; KMP is out
-of scope for this correction.
+for implementation and acceptance evidence in the current Iced app; Slint must
+preserve these semantics for this correction.
 
 `mykeepass-core::managed` owns independent atomic per-vault records and encrypted
 working copies. Publication records acknowledge a private ciphertext digest;
@@ -360,7 +348,7 @@ global preferences do not serialize former recent-file or global WebDAV fields.
   - Runs on background `tokio` tasks while the vault is unlocked (unlock check, debounced local save ~3s, periodic poll default 5m, manual "Sync Now", exponential backoff on offline/5xx).
   - Saves rolling local pre-merge backups (last 5 snapshots) before atomic local commit.
 
-### 4.4 Desktop Platform & Iced GUI (`mykeepass-platform-desktop`, `mykeepass-app`)
+### 4.4 Desktop Platform & Current Iced GUI (`mykeepass-platform-desktop`, `mykeepass-app`)
 
 **Implemented storage/startup workflow (ADR 0009):** loading → managed-vault
 chooser → Create/Open → Local file/WebDAV configuration → create credentials or
@@ -373,9 +361,11 @@ storage**, with last success and retry. Storage changes validate/merge before
 switching the binding. The app is pre-release; no migration of earlier app data
 or settings is required. Existing user-selected KDBX files use the normal Open
 flow.
-These changes target Iced; Compose remains on its existing separate migration track.
+These behaviors are implemented in Iced and are required parity for the Slint
+replacement. New browser approval screens belong to Slint/product Phase 4; the
+UI replacement does not itself claim those unimplemented features.
 
-- **Iced (`tiny-skia`) UI:** Unlock/Create view, 3-pane workspace (Group Tree | Searchable Entry List | Entry Inspector with attachments, passkey indicator, and history diff/restore), Password Generator modal, per-vault Storage status/settings, Browser Integration settings & approval modals.
+- **Iced (`tiny-skia`) UI:** Unlock/Create view, 3-pane workspace (Group Tree | Searchable Entry List | Entry Inspector with attachments, passkey indicator, and history diff/restore), Password Generator modal, per-vault Storage status/settings, settings. Browser approval UI is planned separately with product Phase 4.
 - **OS Biometric Quick-Unlock:**
   - macOS: `LAContext` (`evaluatePolicy`) gating a sealed quick-unlock key (works cleanly with the org's self-signed `MACOS_CERT_P12` without Apple Developer ID Data Protection Keychain entitlements).
   - Windows: Windows Hello (`UserConsentVerifier`) + DPAPI / Credential Manager.

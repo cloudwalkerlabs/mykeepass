@@ -2,7 +2,7 @@
 //! password/passphrase generator.
 //!
 //! Part of the Portable Headless Core tier (zero C FFI, zero desktop dependencies).
-//! Desktop and future mobile (`UniFFI`) shells implement the traits defined here.
+//! Desktop and future mobile shells implement the traits defined here.
 
 pub mod error;
 pub mod generator;

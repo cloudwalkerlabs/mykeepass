@@ -9,7 +9,7 @@ ground rules, the "done means" checklist, and what to build next.
 | --- | --- |
 | [`docs/HANDOFF.md`](docs/HANDOFF.md) | Current milestone, ground rules, verification checklist, and next tasks |
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | System architecture, two-tier mobile-ready boundary, module map, sync/merge, browser protocol, CI & OS packaging |
-| [`docs/COMPOSE_MIGRATION.md`](docs/COMPOSE_MIGRATION.md) | Active Compose/Rust JSON-RPC migration phases, agent tasks and acceptance gates |
+| [`docs/SLINT_MIGRATION.md`](docs/SLINT_MIGRATION.md) | Active desktop Slint migration, direct Rust integration, parity and cutover gates |
 | [`docs/PLAN.md`](docs/PLAN.md) | Phased implementation roadmap (Phase 0 through Phase 6+) and acceptance criteria |
 | [`docs/DEPENDENCY_SECURITY.md`](docs/DEPENDENCY_SECURITY.md) | Zero-`unsafe` policy, dependency audit rules (`cargo-audit`, `cargo-about`), and renderer/TLS guardrails |
 | [`docs/adr/README.md`](docs/adr/README.md) | Architecture Decision Records explaining why foundational choices were made |
@@ -26,17 +26,16 @@ new ADRs under `docs/adr/`.
    `expect_used`, `panic`, `dbg_macro` denied in workspace crates).
 2. **Two-tier mobile-ready boundary.** Portable Core crates
    (`mykeepass-kdbx`, `mykeepass-passkey`, `mykeepass-merge`,
-   `mykeepass-sync`, `mykeepass-sync-webdav`, `mykeepass-core`,
-   `mykeepass-service`) must stay
+   `mykeepass-sync`, `mykeepass-sync-webdav`, `mykeepass-core`) must stay
    100% pure Rust with **zero C FFI** and **zero desktop dependencies** (no
-   `iced`, `ksni`, `tray-icon`, `rfd`, `arboard`, `interprocess`, `keyring`,
+   `iced`, `slint`, `ksni`, `tray-icon`, `rfd`, `arboard`, `interprocess`, `keyring`,
    or USB crates). Inject OS capabilities through traits in `mykeepass-core`.
 3. **Pure-Rust crypto & TLS.** Use RustCrypto crates and `rustls` — do not
    introduce OpenSSL or libsodium C FFI.
 4. **Existing Iced uses `tiny-skia` (never `wgpu`).** Keep tray-resident memory
-   small and avoid pulling `lru` (`RUSTSEC-2026-0253`). Planned Compose shells
-   follow ADR 0007 and migration resource/dependency gates; this does not waive
-   current Cargo guardrails.
+   small and avoid pulling `lru` (`RUSTSEC-2026-0253`). The planned Slint desktop
+   shell follows ADR 0010 and `docs/SLINT_MIGRATION.md` with winit/software
+   rendering and the same no-`wgpu`/no-`lru` guardrails.
 5. **Lossless KDBX 4.0/4.1 round-tripping.** Never silently drop unrecognized
    XML fields, `CustomData` (including `KeePassXC-Browser Settings`),
    `KPEX_PASSKEY_*` attributes, `History`, `DeletedObjects`, or `<Binaries>`.
@@ -45,8 +44,8 @@ new ADRs under `docs/adr/`.
    types so they redact in logs and zeroize on drop.
 7. **UI and executor responsiveness.** Never perform filesystem I/O, keychain
    or clipboard IPC, biometric waits, KDFs, vault codecs, or database-sized
-   computation in Iced `view`/`update` callbacks. `async` and `try_lock` do
-   not make synchronous work nonblocking. Use explicit workers, serialize
+   computation in Iced `view`/`update` or Slint UI callbacks. `async` and
+   `try_lock` do not make synchronous work nonblocking. Use explicit workers, serialize
    writes, and reject stale completions after lock or vault changes. Keep
    thread-affine native window/tray setup on its required thread. Follow
    [`docs/UI_BLOCKING_AUDIT.md`](docs/UI_BLOCKING_AUDIT.md) for existing debt.

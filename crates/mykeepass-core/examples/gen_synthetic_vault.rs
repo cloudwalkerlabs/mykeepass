@@ -1,5 +1,5 @@
 //! Generates a disposable synthetic KDBX 4.1 vault for M3 responsiveness tests
-//! and paired Iced/Compose performance benchmarks.
+//! and paired desktop UI performance benchmarks.
 //!
 //! Usage:
 //!   `cargo run --release -p mykeepass-core --example gen_synthetic_vault -- <output.kdbx> [count] [password]`
