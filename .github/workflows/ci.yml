@@ -63,8 +63,7 @@ jobs:
             mykeepass-merge \
             mykeepass-sync \
             mykeepass-sync-webdav \
-            mykeepass-core \
-            mykeepass-app-model; do
+            mykeepass-core; do
             deps=$(cargo tree -p "$crate" --target all --locked -e normal --prefix none)
             if printf '%s\n' "$deps" | grep -Eq "$forbidden"; then
               echo "Portable Core crate $crate pulled in a forbidden desktop or C FFI dependency:"
@@ -72,6 +71,15 @@ jobs:
               exit 1
             fi
           done
+
+          # Application model stays toolkit-independent and free of native desktop crates.
+          model_forbidden='^(iced|wgpu|ksni|tray-icon|rfd|arboard|interprocess|keyring|nusb|rusb|openssl-sys|libsodium-sys|slint|i-slint-[^ ]+|jni) '
+          model_deps=$(cargo tree -p mykeepass-app-model --target all --locked -e normal --prefix none)
+          if printf '%s\n' "$model_deps" | grep -Eq "$model_forbidden"; then
+            echo "mykeepass-app-model pulled in a forbidden UI or native desktop dependency:"
+            printf '%s\n' "$model_deps" | grep -E "$model_forbidden"
+            exit 1
+          fi
 
           # ADR 0010: exactly one generated-only view crate uses deny. Every
           # other crate and the view build script retain forbid.
