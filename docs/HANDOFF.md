@@ -28,10 +28,11 @@ hard invariants.
   Slint release suite passes in a private display/service-disabled D-Bus session.
   PR #16 Linux/Windows CI passed; #17's new native CI results are tracked in the
   implementation log. The owner waived Windows **resource baselines**, not its
-  other gates. **S1 managed-vault vertical slice is implemented** on
-  `feat/slint-s1-managed-vault` (`mykeepass-app-model` + Slint onboarding,
-  offline unlock, and 3-pane workspace with `docs/screenshots/slint-s1-*.png`).
-  S2–S5 remain pending; Iced remains default. Use [SLINT_PARITY.md](SLINT_PARITY.md) for the exact
+  other gates. **S1 and S2 are implemented** on stacked branches
+  `feat/slint-s1-managed-vault` (PR #18) and `feat/slint-s2-editing-tools`
+  (editing, groups, generators, keyfiles, KDBX 3.1 upgrade, attachments, history,
+  with `docs/screenshots/slint-s1-*.png` and `slint-s2-*.png`).
+  S3–S5 remain pending; Iced remains default. Use [SLINT_PARITY.md](SLINT_PARITY.md) for the exact
   retained oracle tests, reproduction commands and missing replacement coverage.
 
 - **KMP/Compose retired:** the `kmp/` tree, dedicated Rust JSON-RPC service and

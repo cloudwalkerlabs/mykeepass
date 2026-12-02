@@ -226,6 +226,10 @@ fn software_layouts_about_and_s1_workspace() -> Result<(), Box<dyn std::error::E
     );
     github.set_field("Recovery Hint", plain("Stored in offline safe #2"));
     let github_uuid = vault.add_entry(work_uuid, github)?;
+    // Update once to generate a real history snapshot for S2 inspector rendering.
+    vault.update_entry(github_uuid, |entry| {
+        entry.set_field(FIELD_PASSWORD, protected("S3cur3-Passphrase-42-Rotated!"));
+    })?;
     vault.attach_file(github_uuid, "recovery-codes.txt", vec![b'x'; 2048], false)?;
 
     // Entry 2: Banking login
@@ -259,9 +263,48 @@ fn software_layouts_about_and_s1_workspace() -> Result<(), Box<dyn std::error::E
     let ws_min = render(&window, 920, 620);
     capture("s1-workspace-minimum", &ws_min)?;
 
+    // 5. S2 Editing & Tools rendered states
+    // 5a. History & Attachments inspector
+    let hist_shot = render(&window, 1160, 760);
+    capture("s2-history-attachments", &hist_shot)?;
+
+    // 5b. Entry editor panel
+    ui.set_editing_entry(true);
+    ui.set_editor_is_new(false);
+    ui.set_editor_title("GitHub Cloudwalker".into());
+    ui.set_editor_username("dev@cloudwalkerlabs.example".into());
+    ui.set_editor_password("S3cur3-Passphrase-42-Rotated!".into());
+    ui.set_editor_url("https://github.com/organizations/cloudwalkerlabs".into());
+    ui.set_editor_tags("work; passkey; git".into());
+    ui.set_editor_notes("Primary developer account with WebAuthn passkey.".into());
+    let editor_shot = render(&window, 1160, 760);
+    assert_ne!(hist_shot.as_bytes(), editor_shot.as_bytes());
+    capture("s2-entry-editor", &editor_shot)?;
+
+    // 5c. Password & Passphrase Generator modal
+    ui.set_generator_visible(true);
+    ui.set_generator_passphrase(true);
+    ui.set_generator_output("copper-velvet-harbor-quartz-lantern-74".into());
+    ui.set_generator_entropy("84 bits entropy".into());
+    let gen_shot = render(&window, 1160, 760);
+    assert_ne!(editor_shot.as_bytes(), gen_shot.as_bytes());
+    capture("s2-generator", &gen_shot)?;
+    ui.set_generator_visible(false);
+    ui.set_editing_entry(false);
+
+    // 5d. Legacy KDBX 3.1 upgrade banner
+    ui.set_vault_is_legacy(true);
+    ui.set_vault_format("KDBX 3.1".into());
+    let legacy_shot = render(&window, 1160, 760);
+    capture("s2-legacy-upgrade", &legacy_shot)?;
+    ui.set_vault_is_legacy(false);
+
     // Locking clears all secrets and models from the Slint view.
     clear_workspace_secrets(&ui);
     assert!(!ui.get_has_selected_entry());
+    assert!(!ui.get_editing_entry());
+    assert!(ui.get_editor_password().is_empty());
+    assert!(ui.get_generator_output().is_empty());
     assert!(ui.get_detail_password().is_empty());
     assert!(!ui.get_detail_password_revealed());
 

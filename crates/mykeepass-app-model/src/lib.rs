@@ -5,6 +5,7 @@
 //! UI toolkit, JSON-RPC, or native desktop dependencies.
 
 pub mod controller;
+pub mod editing;
 pub mod projection;
 pub mod provider;
 
@@ -12,6 +13,7 @@ pub use controller::{
     AppCommand, AppController, AppEvent, ControllerConfig, EventCallback, OpenedVaultSummary,
     REGISTRY_PAGE_SIZE, RegistryVaultSummary, StartupSnapshot, load_startup_page,
 };
+pub use editing::{CustomFieldInput, EntryDraftInput, apply_draft_to_entry};
 pub use projection::{
     AttachmentView, CustomFieldView, ENTRY_PAGE_SIZE, EntryDetailView, EntryFilter, EntryRowView,
     GroupNodeView, HistoryItemView, PasskeySummary, ProjectionCache, ProjectionRequest,

@@ -27,7 +27,19 @@ S0–S4's acceptance evidence exists; do not infer completion from a screenshot.
     lock-during-unlock late-delivery revocation, and 10,000-entry search.
   - Software-rendered screenshots retained under `docs/screenshots/slint-s1-*.png`
     (`onboarding-create`, `unlock`, `workspace-light`, `workspace-dark`, `workspace-minimum`).
-  - S2–S5 remain pending; Iced remains the default desktop shell.
+- **S2 implemented** on stacked branch `feat/slint-s2-editing-tools` (based on `feat/slint-s1-managed-vault`):
+  - Added `mykeepass-app-model::editing` and serialized `VaultWorker` mutation
+    commands for group CRUD, entry CRUD/move/delete/recycle, lossless custom
+    field/passkey preservation, password & passphrase generation, atomic
+    zeroized v2 XML keyfile generation, KDBX 3.1 → 4.1 upgrade, zeroized
+    attachment import/export/remove, and history inspection/restore.
+  - Added Slint Entry Editor, `+ Group` bar, KDBX 3.1 upgrade banner,
+    Attachments remove & History restore controls, and Password/Passphrase
+    Generator modal overlay.
+  - Controller tests (`controller_s2.rs`) and rendered screenshots
+    (`docs/screenshots/slint-s2-*.png`: `entry-editor`, `generator`,
+    `history-attachments`, `legacy-upgrade`) pass.
+  - S3–S5 remain pending; Iced remains the default desktop shell.
 - Continuation PR: [#16 — Slint S0 foundation and screenshots](https://github.com/cloudwalkerlabs/mykeepass/pull/16)
   (merged into `bf5fe07`). Previous branch: `feat/slint-desktop`.
   Continue from `feat/slint-native-baselines`; finish the S0 exit list.
