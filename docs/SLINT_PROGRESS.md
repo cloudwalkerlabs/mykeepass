@@ -20,6 +20,28 @@ S0–S4's acceptance evidence exists; do not infer completion from a screenshot.
 - Continuation PR: [#17 — registry paging, native smoke and baseline evidence](https://github.com/cloudwalkerlabs/mykeepass/pull/17)
   (draft). All commits are on `feat/slint-native-baselines`.
 
+## Stop checkpoint — owner requested pause (2026-12-02)
+
+All continuation work is committed on `feat/slint-native-baselines`, draft
+PR #17. The isolated Linux staging, private display session and temporary
+portal mount were removed; no remote task build/test process remains running.
+The final macOS native 10k production-KDF diagnostic finished: 20 unlock frame
+acknowledgements, median **260.070 ms**, p95 **269.409 ms**; each process also ran
+50 changed-query searches. [Raw samples](benchmarks/slint-s0/macos-vault-diagnostic.json)
+record capture overhead and overlapping local compilation/testing. These are
+unpackaged diagnostics, not accepted resource measurements.
+
+Next agent:
+1. Read PR #17 CI; fix any failures and review Windows native PNG artifact.
+2. Finish S0 resource measurement: paired protocol, sampled process-tree peak
+   RSS, 30-second unlocked and locked tray-only steady memory, installed sizes,
+   packaged startup, native/installed attribution. Windows resource baseline
+   alone is waived by the owner. Existing startup/frame-ack/headless diagnostics
+   must not be relabelled as those gates.
+3. After S0 acceptance, extract the existing managed/vault/projection worker path
+   into the toolkit-independent model and implement S1. Follow S2–S5 sequentially;
+   keep Iced default until qualification. No S1–S5 code has landed in this PR.
+
 ## Current implementation
 
 - Separate `mykeepass-slint-view` and opt-in `mykeepass-slint-app` crates.

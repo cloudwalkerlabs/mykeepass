@@ -1,0 +1,206 @@
+{
+  "revision": "f545150",
+  "os": "macOS-27.2-arm64-arm-64bit",
+  "machine": "arm64",
+  "renderer": "Iced tiny-skia",
+  "build": "cargo build --release --locked; native isolated_iced_bench",
+  "vault": "10000 synthetic entries; production Argon2id 64 MiB / 2 iterations / 4 lanes",
+  "native_services": "memory clipboard/keychain; no tray; unavailable biometrics",
+  "limitations": [
+    "unpackaged unsigned benchmark",
+    "typed search dispatch and screenshot readback included; not physical input-to-visible",
+    "idle_seconds=0; no steady RSS or tray-only measurement",
+    "no RSS sampling or acceptance assertion",
+    "concurrent compilation/testing; diagnostic only, not acceptance evidence"
+  ],
+  "samples": [
+    {
+      "unlock_frame_ack_ms": 269.409,
+      "search": {
+        "n": 50.0,
+        "median_ms": 207.237,
+        "p95_ms": 220.426
+      },
+      "process_exit_ms": 11074.681875
+    },
+    {
+      "unlock_frame_ack_ms": 264.189,
+      "search": {
+        "n": 50.0,
+        "median_ms": 197.344,
+        "p95_ms": 212.856
+      },
+      "process_exit_ms": 10832.896083
+    },
+    {
+      "unlock_frame_ack_ms": 263.827,
+      "search": {
+        "n": 50.0,
+        "median_ms": 196.748,
+        "p95_ms": 214.583
+      },
+      "process_exit_ms": 10787.341083000001
+    },
+    {
+      "unlock_frame_ack_ms": 255.8,
+      "search": {
+        "n": 50.0,
+        "median_ms": 203.447,
+        "p95_ms": 222.739
+      },
+      "process_exit_ms": 11007.006292
+    },
+    {
+      "unlock_frame_ack_ms": 275.22,
+      "search": {
+        "n": 50.0,
+        "median_ms": 200.499,
+        "p95_ms": 215.229
+      },
+      "process_exit_ms": 10952.919667000004
+    },
+    {
+      "unlock_frame_ack_ms": 261.59,
+      "search": {
+        "n": 50.0,
+        "median_ms": 199.085,
+        "p95_ms": 209.906
+      },
+      "process_exit_ms": 10842.503167000004
+    },
+    {
+      "unlock_frame_ack_ms": 259.537,
+      "search": {
+        "n": 50.0,
+        "median_ms": 199.65,
+        "p95_ms": 211.68
+      },
+      "process_exit_ms": 10845.350667000006
+    },
+    {
+      "unlock_frame_ack_ms": 254.68,
+      "search": {
+        "n": 50.0,
+        "median_ms": 199.171,
+        "p95_ms": 211.18
+      },
+      "process_exit_ms": 10820.948834000006
+    },
+    {
+      "unlock_frame_ack_ms": 258.828,
+      "search": {
+        "n": 50.0,
+        "median_ms": 207.233,
+        "p95_ms": 232.074
+      },
+      "process_exit_ms": 11256.47129100001
+    },
+    {
+      "unlock_frame_ack_ms": 261.008,
+      "search": {
+        "n": 50.0,
+        "median_ms": 199.539,
+        "p95_ms": 211.717
+      },
+      "process_exit_ms": 10827.478833000001
+    },
+    {
+      "unlock_frame_ack_ms": 260.603,
+      "search": {
+        "n": 50.0,
+        "median_ms": 199.003,
+        "p95_ms": 210.404
+      },
+      "process_exit_ms": 10849.798042000004
+    },
+    {
+      "unlock_frame_ack_ms": 256.223,
+      "search": {
+        "n": 50.0,
+        "median_ms": 204.715,
+        "p95_ms": 220.592
+      },
+      "process_exit_ms": 11148.037583000005
+    },
+    {
+      "unlock_frame_ack_ms": 258.961,
+      "search": {
+        "n": 50.0,
+        "median_ms": 207.841,
+        "p95_ms": 221.193
+      },
+      "process_exit_ms": 11260.538249999996
+    },
+    {
+      "unlock_frame_ack_ms": 267.379,
+      "search": {
+        "n": 50.0,
+        "median_ms": 208.371,
+        "p95_ms": 221.391
+      },
+      "process_exit_ms": 11259.073625000014
+    },
+    {
+      "unlock_frame_ack_ms": 255.792,
+      "search": {
+        "n": 50.0,
+        "median_ms": 207.445,
+        "p95_ms": 221.78
+      },
+      "process_exit_ms": 11198.890790999996
+    },
+    {
+      "unlock_frame_ack_ms": 256.203,
+      "search": {
+        "n": 50.0,
+        "median_ms": 206.469,
+        "p95_ms": 220.668
+      },
+      "process_exit_ms": 11168.006167000016
+    },
+    {
+      "unlock_frame_ack_ms": 245.597,
+      "search": {
+        "n": 50.0,
+        "median_ms": 207.252,
+        "p95_ms": 220.592
+      },
+      "process_exit_ms": 11235.78279100002
+    },
+    {
+      "unlock_frame_ack_ms": 253.909,
+      "search": {
+        "n": 50.0,
+        "median_ms": 210.68,
+        "p95_ms": 217.856
+      },
+      "process_exit_ms": 11315.375541999998
+    },
+    {
+      "unlock_frame_ack_ms": 264.159,
+      "search": {
+        "n": 50.0,
+        "median_ms": 204.909,
+        "p95_ms": 219.015
+      },
+      "process_exit_ms": 11214.535667000007
+    },
+    {
+      "unlock_frame_ack_ms": 262.015,
+      "search": {
+        "n": 50.0,
+        "median_ms": 204.793,
+        "p95_ms": 217.323
+      },
+      "process_exit_ms": 11091.585707999997
+    }
+  ],
+  "unlock_frame_ack": {
+    "n": 20,
+    "median_ms": 260.07,
+    "p95_ms": 269.409
+  },
+  "hardware": "Mac15,11 Apple M3 Max 36 GiB RAM",
+  "power_state": "AC; diagnostic compilation/testing overlapped part of capture",
+  "reproduction": "gen_synthetic_vault <fresh-temp>/synthetic.kdbx; 20 fresh processes of isolated_iced_bench --data-dir <fresh-temp>/<sample> --vault <synthetic.kdbx> --password-env MYKEEPASS_BENCH_PASSWORD --idle-seconds 0; synthetic password synthetic-m0-only"
+}
