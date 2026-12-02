@@ -139,7 +139,11 @@ create collisions, concurrent revisions, conflict history, tombstones,
 attachments, persisted reopen, key mismatch, and corrupt storage. Iced tests
 cover first launch, provider onboarding, offline restart/unlock, staged recovery,
 change-storage, unsynced removal, and cancelling stalled transport on lock.
-Existing responsiveness regressions remain required. Capture actual tiny-skia
+Existing responsiveness regressions remain required. macOS arm64 validation
+passes formatting, strict workspace Clippy, workspace tests, dependency boundaries,
+audit (eight permitted warnings), license generation, Protocol v1, and the
+required JVM/Compose/desktop tests with JDK 21. The final Iced suite passes
+54 GUI regressions (three opt-in captures ignored). Capture actual tiny-skia
 previews with the ignored `capture_managed_storage` test and an isolated
 `MYKEEPASS_SCREENSHOT_DIR`; reviewed images live under `docs/screenshots/managed-*`.
 
