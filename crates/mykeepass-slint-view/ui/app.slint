@@ -1,0 +1,117 @@
+import { AboutSlint, Button, Spinner, ScrollView } from "std-widgets.slint";
+
+export struct VaultRow {
+    name: string,
+    provider: string,
+}
+
+export component AppWindow inherits Window {
+    title: "MyKeePass · Slint preview";
+    preferred-width: 1100px;
+    preferred-height: 740px;
+    min-width: 920px;
+    min-height: 620px;
+    background: root.dark ? #191c1b : #f5f4f0;
+    default-font-family: "sans-serif";
+    default-font-size: 15px;
+
+    in property <bool> dark: false;
+    in property <bool> busy: true;
+    in property <string> error;
+    in property <[VaultRow]> vaults;
+    in-out property <bool> about-visible: false;
+    callback retry();
+
+    property <color> ink: root.dark ? #edf0e9 : #202c25;
+    property <color> muted: root.dark ? #acb7ad : #617066;
+    property <color> surface: root.dark ? #232925 : #ffffff;
+    property <color> line: root.dark ? #39453c : #dce2da;
+
+    MenuBar {
+        Menu {
+            title: @tr("Help");
+            MenuItem {
+                title: @tr("About MyKeePass");
+                activated => { root.about-visible = true; }
+            }
+        }
+    }
+
+    VerticalLayout {
+        padding: 32px;
+        spacing: 24px;
+        HorizontalLayout {
+            spacing: 14px;
+            Rectangle {
+                width: 44px; height: 44px; border-radius: 12px;
+                background: #305c43;
+                Text { text: "M"; color: white; font-size: 25px; font-weight: 700;
+                    horizontal-alignment: center; vertical-alignment: center; }
+            }
+            VerticalLayout {
+                Text { text: "MyKeePass"; color: root.ink; font-size: 23px; font-weight: 700; }
+                Text { text: @tr("Your vaults, under your control"); color: root.muted; }
+            }
+            Rectangle { horizontal-stretch: 1; background: transparent; }
+            Button { text: @tr("About"); clicked => { root.about-visible = true; } }
+        }
+        Rectangle { height: 1px; background: root.line; }
+        if root.busy: VerticalLayout {
+            alignment: center; spacing: 18px;
+            Spinner { width: 32px; height: 32px; }
+            Text { text: @tr("Loading your vault registry…"); color: root.ink; horizontal-alignment: center; }
+        }
+        if !root.busy && root.error != "": VerticalLayout {
+            alignment: center; spacing: 16px;
+            Text { text: @tr("Unable to load vaults"); color: root.ink; font-size: 24px; horizontal-alignment: center; }
+            Text { text: root.error; color: root.muted; wrap: word-wrap; horizontal-alignment: center; }
+            Button { text: @tr("Retry"); clicked => { root.retry(); } }
+        }
+        if !root.busy && root.error == "": VerticalLayout {
+            spacing: 16px;
+            Text { text: root.vaults.length == 0 ? @tr("A private place for your passwords") : @tr("Your vaults");
+                color: root.ink; font-size: 30px; font-weight: 700; }
+            Text { text: root.vaults.length == 0 ? @tr("Keep your passwords in encrypted KeePass vaults, with private offline copies.") : @tr("Encrypted working copies are kept on this device for offline access.");
+                color: root.muted; wrap: word-wrap; }
+            if root.vaults.length == 0: Rectangle {
+                background: root.surface; border-color: root.line; border-width: 1px;
+                border-radius: 12px; vertical-stretch: 1;
+                VerticalLayout {
+                    padding: 36px; alignment: center; spacing: 16px;
+                    Text { text: @tr("No vaults registered yet"); color: root.ink; font-size: 22px;
+                        font-weight: 600; horizontal-alignment: center; }
+                    Text { text: @tr("Vault creation and unlock are being migrated from the Iced desktop app.");
+                        color: root.muted; wrap: word-wrap; horizontal-alignment: center; }
+                }
+            }
+            if root.vaults.length > 0: ScrollView {
+                for vault in root.vaults: Rectangle {
+                    height: 80px; background: root.surface;
+                    border-color: root.line; border-width: 1px;
+                    VerticalLayout {
+                        padding: 18px; spacing: 6px;
+                        Text { text: vault.name; color: root.ink; font-size: 18px; font-weight: 600; }
+                        Text { text: vault.provider; color: root.muted; }
+                    }
+                }
+            }
+        }
+        Text { text: @tr("Slint migration preview · Iced remains the default desktop app");
+            color: root.muted; font-size: 13px; }
+    }
+
+    if root.about-visible: Rectangle {
+        background: root.surface;
+        border-color: root.line; border-width: 1px; border-radius: 12px;
+        width: 580px; height: 380px;
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        VerticalLayout {
+            padding: 28px; spacing: 16px;
+            Text { text: @tr("About MyKeePass"); color: root.ink; font-size: 25px; font-weight: 700; }
+            Text { text: @tr("A pure-Rust KeePass password manager.\nProject source licensed under MIT."); color: root.muted; wrap: word-wrap; }
+            AboutSlint { }
+            Button { text: @tr("Close"); clicked => { root.about-visible = false; } }
+        }
+    }
+}

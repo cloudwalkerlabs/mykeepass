@@ -11,7 +11,9 @@ hard invariants.
   integration. Follow [SLINT_MIGRATION.md](SLINT_MIGRATION.md): S0 dependencies,
   licensing/generated-code policy and baselines; S1 managed-vault slice; S2
   editing/tools; S3 storage/native parity; S4 qualification; S5 default cutover.
-  Production Slint implementation has not started. Iced remains the working
+  S0 implementation is in progress on `feat/slint-desktop`; see the live
+  [implementation log](SLINT_PROGRESS.md) for code, checks, blockers and the
+  next ready task. Iced remains the working
   default until every desktop parity/security/resource/release gate passes.
   Mobile implementation is deferred; keep the core/controller boundaries reusable.
   Disposable Slint POCs were reviewed and discarded, not promoted to production.
@@ -21,7 +23,8 @@ hard invariants.
   script and JVM/Gradle CI jobs are removed. Historical ADRs 0007/0008 are marked
   superseded; their code/evidence remains in Git history. The workspace again
   has no active unsafe exception. The future generated-only Slint exception must
-  be implemented/enforced in S0; it is not present in current code.
+  be implemented/enforced in S0; the generated-only view boundary is now being
+  introduced and validated (see SLINT_PROGRESS).
 
 - **Managed vault storage S1–S3 implemented in Iced:**
   [ADR 0009](adr/0009-private-working-copy-and-unified-storage-sync.md) now has
@@ -223,7 +226,8 @@ when its dependencies/code land:
 
 ## What to build next
 
-Start [Slint S0](SLINT_MIGRATION.md#s0--establish-production-dependencies-and-policy)
+Finish [Slint S0](SLINT_MIGRATION.md#s0--establish-production-dependencies-and-policy)
+using the current [implementation handoff](SLINT_PROGRESS.md),
 with the dependency/license/generated-code boundary, opt-in desktop launcher,
 parity mapping and native Iced baselines. Follow S1–S5 to replace Iced; do not
 restart the retired Compose migration or add mobile targets.

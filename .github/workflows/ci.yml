@@ -71,13 +71,9 @@ jobs:
             fi
           done
 
-          # Every remaining workspace crate inherits unsafe_code = forbid.
-          for manifest in crates/*/Cargo.toml; do
-            if ! grep -q '^workspace = true$' "$manifest" || grep -q 'unsafe_code' "$manifest"; then
-              echo "Crate manifest $manifest violates workspace unsafe_code = forbid policy"
-              exit 1
-            fi
-          done
+          # ADR 0010: exactly one generated-only view crate uses deny. Every
+          # other crate and the view build script retain forbid.
+          python3 tools/check_slint_policy.py
 
           cargo audit --deny unsound
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
