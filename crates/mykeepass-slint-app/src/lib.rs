@@ -11,13 +11,13 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use mykeepass_app_model::{
-    AppCommand, AppController, AppEvent, EntryFilter, OpenedVaultSummary, StartupSnapshot,
-    StorageDestination, WorkspacePage,
+    AppCommand, AppController, AppEvent, EntryDraftInput, EntryFilter, OpenedVaultSummary,
+    StartupSnapshot, StorageDestination, WorkspacePage,
 };
-use mykeepass_core::{PlatformError, SecretStore};
+use mykeepass_core::{PassphraseConfig, PasswordConfig, PlatformError, SecretStore};
 use mykeepass_desktop_config::{AppPaths, WebDavAuthKind, WebDavSyncSettings};
 use mykeepass_slint_view::{
-    AppWindow, AttachmentRow, CustomFieldRow, EntryRow, GroupRow, VaultRow,
+    AppWindow, AttachmentRow, CustomFieldRow, EntryRow, GroupRow, HistoryRow, VaultRow,
 };
 use secrecy::{ExposeSecret, SecretString};
 use slint::{ComponentHandle, VecModel};
@@ -98,6 +98,7 @@ pub fn apply_startup(ui: &AppWindow, snapshot: StartupSnapshot) {
 }
 
 /// Apply a bounded workspace projection page on the UI thread.
+#[allow(clippy::too_many_lines)]
 pub fn apply_workspace_page(ui: &AppWindow, page: &WorkspacePage) {
     ui.set_busy(false);
     ui.set_error("".into());
@@ -192,6 +193,26 @@ pub fn apply_workspace_page(ui: &AppWindow, page: &WorkspacePage) {
             })
             .collect();
         ui.set_detail_attachments(Rc::new(VecModel::from(att_rows)).into());
+
+        let hist_rows: Vec<HistoryRow> = detail
+            .history
+            .iter()
+            .rev()
+            .map(|h| HistoryRow {
+                index: i32::try_from(h.index).unwrap_or(0),
+                title: h.title.clone().into(),
+                username: h.username.clone().into(),
+                modified: h
+                    .modified_at
+                    .map_or_else(
+                        || "Unknown date".into(),
+                        |dt| dt.format("%Y-%m-%d %H:%M UTC").to_string(),
+                    )
+                    .into(),
+                password_differs: h.password_differs,
+            })
+            .collect();
+        ui.set_detail_history(Rc::new(VecModel::from(hist_rows)).into());
     } else {
         clear_entry_detail(ui);
     }
@@ -210,6 +231,18 @@ pub fn clear_workspace_secrets(ui: &AppWindow) {
     ui.set_active_filter(0);
     ui.set_groups(Rc::new(VecModel::<GroupRow>::default()).into());
     ui.set_entries(Rc::new(VecModel::<EntryRow>::default()).into());
+    ui.set_editing_entry(false);
+    ui.set_editor_title("".into());
+    ui.set_editor_username("".into());
+    ui.set_editor_password("".into());
+    ui.set_editor_show_password(false);
+    ui.set_editor_url("".into());
+    ui.set_editor_tags("".into());
+    ui.set_editor_notes("".into());
+    ui.set_new_group_name("".into());
+    ui.set_generator_visible(false);
+    ui.set_generator_output("".into());
+    ui.set_generator_entropy("".into());
     clear_entry_detail(ui);
 }
 
@@ -229,6 +262,7 @@ fn clear_entry_detail(ui: &AppWindow) {
     ui.set_detail_passkey_cred("".into());
     ui.set_detail_custom_fields(Rc::new(VecModel::<CustomFieldRow>::default()).into());
     ui.set_detail_attachments(Rc::new(VecModel::<AttachmentRow>::default()).into());
+    ui.set_detail_history(Rc::new(VecModel::<HistoryRow>::default()).into());
     ui.set_detail_history_count(0);
 }
 
@@ -277,6 +311,7 @@ pub fn load_startup_page(data_dir: PathBuf, page: i32) -> Result<StartupSnapshot
 
 #[derive(Default)]
 struct QueryState {
+    root_group: Option<Uuid>,
     group: Option<Uuid>,
     selected: Option<Uuid>,
     query: String,
@@ -565,6 +600,215 @@ pub fn wire_callbacks(ui: &AppWindow, controller: &Arc<AppController>) {
             ctrl.submit(AppCommand::LockVault);
         });
     }
+
+    // S2: Create group
+    {
+        let weak = ui.as_weak();
+        let ctrl = Arc::clone(controller);
+        let qs = Rc::clone(&query_state);
+        ui.on_create_group(move |name| {
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            let Some(ui) = weak.upgrade() else { return };
+            let parent = qs.borrow().group.or(qs.borrow().root_group).or_else(|| {
+                let groups = ui.get_groups();
+                (slint::Model::row_count(&groups) > 0)
+                    .then(|| slint::Model::row_data(&groups, 0))
+                    .flatten()
+                    .and_then(|g| Uuid::parse_str(g.uuid.as_str()).ok())
+            });
+            if let Some(parent_uuid) = parent {
+                ui.set_new_group_name("".into());
+                ctrl.submit(AppCommand::CreateGroup {
+                    parent_uuid,
+                    name: trimmed.to_owned(),
+                });
+            }
+        });
+    }
+
+    // S2: Start new entry
+    {
+        let weak = ui.as_weak();
+        ui.on_start_new_entry(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_error("".into());
+                ui.set_editor_is_new(true);
+                ui.set_editor_title("".into());
+                ui.set_editor_username("".into());
+                ui.set_editor_password("".into());
+                ui.set_editor_show_password(false);
+                ui.set_editor_url("".into());
+                ui.set_editor_tags("".into());
+                ui.set_editor_notes("".into());
+                ui.set_editing_entry(true);
+            }
+        });
+    }
+
+    // S2: Start edit selected entry
+    {
+        let weak = ui.as_weak();
+        ui.on_start_edit_entry(move || {
+            if let Some(ui) = weak.upgrade()
+                && ui.get_has_selected_entry()
+            {
+                ui.set_error("".into());
+                ui.set_editor_is_new(false);
+                ui.set_editor_title(ui.get_detail_title());
+                ui.set_editor_username(ui.get_detail_username());
+                ui.set_editor_password(ui.get_detail_password());
+                ui.set_editor_show_password(false);
+                ui.set_editor_url(ui.get_detail_url());
+                ui.set_editor_tags(ui.get_detail_tags());
+                ui.set_editor_notes(ui.get_detail_notes());
+                ui.set_editing_entry(true);
+            }
+        });
+    }
+
+    // S2: Cancel edit entry
+    {
+        let weak = ui.as_weak();
+        ui.on_cancel_edit_entry(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_editing_entry(false);
+                ui.set_editor_password("".into());
+                ui.set_editor_show_password(false);
+                ui.set_error("".into());
+            }
+        });
+    }
+
+    // S2: Save entry draft
+    {
+        let weak = ui.as_weak();
+        let ctrl = Arc::clone(controller);
+        let qs = Rc::clone(&query_state);
+        ui.on_save_entry_draft(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let st = qs.borrow();
+            let group_uuid = st.group.or(st.root_group).or_else(|| {
+                let groups = ui.get_groups();
+                (slint::Model::row_count(&groups) > 0)
+                    .then(|| slint::Model::row_data(&groups, 0))
+                    .flatten()
+                    .and_then(|g| Uuid::parse_str(g.uuid.as_str()).ok())
+            });
+            let Some(group_uuid) = group_uuid else {
+                ui.set_error("No group available to store entry".into());
+                return;
+            };
+            let editing_uuid = if ui.get_editor_is_new() {
+                None
+            } else {
+                st.selected
+            };
+            ctrl.submit(AppCommand::SaveEntry(EntryDraftInput {
+                editing_uuid,
+                group_uuid,
+                title: ui.get_editor_title().to_string(),
+                username: ui.get_editor_username().to_string(),
+                password: SecretString::from(ui.get_editor_password().to_string()),
+                url: ui.get_editor_url().to_string(),
+                tags: ui.get_editor_tags().to_string(),
+                notes: ui.get_editor_notes().to_string(),
+                custom_fields: Vec::new(),
+            }));
+        });
+    }
+
+    // S2: Delete selected entry
+    {
+        let ctrl = Arc::clone(controller);
+        let qs = Rc::clone(&query_state);
+        ui.on_delete_selected_entry(move || {
+            if let Some(entry_uuid) = qs.borrow().selected {
+                ctrl.submit(AppCommand::DeleteEntry {
+                    entry_uuid,
+                    permanent: false,
+                });
+            }
+        });
+    }
+
+    // S2: Upgrade KDBX 3.1 -> 4.1
+    {
+        let ctrl = Arc::clone(controller);
+        ui.on_upgrade_vault_v4(move || {
+            ctrl.submit(AppCommand::UpgradeVaultToV4_1);
+        });
+    }
+
+    // S2: Remove attachment
+    {
+        let ctrl = Arc::clone(controller);
+        let qs = Rc::clone(&query_state);
+        ui.on_remove_attachment(move |name| {
+            if let Some(entry_uuid) = qs.borrow().selected {
+                ctrl.submit(AppCommand::RemoveAttachment {
+                    entry_uuid,
+                    name: name.to_string(),
+                });
+            }
+        });
+    }
+
+    // S2: Restore history snapshot
+    {
+        let ctrl = Arc::clone(controller);
+        let qs = Rc::clone(&query_state);
+        ui.on_restore_history(move |idx| {
+            if let (Some(entry_uuid), Ok(history_index)) =
+                (qs.borrow().selected, usize::try_from(idx))
+            {
+                ctrl.submit(AppCommand::RestoreEntryHistory {
+                    entry_uuid,
+                    history_index,
+                });
+            }
+        });
+    }
+
+    // S2: Generator modal
+    {
+        let weak = ui.as_weak();
+        let ctrl = Arc::clone(controller);
+        ui.on_open_generator(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_generator_visible(true);
+                if ui.get_generator_passphrase() {
+                    ctrl.submit(AppCommand::GeneratePassphrase(PassphraseConfig::default()));
+                } else {
+                    ctrl.submit(AppCommand::GeneratePassword(PasswordConfig::default()));
+                }
+            }
+        });
+    }
+    {
+        let ctrl = Arc::clone(controller);
+        ui.on_regenerate_secret(move |passphrase| {
+            if passphrase {
+                ctrl.submit(AppCommand::GeneratePassphrase(PassphraseConfig::default()));
+            } else {
+                ctrl.submit(AppCommand::GeneratePassword(PasswordConfig::default()));
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_apply_generated_secret(move || {
+            if let Some(ui) = weak.upgrade() {
+                let generated = ui.get_generator_output();
+                if !generated.is_empty() {
+                    ui.set_editor_password(generated);
+                }
+                ui.set_generator_visible(false);
+            }
+        });
+    }
 }
 
 /// Applies an [`AppEvent`] on the Slint UI thread, enforcing `session_epoch` guards
@@ -603,6 +847,50 @@ pub fn handle_event(ui: &AppWindow, controller: &AppController, event: AppEvent)
             }
             ui.set_busy(true);
             controller.submit(AppCommand::LoadStartup { page: 0 });
+        }
+        AppEvent::MutationApplied {
+            epoch,
+            notice,
+            page,
+            ..
+        } => {
+            if epoch != controller.session_epoch() || ui.get_screen() != "workspace" {
+                return;
+            }
+            ui.set_editing_entry(false);
+            ui.set_editor_password("".into());
+            ui.set_notice(notice.into());
+            apply_workspace_page(ui, &page);
+        }
+        AppEvent::MutationFailed { epoch, error, .. } => {
+            if epoch != controller.session_epoch() {
+                return;
+            }
+            ui.set_error(error.into());
+        }
+        AppEvent::SecretGenerated { result, .. } => match result {
+            Ok(generated) => {
+                ui.set_generator_output(generated.secret.expose_secret().into());
+                ui.set_generator_entropy(
+                    format!("{:.0} bits entropy", generated.entropy_bits).into(),
+                );
+            }
+            Err(error) => ui.set_error(error.into()),
+        },
+        AppEvent::KeyFileGenerated { result, .. } => match result {
+            Ok(path) => ui.set_notice(format!("Keyfile saved to {}", path.display()).into()),
+            Err(error) => ui.set_error(error.into()),
+        },
+        AppEvent::AttachmentExported { epoch, result, .. } => {
+            if epoch != controller.session_epoch() {
+                return;
+            }
+            match result {
+                Ok(path) => {
+                    ui.set_notice(format!("Exported attachment to {}", path.display()).into());
+                }
+                Err(error) => ui.set_error(error.into()),
+            }
         }
     }
 }

@@ -10,15 +10,18 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use mykeepass_core::managed::{ManagedVault, ManagedVaultStore, StorageBinding};
 use mykeepass_core::{
-    BackupStore, LocalBackupStore, MasterCredentials, SecretStore, VaultService, VaultWorker,
+    BackupStore, GeneratedSecret, LocalBackupStore, MasterCredentials, PassphraseConfig,
+    PasswordConfig, SecretStore, VaultService, VaultWorker, generate_passphrase, generate_password,
 };
 use mykeepass_desktop_config::{AppConfig, AppPaths, ThemePreference};
-use mykeepass_kdbx::{DatabaseConfig, KeyFile};
+use mykeepass_kdbx::{DatabaseConfig, Entry, KeyFile};
 use mykeepass_sync::managed::ManagedSync;
 use secrecy::{ExposeSecret, SecretString};
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
+use crate::editing::{EntryDraftInput, apply_draft_to_entry};
 use crate::projection::{EntryFilter, ProjectionCache, ProjectionRequest, WorkspacePage};
 use crate::provider::{StorageDestination, build_storage_binding, prepare_storage_provider};
 
@@ -132,6 +135,90 @@ pub enum AppCommand {
     },
     /// Lock the active vault (or cancel an in-flight unlock) and drop decrypted state.
     LockVault,
+    /// Create a new subgroup under `parent_uuid` and autosave.
+    CreateGroup {
+        /// Parent group UUID.
+        parent_uuid: Uuid,
+        /// New group name.
+        name: String,
+    },
+    /// Rename an existing group and autosave.
+    RenameGroup {
+        /// Group UUID.
+        group_uuid: Uuid,
+        /// New group name.
+        name: String,
+    },
+    /// Delete or recycle a group and autosave.
+    DeleteGroup {
+        /// Group UUID.
+        group_uuid: Uuid,
+        /// `true` to permanently delete; `false` to move to Recycle Bin when enabled.
+        permanent: bool,
+    },
+    /// Create or update an entry (preserving passkeys/history/unknown XML) and autosave.
+    SaveEntry(EntryDraftInput),
+    /// Delete or recycle an entry and autosave.
+    DeleteEntry {
+        /// Entry UUID.
+        entry_uuid: Uuid,
+        /// `true` to permanently delete; `false` to move to Recycle Bin when enabled.
+        permanent: bool,
+    },
+    /// Move an entry to another group and autosave.
+    MoveEntry {
+        /// Entry UUID.
+        entry_uuid: Uuid,
+        /// Destination group UUID.
+        target_group_uuid: Uuid,
+    },
+    /// Explicitly retry saving the active vault (e.g. after a transient autosave failure).
+    SaveVault,
+    /// Generate a random password on a worker thread.
+    GeneratePassword(PasswordConfig),
+    /// Generate a Diceware passphrase on a worker thread.
+    GeneratePassphrase(PassphraseConfig),
+    /// Generate a v2 XML keyfile atomically in a zeroized buffer on a worker thread.
+    GenerateKeyFile {
+        /// Destination file path.
+        output_path: PathBuf,
+    },
+    /// Upgrade a legacy KDBX 3.1 vault to KDBX 4.1 and persist atomically.
+    UpgradeVaultToV4_1,
+    /// Read a file into a zeroized buffer, attach it to `entry_uuid`, and autosave.
+    ImportAttachment {
+        /// Target entry UUID.
+        entry_uuid: Uuid,
+        /// Attachment filename/key.
+        name: String,
+        /// Source file path on disk.
+        source_path: PathBuf,
+        /// Whether to mark the binary protected.
+        protected: bool,
+    },
+    /// Export an entry's attachment atomically on a worker thread.
+    ExportAttachment {
+        /// Source entry UUID.
+        entry_uuid: Uuid,
+        /// Attachment filename/key.
+        name: String,
+        /// Destination file path on disk.
+        output_path: PathBuf,
+    },
+    /// Remove an attachment from `entry_uuid` and autosave.
+    RemoveAttachment {
+        /// Target entry UUID.
+        entry_uuid: Uuid,
+        /// Attachment filename/key.
+        name: String,
+    },
+    /// Restore a previous history snapshot on `entry_uuid` and autosave.
+    RestoreEntryHistory {
+        /// Target entry UUID.
+        entry_uuid: Uuid,
+        /// Index in `entry.history`.
+        history_index: usize,
+    },
 }
 
 /// Typed Rust events delivered from the controller to the UI or test harness.
@@ -169,6 +256,49 @@ pub enum AppEvent {
         /// Optional error if a pending write failed during lock.
         result: Result<String, String>,
     },
+    /// A serialized vault mutation + autosave succeeded.
+    MutationApplied {
+        /// Session epoch at admission.
+        epoch: u64,
+        /// Operation ID.
+        op_id: u64,
+        /// User-visible notice.
+        notice: String,
+        /// Updated bounded workspace page.
+        page: WorkspacePage,
+    },
+    /// A vault mutation or save failed.
+    MutationFailed {
+        /// Session epoch at admission.
+        epoch: u64,
+        /// Operation ID.
+        op_id: u64,
+        /// Error message.
+        error: String,
+    },
+    /// A password or passphrase was generated off the UI thread.
+    SecretGenerated {
+        /// Operation ID.
+        op_id: u64,
+        /// Generated secret + entropy metadata, or error.
+        result: Result<GeneratedSecret, String>,
+    },
+    /// A v2 XML keyfile was generated atomically on a worker.
+    KeyFileGenerated {
+        /// Operation ID.
+        op_id: u64,
+        /// Written keyfile path, or error.
+        result: Result<PathBuf, String>,
+    },
+    /// An attachment was exported atomically on a worker.
+    AttachmentExported {
+        /// Session epoch at admission.
+        epoch: u64,
+        /// Operation ID.
+        op_id: u64,
+        /// Exported file path, or error.
+        result: Result<PathBuf, String>,
+    },
 }
 
 /// Configuration for constructing an [`AppController`].
@@ -202,6 +332,7 @@ pub type EventCallback = Arc<dyn Fn(AppEvent) + Send + Sync>;
 struct ActiveSession {
     vault: Arc<AsyncMutex<VaultService>>,
     cache: Arc<StdMutex<ProjectionCache>>,
+    last_query: Arc<StdMutex<ProjectionRequest>>,
     _managed: ManagedSync,
     _vault_id: String,
 }
@@ -311,6 +442,7 @@ impl AppController {
 
     /// Submits a typed [`AppCommand`] without blocking the calling thread.
     /// Returns the assigned operation ID.
+    #[allow(clippy::too_many_lines)]
     pub fn submit(&self, command: AppCommand) -> u64 {
         let op_id = self.next_op_id.fetch_add(1, Ordering::AcqRel);
         match command {
@@ -371,6 +503,161 @@ impl AppController {
                 },
             ),
             AppCommand::LockVault => self.spawn_lock(),
+            AppCommand::CreateGroup { parent_uuid, name } => {
+                self.spawn_mutation(op_id, None, move |vault| {
+                    let trimmed = name.trim();
+                    if trimmed.is_empty() {
+                        return Err("Group name cannot be empty".into());
+                    }
+                    vault
+                        .create_group(parent_uuid, trimmed)
+                        .map_err(|e| e.to_string())?;
+                    vault.save().map_err(|e| e.to_string())?;
+                    Ok((format!("Created group '{trimmed}'"), None))
+                });
+            }
+            AppCommand::RenameGroup { group_uuid, name } => {
+                self.spawn_mutation(op_id, None, move |vault| {
+                    let trimmed = name.trim();
+                    if trimmed.is_empty() {
+                        return Err("Group name cannot be empty".into());
+                    }
+                    vault
+                        .rename_group(group_uuid, trimmed)
+                        .map_err(|e| e.to_string())?;
+                    vault.save().map_err(|e| e.to_string())?;
+                    Ok((format!("Renamed group to '{trimmed}'"), None))
+                });
+            }
+            AppCommand::DeleteGroup {
+                group_uuid,
+                permanent,
+            } => {
+                self.spawn_mutation(op_id, None, move |vault| {
+                    vault
+                        .delete_group(group_uuid, permanent)
+                        .map_err(|e| e.to_string())?;
+                    vault.save().map_err(|e| e.to_string())?;
+                    let msg = if permanent {
+                        "Group permanently deleted"
+                    } else {
+                        "Group moved to Recycle Bin"
+                    };
+                    Ok((msg.into(), None))
+                });
+            }
+            AppCommand::SaveEntry(draft) => {
+                self.spawn_mutation(op_id, None, move |vault| {
+                    let target_uuid = if let Some(existing_uuid) = draft.editing_uuid {
+                        let mut apply_err = None;
+                        vault
+                            .update_entry(existing_uuid, |entry| {
+                                if let Err(err) = apply_draft_to_entry(entry, &draft) {
+                                    apply_err = Some(err);
+                                }
+                            })
+                            .map_err(|e| e.to_string())?;
+                        if let Some(err) = apply_err {
+                            return Err(err);
+                        }
+                        // Move entry if its group changed.
+                        let _ = vault.move_entry(existing_uuid, draft.group_uuid);
+                        existing_uuid
+                    } else {
+                        let mut entry = Entry::new();
+                        apply_draft_to_entry(&mut entry, &draft)?;
+                        vault
+                            .add_entry(draft.group_uuid, entry)
+                            .map_err(|e| e.to_string())?
+                    };
+                    vault.save().map_err(|e| e.to_string())?;
+                    let msg = if draft.editing_uuid.is_some() {
+                        "Entry saved"
+                    } else {
+                        "Entry created and saved"
+                    };
+                    Ok((msg.into(), Some(target_uuid)))
+                });
+            }
+            AppCommand::DeleteEntry {
+                entry_uuid,
+                permanent,
+            } => {
+                self.spawn_mutation(op_id, None, move |vault| {
+                    vault
+                        .delete_entry(entry_uuid, permanent)
+                        .map_err(|e| e.to_string())?;
+                    vault.save().map_err(|e| e.to_string())?;
+                    let msg = if permanent {
+                        "Entry permanently deleted"
+                    } else {
+                        "Entry moved to Recycle Bin"
+                    };
+                    Ok((msg.into(), None))
+                });
+            }
+            AppCommand::MoveEntry {
+                entry_uuid,
+                target_group_uuid,
+            } => {
+                self.spawn_mutation(op_id, Some(entry_uuid), move |vault| {
+                    vault
+                        .move_entry(entry_uuid, target_group_uuid)
+                        .map_err(|e| e.to_string())?;
+                    vault.save().map_err(|e| e.to_string())?;
+                    Ok(("Entry moved".into(), Some(entry_uuid)))
+                });
+            }
+            AppCommand::SaveVault => {
+                self.spawn_mutation(op_id, None, move |vault| {
+                    vault.save().map_err(|e| e.to_string())?;
+                    Ok(("Vault saved".into(), None))
+                });
+            }
+            AppCommand::GeneratePassword(cfg) => self.spawn_generate_password(op_id, cfg),
+            AppCommand::GeneratePassphrase(cfg) => self.spawn_generate_passphrase(op_id, cfg),
+            AppCommand::GenerateKeyFile { output_path } => {
+                self.spawn_generate_keyfile(op_id, output_path);
+            }
+            AppCommand::UpgradeVaultToV4_1 => {
+                self.spawn_mutation(op_id, None, move |vault| {
+                    vault.upgrade_to_v4_1().map_err(|e| e.to_string())?;
+                    vault.save().map_err(|e| e.to_string())?;
+                    Ok(("Vault upgraded to KDBX 4.1".into(), None))
+                });
+            }
+            AppCommand::ImportAttachment {
+                entry_uuid,
+                name,
+                source_path,
+                protected,
+            } => self.spawn_import_attachment(op_id, entry_uuid, name, source_path, protected),
+            AppCommand::ExportAttachment {
+                entry_uuid,
+                name,
+                output_path,
+            } => self.spawn_export_attachment(op_id, entry_uuid, name, output_path),
+            AppCommand::RemoveAttachment { entry_uuid, name } => {
+                self.spawn_mutation(op_id, Some(entry_uuid), move |vault| {
+                    vault
+                        .remove_attachment(entry_uuid, &name)
+                        .map_err(|e| e.to_string())?;
+                    vault.save().map_err(|e| e.to_string())?;
+                    Ok((format!("Removed attachment '{name}'"), Some(entry_uuid)))
+                });
+            }
+            AppCommand::RestoreEntryHistory {
+                entry_uuid,
+                history_index,
+            } => {
+                self.spawn_mutation(op_id, Some(entry_uuid), move |vault| {
+                    vault
+                        .restore_entry_history(entry_uuid, history_index)
+                        .map_err(|e| e.to_string())?;
+                    vault.save().map_err(|e| e.to_string())?;
+                    Ok(("History snapshot restored".into(), Some(entry_uuid)))
+                });
+            }
         }
         op_id
     }
@@ -500,15 +787,22 @@ impl AppController {
 
     fn spawn_query(&self, op_id: u64, request: ProjectionRequest) {
         let epoch = self.session_epoch();
-        let (vault, cache) = {
+        let (vault, cache, last_query) = {
             let Ok(guard) = self.active_session.lock() else {
                 return;
             };
             let Some(session) = guard.as_ref() else {
                 return;
             };
-            (Arc::clone(&session.vault), Arc::clone(&session.cache))
+            (
+                Arc::clone(&session.vault),
+                Arc::clone(&session.cache),
+                Arc::clone(&session.last_query),
+            )
         };
+        if let Ok(mut q) = last_query.lock() {
+            *q = request.clone();
+        }
         let session_epoch = Arc::clone(&self.session_epoch);
         let sink = Arc::clone(&self.sink);
 
@@ -566,6 +860,293 @@ impl AppController {
                 epoch: new_epoch,
                 result,
             });
+        });
+    }
+
+    fn spawn_mutation<F>(&self, op_id: u64, fallback_selected: Option<Uuid>, op: F)
+    where
+        F: FnOnce(&mut VaultService) -> Result<(String, Option<Uuid>), String> + Send + 'static,
+    {
+        let epoch = self.session_epoch();
+        let (vault, cache, last_query) = {
+            let Ok(guard) = self.active_session.lock() else {
+                return;
+            };
+            let Some(session) = guard.as_ref() else {
+                (self.sink)(AppEvent::MutationFailed {
+                    epoch,
+                    op_id,
+                    error: "Vault is locked".into(),
+                });
+                return;
+            };
+            (
+                Arc::clone(&session.vault),
+                Arc::clone(&session.cache),
+                Arc::clone(&session.last_query),
+            )
+        };
+        let session_epoch = Arc::clone(&self.session_epoch);
+        let sink = Arc::clone(&self.sink);
+
+        self.spawn_task(async move {
+            let res = VaultWorker::new(vault)
+                .run(move |service| {
+                    let (notice, selected) = match op(service) {
+                        Ok(val) => val,
+                        Err(err) => return Ok(Err(err)),
+                    };
+                    let mut req = last_query
+                        .lock()
+                        .map_or_else(|_| ProjectionRequest::initial(), |g| g.clone());
+                    if let Some(sel) = selected.or(fallback_selected) {
+                        req.selected = Some(sel);
+                    }
+                    let mut cache_guard = cache
+                        .lock()
+                        .map_err(|_| mykeepass_core::VaultError::WorkerFailed)?;
+                    let page = req
+                        .build_page(service, &mut cache_guard)
+                        .map_err(|e| e.to_string());
+                    Ok(page.map(|p| (notice, p)))
+                })
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(std::convert::identity);
+
+            // Reject late completions after lock or session change.
+            if session_epoch.load(Ordering::Acquire) != epoch {
+                return;
+            }
+            match res {
+                Ok((notice, page)) => sink(AppEvent::MutationApplied {
+                    epoch,
+                    op_id,
+                    notice,
+                    page,
+                }),
+                Err(error) => sink(AppEvent::MutationFailed {
+                    epoch,
+                    op_id,
+                    error,
+                }),
+            }
+        });
+    }
+
+    fn spawn_generate_password(&self, op_id: u64, cfg: PasswordConfig) {
+        let sink = Arc::clone(&self.sink);
+        self.spawn_task(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                generate_password(&cfg).map_err(|e| e.to_string())
+            })
+            .await
+            .map_err(|e| format!("Generator worker failed: {e}"))
+            .and_then(std::convert::identity);
+            sink(AppEvent::SecretGenerated { op_id, result });
+        });
+    }
+
+    fn spawn_generate_passphrase(&self, op_id: u64, cfg: PassphraseConfig) {
+        let sink = Arc::clone(&self.sink);
+        self.spawn_task(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                generate_passphrase(&cfg).map_err(|e| e.to_string())
+            })
+            .await
+            .map_err(|e| format!("Generator worker failed: {e}"))
+            .and_then(std::convert::identity);
+            sink(AppEvent::SecretGenerated { op_id, result });
+        });
+    }
+
+    fn spawn_generate_keyfile(&self, op_id: u64, output_path: PathBuf) {
+        let sink = Arc::clone(&self.sink);
+        self.spawn_task(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                let (_kf, xml) = KeyFile::generate_v2();
+                mykeepass_kdbx::atomic_write(&output_path, xml.as_bytes())
+                    .map_err(|e| format!("Failed to write keyfile: {e}"))?;
+                Ok::<_, String>(output_path)
+            })
+            .await
+            .map_err(|e| format!("Keyfile worker failed: {e}"))
+            .and_then(std::convert::identity);
+            sink(AppEvent::KeyFileGenerated { op_id, result });
+        });
+    }
+
+    fn spawn_import_attachment(
+        &self,
+        op_id: u64,
+        entry_uuid: Uuid,
+        name: String,
+        source_path: PathBuf,
+        protected: bool,
+    ) {
+        let epoch = self.session_epoch();
+        let (vault, cache, last_query) = {
+            let Ok(guard) = self.active_session.lock() else {
+                return;
+            };
+            let Some(session) = guard.as_ref() else {
+                (self.sink)(AppEvent::MutationFailed {
+                    epoch,
+                    op_id,
+                    error: "Vault is locked".into(),
+                });
+                return;
+            };
+            (
+                Arc::clone(&session.vault),
+                Arc::clone(&session.cache),
+                Arc::clone(&session.last_query),
+            )
+        };
+        let session_epoch = Arc::clone(&self.session_epoch);
+        let sink = Arc::clone(&self.sink);
+
+        self.spawn_task(async move {
+            // Read file into a Zeroizing buffer on the blocking pool before acquiring the vault lock.
+            let read_res = tokio::task::spawn_blocking(move || {
+                std::fs::read(&source_path)
+                    .map(Zeroizing::new)
+                    .map_err(|e| format!("Failed to read attachment file: {e}"))
+            })
+            .await
+            .map_err(|e| format!("Attachment read worker failed: {e}"))
+            .and_then(std::convert::identity);
+
+            let bytes = match read_res {
+                Ok(b) => b,
+                Err(error) => {
+                    if session_epoch.load(Ordering::Acquire) == epoch {
+                        sink(AppEvent::MutationFailed {
+                            epoch,
+                            op_id,
+                            error,
+                        });
+                    }
+                    return;
+                }
+            };
+
+            // Cancel before mutating the vault if locked during file read.
+            if session_epoch.load(Ordering::Acquire) != epoch {
+                return;
+            }
+
+            let commit_res = VaultWorker::new(vault)
+                .run(move |service| {
+                    let attach_res = service
+                        .attach_file(entry_uuid, name.clone(), bytes.to_vec(), protected)
+                        .and_then(|_| service.save())
+                        .map_err(|e| e.to_string());
+                    if let Err(err) = attach_res {
+                        return Ok(Err(err));
+                    }
+                    let mut req = last_query
+                        .lock()
+                        .map_or_else(|_| ProjectionRequest::initial(), |g| g.clone());
+                    req.selected = Some(entry_uuid);
+                    let mut cache_guard = cache
+                        .lock()
+                        .map_err(|_| mykeepass_core::VaultError::WorkerFailed)?;
+                    let page = req
+                        .build_page(service, &mut cache_guard)
+                        .map_err(|e| e.to_string());
+                    Ok(page.map(|p| (format!("Attached '{name}'"), p)))
+                })
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(std::convert::identity);
+
+            if session_epoch.load(Ordering::Acquire) != epoch {
+                return;
+            }
+            match commit_res {
+                Ok((notice, page)) => sink(AppEvent::MutationApplied {
+                    epoch,
+                    op_id,
+                    notice,
+                    page,
+                }),
+                Err(error) => sink(AppEvent::MutationFailed {
+                    epoch,
+                    op_id,
+                    error,
+                }),
+            }
+        });
+    }
+
+    fn spawn_export_attachment(
+        &self,
+        op_id: u64,
+        entry_uuid: Uuid,
+        name: String,
+        output_path: PathBuf,
+    ) {
+        let epoch = self.session_epoch();
+        let vault = {
+            let Ok(guard) = self.active_session.lock() else {
+                return;
+            };
+            let Some(session) = guard.as_ref() else {
+                (self.sink)(AppEvent::AttachmentExported {
+                    epoch,
+                    op_id,
+                    result: Err("Vault is locked".into()),
+                });
+                return;
+            };
+            Arc::clone(&session.vault)
+        };
+        let session_epoch = Arc::clone(&self.session_epoch);
+        let sink = Arc::clone(&self.sink);
+
+        self.spawn_task(async move {
+            let data_res = VaultWorker::new(vault)
+                .run(move |service| {
+                    Ok(service
+                        .read_attachment(entry_uuid, &name)
+                        .map(|b| Zeroizing::new(b.data.to_vec()))
+                        .map_err(|e| e.to_string()))
+                })
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(std::convert::identity);
+
+            let bytes = match data_res {
+                Ok(b) => b,
+                Err(err) => {
+                    if session_epoch.load(Ordering::Acquire) == epoch {
+                        sink(AppEvent::AttachmentExported {
+                            epoch,
+                            op_id,
+                            result: Err(err),
+                        });
+                    }
+                    return;
+                }
+            };
+
+            let write_res = tokio::task::spawn_blocking(move || {
+                mykeepass_kdbx::atomic_write(&output_path, &bytes)
+                    .map_err(|e| format!("Failed to export attachment: {e}"))?;
+                Ok::<_, String>(output_path)
+            })
+            .await
+            .map_err(|e| format!("Attachment export worker failed: {e}"))
+            .and_then(std::convert::identity);
+
+            if session_epoch.load(Ordering::Acquire) == epoch {
+                sink(AppEvent::AttachmentExported {
+                    epoch,
+                    op_id,
+                    result: write_res,
+                });
+            }
         });
     }
 }
@@ -908,6 +1489,7 @@ async fn run_open_managed(
     let session = ActiveSession {
         vault: vault_arc,
         cache: cache_arc,
+        last_query: Arc::new(StdMutex::new(ProjectionRequest::initial())),
         _managed: final_managed,
         _vault_id: summary.vault_id.clone(),
     };
