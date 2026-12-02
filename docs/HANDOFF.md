@@ -11,18 +11,26 @@ hard invariants.
   integration. Follow [SLINT_MIGRATION.md](SLINT_MIGRATION.md): S0 dependencies,
   licensing/generated-code policy and baselines; S1 managed-vault slice; S2
   editing/tools; S3 storage/native parity; S4 qualification; S5 default cutover.
-  S0 implementation is in progress on `feat/slint-desktop`; see the live
+  S0 foundation merged in PR #16 (`bf5fe07`); continuation is on
+  `feat/slint-native-baselines`. See the live
   [implementation log](SLINT_PROGRESS.md) for code, checks, blockers and the
   next ready task. Iced remains the working
   default until every desktop parity/security/resource/release gate passes.
   Mobile implementation is deferred; keep the core/controller boundaries reusable.
   Disposable Slint POCs were reviewed and discarded, not promoted to production.
-  Current S0 checkpoint `c1f3321` has the pinned software shell, generated-code
-  and license guards, shared desktop-config extraction, startup/render tests
-  and reviewed `docs/screenshots/slint-s0-*` images. Local strict Clippy and
-  151 workspace tests pass. S0 native baselines/three-OS qualification remain
-  open; S1–S5 have not started. Use [SLINT_PARITY.md](SLINT_PARITY.md) for the
-  exact retained oracle tests and missing replacement coverage.
+  S0 continuation PR [#17](https://github.com/cloudwalkerlabs/mykeepass/pull/17)
+  adds bounded registry paging, shared native window/startup bindings, isolated
+  native smoke captures and corrected/reproducible Iced diagnostics. Actual
+  macOS and Linux winit/software startup captures and 20-process Iced startup
+  diagnostic reports are retained under `docs/screenshots/slint-s0-*` and
+  `docs/benchmarks/slint-s0/`. Local workspace tests (152 passed), strict Clippy,
+  audit, license generation and 13 policy/tool tests pass. The final Linux
+  Slint release suite passes in a private display/service-disabled D-Bus session.
+  PR #16 Linux/Windows CI passed; #17's new native CI results are tracked in the
+  implementation log. The owner waived Windows **resource baselines**, not its
+  other gates. S0 full resource/installed-attribution qualification remains open;
+  S1–S5 have not started. Use [SLINT_PARITY.md](SLINT_PARITY.md) for the exact
+  retained oracle tests, reproduction commands and missing replacement coverage.
 
 - **KMP/Compose retired:** the `kmp/` tree, dedicated Rust JSON-RPC service and
   native bridge, internal contract fixtures/tools, Compose screenshots/benchmark

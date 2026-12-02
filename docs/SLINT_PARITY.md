@@ -8,7 +8,7 @@ controller **and rendered/input** scenarios pass, including injected faults.
 
 | Area | Iced/shared oracle | Slint replacement status |
 | --- | --- | --- |
-| Startup/registry | `startup_tests::{held_startup_load_keeps_ui_responsive_and_blocks_premature_writes, malformed_startup_config_is_preserved_and_retry_keeps_explicit_vault_path}`; `managed_vault_offline_restart_recovery_and_removal_warning` | S0 startup projection tests cover disposable fresh state, malformed config, returning registration with missing private copy/provider. Rendered test covers loading/error/registry. Onboarding/removal remain S1/S3. |
+| Startup/registry | `startup_tests::{held_startup_load_keeps_ui_responsive_and_blocks_premature_writes, malformed_startup_config_is_preserved_and_retry_keeps_explicit_vault_path}`; `managed_vault_offline_restart_recovery_and_removal_warning` | S0 startup projection tests cover disposable fresh state, malformed config, returning registration with missing private copy/provider. Rendered test covers loading/error/registry and bounded paging, with real pointer clicks and disabled pager endpoints. Onboarding/removal remain S1/S3. |
 | Access/lock | `create_and_reopen_vault_after_idle_lock`, `unlock_worker_keeps_ui_responsive_and_rejects_duplicates`, `lock_discards_late_unlock_completion`, `unlock_worker_failure_allows_retry` | Pending S1. Real KDBX fixture/production-KDF and stale-delivery coverage required. |
 | Groups/search/detail | `ranks_search_results`, `filters_and_inspects_passkeys_from_keepassxc`, `search_projection_coalesces_input_and_rejects_results_after_lock`, `long_custom_urls_wrap_within_the_inspector_at_supported_widths`; `projection_job` synthetic 10k cache tests | Pending S1/S2. No entry values are currently projected. |
 | CRUD/drafts/autosave | `manage_groups_entries_history_and_attachments`, `mutation_worker_preserves_newer_editor_input_and_lock_waits_for_admitted_save`, `lock_cancels_unpolled_mutations_and_discards_old_session_receipts`, `failed_autosave_keeps_changes_and_manual_save_can_retry`, `mutation_after_saved_revision_schedules_another_autosave` | Pending S2; retain lossless engine/merge fixtures. |
@@ -45,3 +45,51 @@ native window performance, production-KDF timings, lifecycle or accessibility
 parity. S0's paired native Iced baseline and S4's three-OS qualification remain
 open; use the fixed measurement protocol in SLINT_MIGRATION, never Cargo timings
 or a headless diagnostic as a substitute.
+
+## Native startup diagnostics
+
+Build the release benchmark directly (do not time Cargo), then capture at least
+20 fresh processes using the checked-in runner:
+
+```sh
+cargo build -p mykeepass-app --example isolated_iced_bench --release --locked
+python3 tools/capture_iced_startup.py \
+  --binary target/release/examples/isolated_iced_bench \
+  --revision "$(git rev-parse HEAD)" --hardware '<model, CPU, RAM>' \
+  --power-state '<AC/battery and power mode>' --output /tmp/fresh-startup-report.json
+```
+
+On Linux prefix the Python command with `tools/run_isolated_desktop.sh`. It
+creates fresh X11/runtime/data/config/cache paths, unsets Wayland, and creates
+a D-Bus session with **no activation directories**. Default session configs can
+still activate system portal helpers/FUSE mounts despite an isolated bus. The runner creates separate
+fresh app data for every process, rejects missing/duplicate markers, records raw
+samples and nearest-rank p95, and refuses to overwrite a report.
+
+`*_FRAME_ACK_MS` waits for the matching projection, a following redraw, then
+screenshot readback. These values include capture overhead and typed-message
+dispatch; they do not measure physical keyboard-to-display latency. The runner
+also records total process lifetime separately from timing inside `main`.
+No claim of OS cache flushing or installed/signed-package startup is made.
+The steady benchmark still uses no native tray and keeps a locked window open;
+its locked RSS is not the tray-only acceptance metric.
+
+
+Native Slint smoke uses the same `native_window`/`apply_startup` path as the
+preview, selects winit/software explicitly and sets the existing desktop app
+ID. It waits for startup, allows native painting, reads back an actual native
+window snapshot and encodes the PNG on its worker. No native services or vaults
+are opened. A 15-second worker receipt timeout and CI step timeout bound failure.
+Run `cargo build -p mykeepass-slint-app --example native_smoke --locked`, then:
+
+```sh
+smoke=$(mktemp -d /tmp/mkp-slint-smoke.XXXXXX)
+# Prefix with tools/run_isolated_desktop.sh on Linux.
+target/debug/examples/native_smoke --data-dir "$smoke/data" --output "$smoke/native.png"
+# Inspect native.png, retain evidence, then remove "$smoke".
+```
+
+PNG output uses create-new semantics. A native snapshot demonstrates a real
+backend/window launch and software render; the fixed capture delay is never a
+startup performance sample. Linux and Windows CI retain these native images
+separately from the injected offscreen layouts.

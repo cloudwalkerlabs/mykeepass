@@ -1,6 +1,10 @@
 //! Isolated native Iced (`tiny-skia`) benchmark launcher for M0/M3 paired
 //! desktop comparisons.
 //!
+//! Frame acknowledgement timings include screenshot readback overhead and typed
+//! message dispatch. They are diagnostics, not physical input-to-visible gates.
+//! Locked idle keeps the window open; it does not measure tray-only RSS.
+//!
 //! Uses injected in-memory keychain/clipboard, unavailable biometrics, no tray,
 //! and a caller-supplied disposable `--data-dir` so real user state is never
 //! accessed.
@@ -14,13 +18,14 @@ use mykeepass_app::{AppDependencies, LaunchOptions, Message, MyKeePassApp, view}
 use mykeepass_platform_desktop::{
     AppPaths, LocalFiles, MemoryClipboard, MemorySecretStore, UnavailableBiometricGate,
 };
+use secrecy::{ExposeSecret, SecretString};
 
 #[derive(Debug, Clone)]
 enum BenchMode {
     StartupOnly,
     Steady {
         vault_path: PathBuf,
-        password: String,
+        password: SecretString,
         idle_seconds: u64,
     },
 }
@@ -28,7 +33,8 @@ enum BenchMode {
 #[derive(Debug, Clone)]
 enum BenchMsg {
     App(Box<Message>),
-    FrameRendered,
+    FrameAvailable,
+    FrameCaptured(BenchPhase),
     PhaseTimerDone(BenchPhase),
 }
 
@@ -53,7 +59,8 @@ struct BenchApp {
     mode: BenchMode,
     started_at: Instant,
     phase: BenchPhase,
-    first_frame_seen: bool,
+    capture_pending: bool,
+    waiting_for_frame: bool,
     unlock_started: Option<Instant>,
     search_started: Option<Instant>,
     search_samples_ms: Vec<f64>,
@@ -86,7 +93,8 @@ impl BenchApp {
             mode,
             started_at,
             phase: BenchPhase::Booting,
-            first_frame_seen: false,
+            capture_pending: false,
+            waiting_for_frame: false,
             unlock_started: None,
             search_started: None,
             search_samples_ms: Vec::with_capacity(50),
@@ -96,12 +104,26 @@ impl BenchApp {
 
     fn update(&mut self, message: BenchMsg) -> Task<BenchMsg> {
         let mut tasks = Vec::new();
+        let mut captured = false;
         match message {
             BenchMsg::App(msg) => {
                 tasks.push(self.app.update(*msg).map(wrap_app));
             }
-            BenchMsg::FrameRendered => {
-                self.first_frame_seen = true;
+            BenchMsg::FrameAvailable => {
+                if self.waiting_for_frame && !self.capture_pending {
+                    self.waiting_for_frame = false;
+                    self.capture_pending = true;
+                    let phase = self.phase;
+                    tasks.push(
+                        window::oldest()
+                            .and_then(window::screenshot)
+                            .map(move |_| BenchMsg::FrameCaptured(phase)),
+                    );
+                }
+            }
+            BenchMsg::FrameCaptured(phase) => {
+                self.capture_pending = false;
+                captured = phase == self.phase;
             }
             BenchMsg::PhaseTimerDone(done_phase) => {
                 if done_phase == BenchPhase::UnlockedIdle && self.phase == BenchPhase::UnlockedIdle
@@ -119,7 +141,7 @@ impl BenchApp {
             }
         }
 
-        if let Some(next_task) = self.advance_state_machine() {
+        if let Some(next_task) = self.advance_state_machine(captured) {
             tasks.push(next_task);
         }
         Task::batch(tasks)
@@ -132,11 +154,14 @@ impl BenchApp {
         }
     }
 
-    fn advance_search(&mut self, idx: usize) -> Option<Task<BenchMsg>> {
+    fn advance_search(&mut self, idx: usize, captured: bool) -> Option<Task<BenchMsg>> {
         let snap = self.app.snapshot.as_ref()?;
         let expected = format!("Item {idx:05}");
         if snap.entries.len() != 1 || snap.entries[0].title != expected {
             return None;
+        }
+        if !captured {
+            return self.capture_frame();
         }
         if let Some(started) = self.search_started.take() {
             self.search_samples_ms
@@ -156,26 +181,40 @@ impl BenchApp {
         let len = self.search_samples_ms.len();
         let median = self.search_samples_ms[len / 2];
         let p95 = self.search_samples_ms[(len * 95).div_ceil(100).saturating_sub(1)];
-        println!("M0_ICED_INPUT_TO_VISIBLE_SEARCH_MS n={len} median={median:.3} p95={p95:.3}");
+        println!("M0_ICED_SEARCH_FRAME_ACK_MS n={len} median={median:.3} p95={p95:.3}");
         self.phase = BenchPhase::ClearingSearch;
         Some(self.app.update(Message::ClearSearch).map(wrap_app))
     }
 
-    fn advance_state_machine(&mut self) -> Option<Task<BenchMsg>> {
+    // Arm only after the expected snapshot arrives, then wait for the next
+    // redraw subscription before capture. Iced broadcasts that event after
+    // interface.draw but before presentation; the capture receipt adds a
+    // render/readback acknowledgement. Neither event proves scanout timing.
+    fn capture_frame(&mut self) -> Option<Task<BenchMsg>> {
+        if !self.capture_pending {
+            self.waiting_for_frame = true;
+        }
+        None
+    }
+
+    fn advance_state_machine(&mut self, captured: bool) -> Option<Task<BenchMsg>> {
         match self.phase {
             BenchPhase::Booting => {
-                if !self.app.startup_ready() || !self.first_frame_seen {
+                if !self.app.startup_ready() {
                     return None;
+                }
+                if !captured {
+                    return self.capture_frame();
                 }
                 match &self.mode {
                     BenchMode::StartupOnly => {
                         let elapsed_ms = self.started_at.elapsed().as_secs_f64() * 1_000.0;
-                        println!("M0_ICED_READY_MS={elapsed_ms:.3}");
+                        println!("M0_ICED_READY_FRAME_ACK_MS={elapsed_ms:.3}");
                         self.phase = BenchPhase::Done;
                         Some(iced::exit())
                     }
                     BenchMode::Steady { password, .. } => {
-                        let pw = password.clone();
+                        let pw = password.expose_secret().to_owned();
                         self.phase = BenchPhase::Unlocking;
                         self.unlock_started = Some(Instant::now());
                         let t1 = self
@@ -192,9 +231,12 @@ impl BenchApp {
                 if snap.total_entry_count == 0 {
                     return None;
                 }
+                if !captured {
+                    return self.capture_frame();
+                }
                 if let Some(started) = self.unlock_started.take() {
                     let unlock_ms = started.elapsed().as_secs_f64() * 1_000.0;
-                    println!("M0_ICED_UNLOCK_MS={unlock_ms:.3}");
+                    println!("M0_ICED_UNLOCK_FRAME_ACK_MS={unlock_ms:.3}");
                 }
                 self.phase = BenchPhase::Searching(0);
                 self.search_started = Some(Instant::now());
@@ -204,11 +246,14 @@ impl BenchApp {
                         .map(wrap_app),
                 )
             }
-            BenchPhase::Searching(idx) => self.advance_search(idx),
+            BenchPhase::Searching(idx) => self.advance_search(idx, captured),
             BenchPhase::ClearingSearch => {
                 let snap = self.app.snapshot.as_ref()?;
                 if snap.entries.len() < 100 {
                     return None;
+                }
+                if !captured {
+                    return self.capture_frame();
                 }
                 let idle_secs = self.idle_seconds();
                 println!("M0_ICED_UNLOCKED_STEADY_BEGIN");
@@ -247,12 +292,10 @@ impl BenchApp {
     }
 
     fn subscription(&self) -> Subscription<BenchMsg> {
-        let app_sub = self.app.subscription().map(wrap_app);
-        if self.first_frame_seen {
-            app_sub
-        } else {
-            Subscription::batch([app_sub, window::frames().map(|_| BenchMsg::FrameRendered)])
-        }
+        Subscription::batch([
+            self.app.subscription().map(wrap_app),
+            window::frames().map(|_| BenchMsg::FrameAvailable),
+        ])
     }
 }
 
@@ -300,7 +343,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         let vault_path = vault_path.ok_or("--vault is required in steady mode")?;
         let env_name = password_env.ok_or("--password-env is required in steady mode")?;
-        let password = std::env::var(&env_name)?;
+        let password = SecretString::from(std::env::var(&env_name)?);
         BenchMode::Steady {
             vault_path,
             password,
@@ -317,6 +360,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ..Default::default()
     };
 
+    println!(
+        "M0_ICED_DIAGNOSTIC renderer=tiny-skia native_services=memory tray=false capture=frame-readback"
+    );
     iced::application(
         move || BenchApp::boot(data_dir.clone(), mode.clone(), started_at),
         BenchApp::update,

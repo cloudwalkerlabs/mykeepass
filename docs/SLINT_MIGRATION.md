@@ -206,6 +206,15 @@ parity table and all gates pass; Iced and KMP/bridge integration dependencies ar
 absent; native data/recovery behavior is unchanged; HANDOFF/architecture/build
 instructions describe the shipped state. Android/iOS are still future work.
 
+## Session qualification scope (2026-12-02)
+
+The owner explicitly waived the **Windows resource baseline** for this
+continuation. Capture paired native baselines on macOS/Linux; keep Windows
+compilation, parity, packaging, security and native UX requirements. This is a
+baseline-scope exception, not acceptance of unmeasured performance or a waiver
+of any numerical ceiling. Linux validation uses an authorized SSH desktop host;
+keep its address and private staging paths out of tracked files.
+
 ## Resource gates
 
 Carry forward the numerical desktop limits from the retired migration budgets;

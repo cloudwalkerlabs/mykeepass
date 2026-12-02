@@ -8,12 +8,39 @@ S0–S4's acceptance evidence exists; do not infer completion from a screenshot.
 
 - Started 2026-12-02 from fetched `origin/main` **67c2576** on
   `feat/slint-desktop`, merging it into the existing planning worktree.
+- Continuation started 2026-12-02 from freshly fetched `origin/main` **bf5fe07**,
+  which includes merged PR #16, on `feat/slint-native-baselines`.
 - S0 implementation is in progress. S1–S5 remain pending.
 - Continuation PR: [#16 — Slint S0 foundation and screenshots](https://github.com/cloudwalkerlabs/mykeepass/pull/16)
-  (draft). Branch: `feat/slint-desktop`. Read the PR's current checks before
-  continuing, fix failures, then finish the S0 exit list.
+  (merged into `bf5fe07`). Previous branch: `feat/slint-desktop`.
+  Continue from `feat/slint-native-baselines`; finish the S0 exit list.
 - No production vaults, keychain, clipboard, provider endpoints or native
   messaging manifests are used by the preview/tests.
+
+- Continuation PR: [#17 — registry paging, native smoke and baseline evidence](https://github.com/cloudwalkerlabs/mykeepass/pull/17)
+  (draft). All commits are on `feat/slint-native-baselines`.
+
+## Stop checkpoint — owner requested pause (2026-12-02)
+
+All continuation work is committed on `feat/slint-native-baselines`, draft
+PR #17. The isolated Linux staging, private display session and temporary
+portal mount were removed; no remote task build/test process remains running.
+The final macOS native 10k production-KDF diagnostic finished: 20 unlock frame
+acknowledgements, median **260.070 ms**, p95 **269.409 ms**; each process also ran
+50 changed-query searches. [Raw samples](benchmarks/slint-s0/macos-vault-diagnostic.json)
+record capture overhead and overlapping local compilation/testing. These are
+unpackaged diagnostics, not accepted resource measurements.
+
+Next agent:
+1. Read PR #17 CI; fix any failures and review Windows native PNG artifact.
+2. Finish S0 resource measurement: paired protocol, sampled process-tree peak
+   RSS, 30-second unlocked and locked tray-only steady memory, installed sizes,
+   packaged startup, native/installed attribution. Windows resource baseline
+   alone is waived by the owner. Existing startup/frame-ack/headless diagnostics
+   must not be relabelled as those gates.
+3. After S0 acceptance, extract the existing managed/vault/projection worker path
+   into the toolkit-independent model and implement S1. Follow S2–S5 sequentially;
+   keep Iced default until qualification. No S1–S5 code has landed in this PR.
 
 ## Current implementation
 
@@ -30,8 +57,9 @@ S0–S4's acceptance evidence exists; do not infer completion from a screenshot.
   existing `AppPaths` config and managed registry on one bounded worker.
   Loading/error/retry and empty/returning registry views are implemented;
   **vault creation/unlock/editing are not yet implemented**. No fake action
-  buttons are presented. Registry snapshots currently cap at 200 records and
-  report an explicit error above that cap; S1 needs registry paging.
+  buttons are presented. Registry snapshots page at 200 records per event-loop delivery. Paging and
+  retry share the single bounded startup worker; the view never reads disk.
+  Pages clamp after removal, and invalid negative requests fail explicitly.
 - `AboutSlint` is available through Help → About MyKeePass and the About button.
 - No default/packaging cutover. No portable engine code changes.
 - Extracted the unchanged desktop config/path/idle types into
@@ -60,6 +88,65 @@ explicitly includes the reviewed complete royalty-free text and package list;
 the policy checker verifies the appendix/hash and scoped acceptance. The HTML
 generation passes and contains the notice. The global license list is unchanged.
 
+## Continuation checkpoint (2026-12-02)
+
+- Latest main `bf5fe07` includes PR #16 with all four CI jobs passing.
+- Owner waived Windows **resource baselines**; all other Windows gates remain.
+  The session scope is recorded in SLINT_MIGRATION. An authorized Linux SSH
+  host has Rust, fontconfig/Wayland/XKB/D-Bus headers, Xvfb and process sampling.
+- Registry pagination replaces the 200-vault startup failure. Tests cover 201
+  records, deterministic order, bounded delivery, invalid/oversized page
+  requests and shrinking/empty registries. Rendered pointer tests cover pager
+  admission and disabled endpoints; minimum-size screenshots are retained.
+- Iced native benchmark now waits for a redraw after the matching projection,
+  then a screenshot receipt. `*_FRAME_ACK_MS` includes capture overhead; it
+  does not claim physical input-to-visible timing. Locked idle still has an
+  open window and must not be reported as tray-only memory. Benchmark password
+  storage now uses `SecretString`. Release build and strict Clippy pass.
+- Reusable `tools/capture_iced_startup.py` records at least 20 fresh native
+  processes with raw samples/metadata and explicit limitations. Four regression
+  tests cover percentile boundaries, invalid distributions, marker validation
+  and distinct disposable data paths; all 13 tool tests pass.
+- Native smoke example now shares real launcher window setup/startup binding,
+  sets the existing app ID, captures actual winit/software pixels and writes
+  PNG on its worker with create-new output. macOS native capture passes. Linux
+  and Windows CI now run this independently of the offscreen view tests.
+- `tools/run_isolated_desktop.sh` disables D-Bus service activation as well as
+  isolating X11/runtime/data/config/cache. Initial Linux capture exposed portal
+  activation and a temporary document mount; both are cleaned up. Repeat via
+  this tighter wrapper before accepting Linux evidence. The repeated run now
+  passes cleanly without portal activation: [raw Linux startup samples](benchmarks/slint-s0/linux-startup.json),
+  20 fresh native release processes, i7-6820HQ / AC, median **110.0565 ms**,
+  p95 **111.975 ms**. Initial portal-affected measurements are discarded.
+- Retained native startup diagnostic raw report:
+  [macOS](benchmarks/slint-s0/macos-startup.json), 20 fresh processes at
+  `f545150`, M3 Max / 36 GiB / AC: median **351.2395 ms**, p95 **370.677 ms**.
+  This is unpackaged frame-acknowledged startup, **not** the packaged gate.
+- Reviewed [native macOS](screenshots/slint-s0-native-macos.png),
+  [paged registry](screenshots/slint-s0-registry-pages.png) and
+  [minimum pager](screenshots/slint-s0-registry-pages-minimum.png). Native
+  snapshot excludes OS title/menu chrome; the app contents are actual winit
+  software output. [Native Linux](screenshots/slint-s0-native-linux.png) also
+  passes on the isolated X11/software backend; Windows native CI is pending.
+- The headless production-KDF diagnostic now takes 20 unlock samples to match
+  the minimum distribution protocol; it remains explicitly headless.
+- Screenshot harness now advances a fake platform clock after rendering so
+  disabled/enabled button transitions settle before capture; minimum-window
+  evidence was regenerated and visually checked.
+- Running the retained opt-in headless baseline exposed a stale task driver:
+  it dropped the registry follow-up after config load. It now drives both
+  stages before asserting readiness. Release diagnostic passes: startup n=20
+  p95 0.338 ms; changed-query 10k search n=50 p95 1.216 ms; typed worker
+  receipt n=200 p95 0.012 ms; production-KDF unlock n=20 p95 114.816 ms.
+  These headless values do **not** satisfy native window/resource gates.
+- Final Linux Slint release tests pass (all 5 tests) under the service-disabled
+  private display wrapper. Local workspace tests pass (152 plus 4 opt-in
+  ignores), strict workspace Clippy passes after factoring the diagnostic task
+  driver, audit passes with 12 existing warnings, offline license generation
+  passes and all-target graph has no `wgpu`/`lru`.
+- S0 paging suite: 5 tests pass (including rendered pointer delivery), policy
+  checker and all 9 policy tests pass. Native measurements are next.
+
 ## Verification and next work
 
 ### CI follow-up (2026-12-02)
@@ -70,7 +157,10 @@ Clippy could not compile `yeslogic-fontconfig-sys`: `pkg-config` could not find
 headers in addition to the runtime fonts used by Iced. CI now installs
 `libfontconfig1-dev` and `fonts-dejavu-core` explicitly. Release packaging still
 builds only the default Iced app/proxy, so its build dependencies are unchanged.
-Replacement CI results will be recorded after the rerun; no gate is bypassed.
+Run [46869456472](https://github.com/cloudwalkerlabs/mykeepass/actions/runs/46869456472)
+passed Rust, Slint Windows build/isolated tests, licenses and packaging lint
+before PR #16 merged. Linux/Windows compilation is confirmed; this does not
+establish native launch, baselines or installed attribution.
 
 ### Verified checkpoint: `c1f3321` (2026-12-02)
 
@@ -109,7 +199,9 @@ declared passed. Capture reproduction and scenario mapping are in
 - [x] Scope royalty-free acceptance, verify/bundle notice, expose AboutSlint.
 - [x] Opt-in launcher, bounded startup worker, shared config/path identity and isolated tests.
 - [x] Inventory retained scenarios and reproducible rendered screenshots.
-- [ ] Confirm Linux/Windows CI results and native shell launch on each OS.
+- [x] Confirm Linux/Windows CI build and isolated-test results (run 46869456472).
+- [x] Confirm macOS/Linux native software shell launch and retain reviewed screenshots.
+- [ ] Confirm Windows native smoke CI and review its PNG artifact.
 - [ ] Capture paired native Iced baseline on all three OSes using the fixed
   protocol, production KDF and isolated session/data. Record revision, hardware,
   renderer, features, power state, sample distributions, RSS and size.

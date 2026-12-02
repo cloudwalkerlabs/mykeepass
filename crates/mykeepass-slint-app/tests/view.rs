@@ -1,13 +1,23 @@
 //! Real Slint software rendering with no display, tray, keychain or clipboard.
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::time::Duration;
 
 use mykeepass_slint_view::{AppWindow, VaultRow};
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
 use slint::platform::{Platform, WindowAdapter};
 use slint::{ComponentHandle, PhysicalSize, Rgb8Pixel, SharedPixelBuffer};
 
+thread_local! {
+    static RENDER_TIME: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+}
+
 struct IsolatedDisplay(Rc<MinimalSoftwareWindow>);
 impl Platform for IsolatedDisplay {
+    fn duration_since_start(&self) -> Duration {
+        RENDER_TIME.get()
+    }
+
     fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
         Ok(self.0.clone())
     }
@@ -19,6 +29,14 @@ fn render(window: &MinimalSoftwareWindow, width: u32, height: u32) -> SharedPixe
     // Slint. Pump them as the real event loop does before drawing the frame.
     slint::platform::update_timers_and_animations();
     let mut buffer = SharedPixelBuffer::new(width, height);
+    window.request_redraw();
+    window.draw_if_needed(|renderer| {
+        renderer.render(buffer.make_mut_slice(), width as usize);
+    });
+    // Settle widget state transitions before retaining screenshot evidence.
+    // Fake platform time avoids sleeps and OS scheduling-dependent captures.
+    RENDER_TIME.set(RENDER_TIME.get() + Duration::from_secs(1));
+    slint::platform::update_timers_and_animations();
     window.request_redraw();
     window.draw_if_needed(|renderer| {
         renderer.render(buffer.make_mut_slice(), width as usize);
@@ -42,6 +60,22 @@ fn capture(
         )?;
     }
     Ok(())
+}
+
+fn click(ui: &AppWindow, x: f32, y: f32) {
+    let position = slint::LogicalPosition::new(x, y);
+    for event in [
+        slint::platform::WindowEvent::PointerPressed {
+            position,
+            button: slint::platform::PointerEventButton::Left,
+        },
+        slint::platform::WindowEvent::PointerReleased {
+            position,
+            button: slint::platform::PointerEventButton::Left,
+        },
+    ] {
+        ui.window().dispatch_event(event);
+    }
 }
 
 #[test]
@@ -102,6 +136,22 @@ fn software_layouts_and_about_attribution() -> Result<(), Box<dyn std::error::Er
     ui.set_vaults(Rc::new(slint::VecModel::from(rows)).into());
     capture("registry", &render(&window, 1100, 740))?;
     capture("minimum", &render(&window, 920, 620))?;
+    ui.set_registry_pages(2);
+    let pages = Rc::new(RefCell::new(Vec::new()));
+    let observed = pages.clone();
+    ui.on_change_page(move |page| observed.borrow_mut().push(page));
+    capture("registry-pages", &render(&window, 1100, 740))?;
+    for (x, expected) in [(75.0, Vec::new()), (1039.0, vec![1])] {
+        click(&ui, x, 655.0);
+        assert_eq!(*pages.borrow(), expected);
+    }
+    ui.set_registry_page(1);
+    render(&window, 1100, 740);
+    click(&ui, 1039.0, 655.0); // Next is disabled on the last page.
+    assert_eq!(*pages.borrow(), [1]);
+    click(&ui, 75.0, 655.0);
+    assert_eq!(*pages.borrow(), [1, 0]);
+    capture("registry-pages-minimum", &render(&window, 920, 620))?;
     ui.set_error("Invalid registry data. Repair the disposable fixture and retry.".into());
     let error = render(&window, 1100, 740);
     assert_ne!(welcome.as_bytes(), error.as_bytes());

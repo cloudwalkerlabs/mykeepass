@@ -16,10 +16,10 @@ mykeepass-core.workspace = true
 mykeepass-desktop-config.workspace = true
 mykeepass-slint-view = { path = "../mykeepass-slint-view" }
 slint.workspace = true
+image.workspace = true
 
 [dev-dependencies]
 tempfile = "3"
-image.workspace = true
 
 [lints]
 workspace = true

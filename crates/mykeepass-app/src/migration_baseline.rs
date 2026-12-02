@@ -26,6 +26,22 @@ fn report(label: &str, mut samples: Vec<f64>) {
     );
 }
 
+async fn drive_startup(app: &mut MyKeePassApp, boot: iced::Task<crate::Message>) {
+    // Managed startup has config then registry tasks. Drive their outputs
+    // to completion instead of dropping follow-ups and timing a loading view.
+    let mut pending = vec![boot];
+    while let Some(next) = pending.pop() {
+        if let Some(mut stream) = task::into_stream(next) {
+            while let Some(action) = stream.next().await {
+                assert!(matches!(action, Action::Output(_) | Action::Widget(_)));
+                if let Action::Output(message) = action {
+                    pending.push(app.update(message));
+                }
+            }
+        }
+    }
+}
+
 #[tokio::test]
 #[ignore = "opt-in release baseline; synthetic vault with production KDF"]
 async fn isolated_iced_baseline() -> Result {
@@ -48,14 +64,7 @@ async fn isolated_iced_baseline() -> Result {
         };
         let start = Instant::now();
         let (mut app, boot) = MyKeePassApp::boot(&launch, deps);
-        let mut stream = task::into_stream(boot).ok_or("missing boot task")?;
-        while let Some(action) = stream.next().await {
-            if let Action::Output(message) = action {
-                // Startup follow-up may query our injected memory services;
-                // first ready view measures configuration/icon loading only.
-                drop(app.update(message));
-            }
-        }
+        drive_startup(&mut app, boot).await;
         assert!(app.startup_ready());
         drop(crate::view::root(&app));
         startup.push(start.elapsed().as_secs_f64() * 1_000.0);
@@ -108,7 +117,7 @@ async fn isolated_iced_baseline() -> Result {
     let worker = VaultWorker::new(Arc::new(tokio::sync::Mutex::new(vault)));
     let mut unlock = Vec::new();
     let mut command = Vec::new();
-    for _ in 0..10 {
+    for _ in 0..20 {
         let path = path.clone();
         let start = Instant::now();
         worker

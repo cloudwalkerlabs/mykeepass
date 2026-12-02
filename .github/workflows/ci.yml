@@ -89,6 +89,19 @@ jobs:
         run: |
           cargo build -p mykeepass-app --locked
           packaging/linux/check_gui.sh target/debug/mykeepass
+      - name: Native Slint software window smoke in a private display session
+        timeout-minutes: 5
+        run: |
+          cargo build -p mykeepass-slint-app --example native_smoke --locked
+          smoke_dir=$(mktemp -d)
+          trap 'rm -rf "$smoke_dir"' EXIT
+          tools/run_isolated_desktop.sh \
+            target/debug/examples/native_smoke --data-dir "$smoke_dir/data" \
+            --output "$RUNNER_TEMP/slint-linux-native.png"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: slint-linux-native-window
+          path: ${{ runner.temp }}/slint-linux-native.png
       - name: Native Messaging proxy builds without a UI toolkit
         run: |
           cargo build -p mykeepass-proxy --locked
@@ -107,6 +120,24 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo build -p mykeepass-slint-app --locked
       - run: cargo test -p mykeepass-slint-app --all-targets --locked
+      - name: Native Slint software window smoke
+        timeout-minutes: 2
+        shell: pwsh
+        run: |
+          cargo build -p mykeepass-slint-app --example native_smoke --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $smoke = Join-Path $env:RUNNER_TEMP ("slint-native-" + [guid]::NewGuid())
+          New-Item -ItemType Directory -Path $smoke | Out-Null
+          try {
+            & target/debug/examples/native_smoke.exe --data-dir $smoke --output (Join-Path $env:RUNNER_TEMP "slint-windows-native.png")
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Remove-Item -Recurse -Force $smoke
+          }
+      - uses: actions/upload-artifact@v6
+        with:
+          name: slint-windows-native-window
+          path: ${{ runner.temp }}/slint-windows-native.png
       - name: Capture Slint software layouts without native services
         shell: pwsh
         run: |
@@ -136,5 +167,5 @@ jobs:
       - uses: actions/checkout@v7
       - name: Lint packaging and site scripts
         run: |
-          shellcheck assets/generate_icons.sh packaging/release_key.sh packaging/linux/*.sh packaging/macos/*.sh
+          shellcheck assets/generate_icons.sh packaging/release_key.sh packaging/linux/*.sh packaging/macos/*.sh tools/*.sh
           python3 -m py_compile site/build.py
