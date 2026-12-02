@@ -1,0 +1,394 @@
+//! S3 managed storage, clipboard, biometrics, and settings parity tests.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use mykeepass_app_model::{
+    AppCommand, AppController, AppEvent, ClipboardPort, ControllerConfig, EntryDraftInput,
+    MemoryClipboardPort, StorageDestination,
+};
+use mykeepass_core::{BiometricGate, PlatformError, SecretStore};
+use mykeepass_desktop_config::{AppConfig, AppPaths, ThemePreference};
+use secrecy::SecretString;
+use tokio::sync::mpsc::UnboundedReceiver;
+use zeroize::Zeroizing;
+
+#[derive(Default)]
+struct MemorySecretStore {
+    map: Mutex<HashMap<String, Vec<u8>>>,
+}
+
+impl SecretStore for MemorySecretStore {
+    fn get_secret(&self, key: &str) -> Result<Option<Zeroizing<Vec<u8>>>, PlatformError> {
+        let guard = self
+            .map
+            .lock()
+            .map_err(|_| PlatformError::Unavailable("lock poisoned".into()))?;
+        Ok(guard.get(key).cloned().map(Zeroizing::new))
+    }
+
+    fn set_secret(&self, key: &str, value: &[u8]) -> Result<(), PlatformError> {
+        let mut guard = self
+            .map
+            .lock()
+            .map_err(|_| PlatformError::Unavailable("lock poisoned".into()))?;
+        guard.insert(key.to_owned(), value.to_vec());
+        Ok(())
+    }
+
+    fn delete_secret(&self, key: &str) -> Result<(), PlatformError> {
+        let mut guard = self
+            .map
+            .lock()
+            .map_err(|_| PlatformError::Unavailable("lock poisoned".into()))?;
+        guard.remove(key);
+        Ok(())
+    }
+}
+
+struct FakeBiometrics {
+    available: bool,
+    allow_verify: bool,
+}
+
+impl BiometricGate for FakeBiometrics {
+    fn is_available(&self) -> bool {
+        self.available
+    }
+
+    fn verify(&self, _reason: &str) -> Result<(), PlatformError> {
+        if self.allow_verify {
+            Ok(())
+        } else {
+            Err(PlatformError::Cancelled)
+        }
+    }
+}
+
+/// Fault-injecting clipboard wrapper to verify clear-failure ownership retention & retry.
+struct FaultyClearClipboard {
+    inner: MemoryClipboardPort,
+    fail_clear: AtomicBool,
+}
+
+impl FaultyClearClipboard {
+    fn new() -> Self {
+        Self {
+            inner: MemoryClipboardPort::default(),
+            fail_clear: AtomicBool::new(true),
+        }
+    }
+}
+
+impl ClipboardPort for FaultyClearClipboard {
+    fn write_secret(&self, secret: &SecretString) -> Result<(), String> {
+        self.inner.write_secret(secret)
+    }
+
+    fn read_text_sha256(&self) -> Result<Option<[u8; 32]>, String> {
+        self.inner.read_text_sha256()
+    }
+
+    fn clear(&self) -> Result<(), String> {
+        if self.fail_clear.load(Ordering::Acquire) {
+            Err("simulated X11 clipboard clear failure".into())
+        } else {
+            self.inner.clear()
+        }
+    }
+}
+
+async fn recv_timeout(rx: &mut UnboundedReceiver<AppEvent>) -> Result<AppEvent, String> {
+    tokio::time::timeout(Duration::from_secs(15), rx.recv())
+        .await
+        .map_err(|_| "Timed out waiting for AppEvent".to_owned())?
+        .ok_or_else(|| "AppEvent channel closed".to_owned())
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn managed_sync_change_storage_and_unsynced_removal_warning()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let paths = AppPaths::resolve(Some(dir.path().join("data")));
+    let vault_a = dir.path().join("storage-a.kdbx");
+    let vault_b = dir.path().join("storage-b.kdbx");
+    let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::default());
+
+    let mut cfg = ControllerConfig::new(paths, secrets);
+    cfg.use_fast_test_kdf = true;
+    let (controller, mut rx) = AppController::with_channel(cfg)?;
+
+    controller.submit(AppCommand::CreateManagedVault {
+        name: "StorageTest".into(),
+        destination: StorageDestination::LocalFile(vault_a.clone()),
+        password: SecretString::from("sync-pw-1".to_owned()),
+        keyfile: None,
+        webdav_secret: SecretString::from(String::new()),
+    });
+    let (vault_id, root_uuid) = match recv_timeout(&mut rx).await? {
+        AppEvent::VaultOpened {
+            result: Ok(summary),
+            ..
+        } => (summary.vault_id, summary.workspace.groups[0].uuid),
+        other => return Err(format!("Unexpected open: {other:?}").into()),
+    };
+
+    // Add an entry locally (makes private copy ahead of external storage).
+    controller.submit(AppCommand::SaveEntry(EntryDraftInput {
+        editing_uuid: None,
+        group_uuid: root_uuid,
+        title: "Synced Secret".into(),
+        username: "sync-user".into(),
+        password: SecretString::from("p@ss".to_owned()),
+        url: String::new(),
+        tags: String::new(),
+        notes: String::new(),
+        custom_fields: Vec::new(),
+    }));
+    match recv_timeout(&mut rx).await? {
+        AppEvent::MutationApplied { .. } => {}
+        other => return Err(format!("Unexpected mutation: {other:?}").into()),
+    }
+
+    // Attempt to remove without `force_unsynced` MUST warn and refuse!
+    controller.submit(AppCommand::RemoveRegisteredVault {
+        vault_id: vault_id.clone(),
+        force_unsynced: false,
+    });
+    match recv_timeout(&mut rx).await? {
+        AppEvent::VaultRemoved {
+            result: Err(warning),
+            ..
+        } => {
+            assert!(
+                warning.contains("unsynced private changes"),
+                "got: {warning}"
+            );
+        }
+        other => return Err(format!("Expected unsynced warning, got {other:?}").into()),
+    }
+
+    // SyncNow publishes the local mutation to vault_a.
+    controller.submit(AppCommand::SyncNow {
+        webdav_secret: SecretString::from(String::new()),
+    });
+    match recv_timeout(&mut rx).await? {
+        AppEvent::StorageSynced {
+            result: Ok((_, page)),
+            ..
+        } => {
+            assert_eq!(page.total_entry_count, 1);
+        }
+        other => return Err(format!("Unexpected sync result: {other:?}").into()),
+    }
+
+    // ChangeStorageBinding reconciles and publishes to vault_b BEFORE switching!
+    controller.submit(AppCommand::ChangeStorageBinding {
+        destination: StorageDestination::LocalFile(vault_b.clone()),
+        webdav_secret: SecretString::from(String::new()),
+    });
+    match recv_timeout(&mut rx).await? {
+        AppEvent::StorageChanged {
+            result: Ok((label, _, page)),
+            ..
+        } => {
+            assert_eq!(label, "Local file · offline copy");
+            assert_eq!(page.total_entry_count, 1);
+            assert!(vault_b.is_file());
+        }
+        other => return Err(format!("Unexpected change storage result: {other:?}").into()),
+    }
+
+    // Lock and remove the synced vault — succeeds without force and preserves BOTH user files!
+    controller.submit(AppCommand::LockVault);
+    let _ = recv_timeout(&mut rx).await?;
+
+    controller.submit(AppCommand::RemoveRegisteredVault {
+        vault_id: vault_id.clone(),
+        force_unsynced: false,
+    });
+    match recv_timeout(&mut rx).await? {
+        AppEvent::VaultRemoved {
+            result: Ok(removed_id),
+            ..
+        } => {
+            assert_eq!(removed_id, vault_id);
+        }
+        other => return Err(format!("Unexpected removal result: {other:?}").into()),
+    }
+    assert!(vault_a.is_file(), "User storage A must never be deleted");
+    assert!(vault_b.is_file(), "User storage B must never be deleted");
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn clipboard_ownership_expiry_external_overwrite_and_clear_retry()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let paths = AppPaths::resolve(Some(dir.path().join("data")));
+    let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::default());
+
+    // 1. External clipboard content is preserved on clear.
+    let mem_clip = Arc::new(MemoryClipboardPort::default());
+    let mut cfg = ControllerConfig::new(paths.clone(), Arc::clone(&secrets));
+    cfg.clipboard = Some(Arc::clone(&mem_clip) as Arc<dyn ClipboardPort>);
+    let (controller, mut rx) = AppController::with_channel(cfg)?;
+
+    controller.submit(AppCommand::CopyToClipboard {
+        label: "Password".into(),
+        secret: SecretString::from("my-secret-pw".to_owned()),
+        ttl_secs: 60,
+    });
+    match recv_timeout(&mut rx).await? {
+        AppEvent::ClipboardUpdated { status } => {
+            assert!(status.owned);
+            assert_eq!(status.label, "Password");
+            assert_eq!(mem_clip.current().as_deref(), Some("my-secret-pw"));
+        }
+        other => return Err(format!("Unexpected copy event: {other:?}").into()),
+    }
+
+    // Simulate user copying something else; ClearClipboard must NOT erase user's content!
+    mem_clip.set_external("user's own clipboard text");
+    controller.submit(AppCommand::ClearClipboard);
+    match recv_timeout(&mut rx).await? {
+        AppEvent::ClipboardUpdated { status } => {
+            assert!(!status.owned);
+            assert_eq!(
+                mem_clip.current().as_deref(),
+                Some("user's own clipboard text")
+            );
+        }
+        other => return Err(format!("Unexpected clear event: {other:?}").into()),
+    }
+
+    // 2. Clear failure preserves ownership for retry, then retry succeeds!
+    let faulty = Arc::new(FaultyClearClipboard::new());
+    let mut cfg2 = ControllerConfig::new(paths, secrets);
+    cfg2.clipboard = Some(Arc::clone(&faulty) as Arc<dyn ClipboardPort>);
+    let (ctrl2, mut rx2) = AppController::with_channel(cfg2)?;
+
+    ctrl2.submit(AppCommand::CopyToClipboard {
+        label: "Password".into(),
+        secret: SecretString::from("retry-secret".to_owned()),
+        ttl_secs: 60,
+    });
+    let _ = recv_timeout(&mut rx2).await?;
+
+    ctrl2.submit(AppCommand::ClearClipboard);
+    match recv_timeout(&mut rx2).await? {
+        AppEvent::ClipboardUpdated { status } => {
+            assert!(status.owned, "Ownership must survive clear failure");
+            assert!(status.error.is_some());
+        }
+        other => return Err(format!("Expected clear failure status: {other:?}").into()),
+    }
+
+    faulty.fail_clear.store(false, Ordering::Release);
+    ctrl2.submit(AppCommand::ClearClipboard);
+    match recv_timeout(&mut rx2).await? {
+        AppEvent::ClipboardUpdated { status } => {
+            assert!(!status.owned);
+            assert!(status.error.is_none());
+            assert_eq!(faulty.inner.current(), None);
+        }
+        other => return Err(format!("Expected retry clear success: {other:?}").into()),
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn biometrics_enroll_revoke_and_settings_persistence()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let paths = AppPaths::resolve(Some(dir.path().join("data")));
+    let vault_file = dir.path().join("bio.kdbx");
+    let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::default());
+
+    let mut cfg = ControllerConfig::new(paths, secrets);
+    cfg.use_fast_test_kdf = true;
+    cfg.biometrics = Some(Arc::new(FakeBiometrics {
+        available: true,
+        allow_verify: true,
+    }));
+    let (controller, mut rx) = AppController::with_channel(cfg)?;
+
+    controller.submit(AppCommand::CreateManagedVault {
+        name: "BioVault".into(),
+        destination: StorageDestination::LocalFile(vault_file),
+        password: SecretString::from("bio-pw".to_owned()),
+        keyfile: None,
+        webdav_secret: SecretString::from(String::new()),
+    });
+    let _ = recv_timeout(&mut rx).await?;
+
+    controller.submit(AppCommand::CheckBiometricStatus);
+    match recv_timeout(&mut rx).await? {
+        AppEvent::BiometricStatusUpdated {
+            result: Ok(status), ..
+        } => {
+            assert!(status.available);
+            assert!(!status.enrolled);
+        }
+        other => return Err(format!("Unexpected bio status: {other:?}").into()),
+    }
+
+    controller.submit(AppCommand::EnrollBiometric {
+        password: SecretString::from("bio-pw".to_owned()),
+    });
+    match recv_timeout(&mut rx).await? {
+        AppEvent::BiometricStatusUpdated {
+            result: Ok(status), ..
+        } => {
+            assert!(status.enrolled);
+        }
+        other => return Err(format!("Unexpected bio enroll: {other:?}").into()),
+    }
+
+    controller.submit(AppCommand::RevokeBiometric);
+    match recv_timeout(&mut rx).await? {
+        AppEvent::BiometricStatusUpdated {
+            result: Ok(status), ..
+        } => {
+            assert!(!status.enrolled);
+        }
+        other => return Err(format!("Unexpected bio revoke: {other:?}").into()),
+    }
+
+    // Settings persistence round-trip
+    let updated = AppConfig {
+        theme: ThemePreference::Dark,
+        clipboard_clear_seconds: 45,
+        auto_lock_minutes: 10,
+        ..AppConfig::default()
+    };
+    controller.submit(AppCommand::SaveSettings(updated));
+    match recv_timeout(&mut rx).await? {
+        AppEvent::SettingsSaved {
+            result: Ok(saved), ..
+        } => {
+            assert_eq!(saved.theme, ThemePreference::Dark);
+            assert_eq!(saved.clipboard_clear_seconds, 45);
+        }
+        other => return Err(format!("Unexpected settings save: {other:?}").into()),
+    }
+
+    controller.submit(AppCommand::LoadSettings);
+    match recv_timeout(&mut rx).await? {
+        AppEvent::SettingsLoaded {
+            result: Ok(loaded), ..
+        } => {
+            assert_eq!(loaded.theme, ThemePreference::Dark);
+            assert_eq!(loaded.clipboard_clear_seconds, 45);
+            assert_eq!(loaded.auto_lock_minutes, 10);
+        }
+        other => return Err(format!("Unexpected settings load: {other:?}").into()),
+    }
+
+    Ok(())
+}

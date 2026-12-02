@@ -15,7 +15,9 @@ use mykeepass_app_model::{
     StartupSnapshot, StorageDestination, WorkspacePage,
 };
 use mykeepass_core::{PassphraseConfig, PasswordConfig, PlatformError, SecretStore};
-use mykeepass_desktop_config::{AppPaths, WebDavAuthKind, WebDavSyncSettings};
+use mykeepass_desktop_config::{
+    AppConfig, AppPaths, ThemePreference, WebDavAuthKind, WebDavSyncSettings,
+};
 use mykeepass_slint_view::{
     AppWindow, AttachmentRow, CustomFieldRow, EntryRow, GroupRow, HistoryRow, VaultRow,
 };
@@ -243,6 +245,8 @@ pub fn clear_workspace_secrets(ui: &AppWindow) {
     ui.set_generator_visible(false);
     ui.set_generator_output("".into());
     ui.set_generator_entropy("".into());
+    ui.set_settings_visible(false);
+    ui.set_settings_show_advanced(false);
     clear_entry_detail(ui);
 }
 
@@ -809,10 +813,150 @@ pub fn wire_callbacks(ui: &AppWindow, controller: &Arc<AppController>) {
             }
         });
     }
+
+    // S3: Sync Now
+    {
+        let ctrl = Arc::clone(controller);
+        ui.on_sync_now(move || {
+            ctrl.submit(AppCommand::SyncNow {
+                webdav_secret: SecretString::from(String::new()),
+            });
+        });
+    }
+
+    // S3: Copy username / password & Clear clipboard
+    {
+        let weak = ui.as_weak();
+        let ctrl = Arc::clone(controller);
+        ui.on_copy_username(move || {
+            if let Some(ui) = weak.upgrade() {
+                let ttl = ui
+                    .get_settings_clipboard_secs()
+                    .as_str()
+                    .trim()
+                    .parse::<u64>()
+                    .unwrap_or(30);
+                ctrl.submit(AppCommand::CopyToClipboard {
+                    label: "Username".into(),
+                    secret: SecretString::from(ui.get_detail_username().to_string()),
+                    ttl_secs: ttl,
+                });
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let ctrl = Arc::clone(controller);
+        ui.on_copy_password(move || {
+            if let Some(ui) = weak.upgrade() {
+                let ttl = ui
+                    .get_settings_clipboard_secs()
+                    .as_str()
+                    .trim()
+                    .parse::<u64>()
+                    .unwrap_or(30);
+                ctrl.submit(AppCommand::CopyToClipboard {
+                    label: "Password".into(),
+                    secret: SecretString::from(ui.get_detail_password().to_string()),
+                    ttl_secs: ttl,
+                });
+            }
+        });
+    }
+    {
+        let ctrl = Arc::clone(controller);
+        ui.on_clear_clipboard(move || {
+            ctrl.submit(AppCommand::ClearClipboard);
+        });
+    }
+
+    // S3: Settings modal open / save / cancel / switch storage / biometrics
+    {
+        let weak = ui.as_weak();
+        let ctrl = Arc::clone(controller);
+        ui.on_open_settings(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_settings_tab(0);
+                ui.set_settings_show_advanced(false);
+                ui.set_settings_visible(true);
+            }
+            ctrl.submit(AppCommand::LoadSettings);
+            ctrl.submit(AppCommand::CheckBiometricStatus);
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let ctrl = Arc::clone(controller);
+        ui.on_save_settings(move || {
+            if let Some(ui) = weak.upgrade() {
+                let clipboard_clear_seconds = ui
+                    .get_settings_clipboard_secs()
+                    .as_str()
+                    .trim()
+                    .parse::<u64>()
+                    .unwrap_or(30)
+                    .clamp(5, 300);
+                let auto_lock_minutes = ui
+                    .get_settings_idle_mins()
+                    .as_str()
+                    .trim()
+                    .parse::<u64>()
+                    .unwrap_or(15)
+                    .clamp(1, 240);
+                let cfg = AppConfig {
+                    theme: if ui.get_dark() {
+                        ThemePreference::Dark
+                    } else {
+                        ThemePreference::Light
+                    },
+                    clipboard_clear_seconds,
+                    auto_lock_minutes,
+                    ..AppConfig::default()
+                };
+                ctrl.submit(AppCommand::SaveSettings(cfg));
+                ui.set_settings_visible(false);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_cancel_settings(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_settings_visible(false);
+                ui.set_settings_show_advanced(false);
+            }
+        });
+    }
+    {
+        let ctrl = Arc::clone(controller);
+        ui.on_switch_storage_local(move |path| {
+            let trimmed = path.trim();
+            if !trimmed.is_empty() {
+                ctrl.submit(AppCommand::ChangeStorageBinding {
+                    destination: StorageDestination::LocalFile(PathBuf::from(trimmed)),
+                    webdav_secret: SecretString::from(String::new()),
+                });
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let ctrl = Arc::clone(controller);
+        ui.on_toggle_biometric_enrollment(move || {
+            if let Some(ui) = weak.upgrade() {
+                if ui.get_biometric_enrolled() {
+                    ctrl.submit(AppCommand::RevokeBiometric);
+                } else {
+                    ctrl.submit(AppCommand::CheckBiometricStatus);
+                }
+            }
+        });
+    }
 }
 
 /// Applies an [`AppEvent`] on the Slint UI thread, enforcing `session_epoch` guards
 /// so late completions from a locked session can never reopen the workspace.
+#[allow(clippy::too_many_lines)]
 pub fn handle_event(ui: &AppWindow, controller: &AppController, event: AppEvent) {
     match event {
         AppEvent::StartupLoaded { result, .. } => {
@@ -890,6 +1034,74 @@ pub fn handle_event(ui: &AppWindow, controller: &AppController, event: AppEvent)
                     ui.set_notice(format!("Exported attachment to {}", path.display()).into());
                 }
                 Err(error) => ui.set_error(error.into()),
+            }
+        }
+        AppEvent::StorageSynced { epoch, result, .. } => {
+            if epoch != controller.session_epoch() || ui.get_screen() != "workspace" {
+                return;
+            }
+            match result {
+                Ok((notice, page)) => {
+                    ui.set_notice(notice.into());
+                    apply_workspace_page(ui, &page);
+                }
+                Err(error) => ui.set_error(error.into()),
+            }
+        }
+        AppEvent::StorageChanged { epoch, result, .. } => {
+            if epoch != controller.session_epoch() || ui.get_screen() != "workspace" {
+                return;
+            }
+            match result {
+                Ok((label, notice, page)) => {
+                    ui.set_vault_provider_label(label.into());
+                    ui.set_notice(notice.into());
+                    apply_workspace_page(ui, &page);
+                }
+                Err(error) => ui.set_error(error.into()),
+            }
+        }
+        AppEvent::VaultRemoved { result, .. } => match result {
+            Ok(_) => {
+                ui.set_notice("Vault removed from this device (external storage preserved)".into());
+                controller.submit(AppCommand::LoadStartup { page: 0 });
+            }
+            Err(error) => ui.set_error(error.into()),
+        },
+        AppEvent::ClipboardUpdated { status } => {
+            ui.set_clipboard_owned(status.owned);
+            ui.set_clipboard_error(status.error.unwrap_or_default().into());
+            let banner = if status.owned {
+                format!(
+                    "{} copied · auto-clears in {}s",
+                    status.label, status.remaining_secs
+                )
+            } else {
+                String::new()
+            };
+            ui.set_clipboard_banner(banner.into());
+        }
+        AppEvent::SettingsLoaded { result, .. } | AppEvent::SettingsSaved { result, .. } => {
+            match result {
+                Ok(cfg) => {
+                    ui.set_dark(cfg.theme == ThemePreference::Dark);
+                    ui.set_settings_clipboard_secs(cfg.clipboard_clear_seconds.to_string().into());
+                    ui.set_settings_idle_mins(cfg.auto_lock_minutes.to_string().into());
+                }
+                Err(error) => ui.set_error(error.into()),
+            }
+        }
+        AppEvent::BiometricStatusUpdated { epoch, result, .. } => {
+            if epoch != controller.session_epoch() {
+                return;
+            }
+            match result {
+                Ok(status) => {
+                    ui.set_biometric_available(status.available);
+                    ui.set_biometric_enrolled(status.enrolled);
+                    ui.set_biometric_status(status.detail.into());
+                }
+                Err(error) => ui.set_biometric_status(error.into()),
             }
         }
     }

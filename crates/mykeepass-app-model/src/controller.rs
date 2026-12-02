@@ -10,8 +10,9 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use mykeepass_core::managed::{ManagedVault, ManagedVaultStore, StorageBinding};
 use mykeepass_core::{
-    BackupStore, GeneratedSecret, LocalBackupStore, MasterCredentials, PassphraseConfig,
-    PasswordConfig, SecretStore, VaultService, VaultWorker, generate_passphrase, generate_password,
+    BackupStore, BiometricGate, GeneratedSecret, LocalBackupStore, MasterCredentials,
+    PassphraseConfig, PasswordConfig, SecretStore, VaultService, VaultWorker, generate_passphrase,
+    generate_password,
 };
 use mykeepass_desktop_config::{AppConfig, AppPaths, ThemePreference};
 use mykeepass_kdbx::{DatabaseConfig, Entry, KeyFile};
@@ -24,6 +25,10 @@ use zeroize::Zeroizing;
 use crate::editing::{EntryDraftInput, apply_draft_to_entry};
 use crate::projection::{EntryFilter, ProjectionCache, ProjectionRequest, WorkspacePage};
 use crate::provider::{StorageDestination, build_storage_binding, prepare_storage_provider};
+use crate::services::{
+    BiometricQuickUnlockStatus, ClipboardPort, ClipboardStatus, ClipboardTracker,
+    MemoryClipboardPort,
+};
 
 /// Maximum registry rows delivered in one startup page.
 pub const REGISTRY_PAGE_SIZE: usize = 200;
@@ -219,6 +224,49 @@ pub enum AppCommand {
         /// Index in `entry.history`.
         history_index: usize,
     },
+    /// Reconcile the active vault's private copy with its configured local or WebDAV provider.
+    SyncNow {
+        /// Optional WebDAV password/token override.
+        webdav_secret: SecretString,
+    },
+    /// Reconcile a new storage destination BEFORE switching the vault's persisted binding.
+    ChangeStorageBinding {
+        /// New local file or WebDAV destination.
+        destination: StorageDestination,
+        /// Optional WebDAV password/token.
+        webdav_secret: SecretString,
+    },
+    /// Remove a registered vault's private copy from the registry while preserving user storage.
+    RemoveRegisteredVault {
+        /// Managed vault ID.
+        vault_id: String,
+        /// Must be `true` to confirm removing a vault with unsynced private changes.
+        force_unsynced: bool,
+    },
+    /// Copy a secret to the clipboard with ownership-aware autonomous expiry.
+    CopyToClipboard {
+        /// Non-secret display label (e.g. `"Password"`).
+        label: String,
+        /// Secret text to copy.
+        secret: SecretString,
+        /// Seconds before automatic ownership-aware clearing.
+        ttl_secs: u64,
+    },
+    /// Manually trigger ownership-aware clipboard clearing (also used to retry failed clears).
+    ClearClipboard,
+    /// Load persisted `AppConfig` on a worker.
+    LoadSettings,
+    /// Persist updated `AppConfig` on a worker.
+    SaveSettings(AppConfig),
+    /// Check platform biometric availability and active-vault quick-unlock enrollment.
+    CheckBiometricStatus,
+    /// Enroll the active vault for biometric quick-unlock after verifying biometrics.
+    EnrollBiometric {
+        /// Master password to seal into `SecretStore`.
+        password: SecretString,
+    },
+    /// Revoke biometric quick-unlock enrollment for the active vault.
+    RevokeBiometric,
 }
 
 /// Typed Rust events delivered from the controller to the UI or test harness.
@@ -299,6 +347,59 @@ pub enum AppEvent {
         /// Exported file path, or error.
         result: Result<PathBuf, String>,
     },
+    /// Managed storage reconciliation completed (or failed).
+    StorageSynced {
+        /// Session epoch at admission.
+        epoch: u64,
+        /// Operation ID.
+        op_id: u64,
+        /// Updated notice + workspace page, or user-facing error.
+        result: Result<(String, WorkspacePage), String>,
+    },
+    /// Storage destination was reconciled and switched (or failed without switching).
+    StorageChanged {
+        /// Session epoch at admission.
+        epoch: u64,
+        /// Operation ID.
+        op_id: u64,
+        /// Updated provider label + notice + workspace page, or error.
+        result: Result<(String, String, WorkspacePage), String>,
+    },
+    /// A registered vault was removed from the local registry (or blocked due to unsynced changes).
+    VaultRemoved {
+        /// Operation ID.
+        op_id: u64,
+        /// Removed vault ID or error/unsynced warning.
+        result: Result<String, String>,
+    },
+    /// Metadata-only clipboard status update (never includes secret contents).
+    ClipboardUpdated {
+        /// Current clipboard ownership & countdown status.
+        status: ClipboardStatus,
+    },
+    /// Settings loaded from disk.
+    SettingsLoaded {
+        /// Operation ID.
+        op_id: u64,
+        /// Loaded config or error.
+        result: Result<AppConfig, String>,
+    },
+    /// Settings persisted to disk.
+    SettingsSaved {
+        /// Operation ID.
+        op_id: u64,
+        /// Saved config or error.
+        result: Result<AppConfig, String>,
+    },
+    /// Biometric availability / enrollment status updated.
+    BiometricStatusUpdated {
+        /// Session epoch at admission.
+        epoch: u64,
+        /// Operation ID.
+        op_id: u64,
+        /// Status or error.
+        result: Result<BiometricQuickUnlockStatus, String>,
+    },
 }
 
 /// Configuration for constructing an [`AppController`].
@@ -307,8 +408,12 @@ pub struct ControllerConfig {
     pub paths: AppPaths,
     /// Injected secret store (OS Keychain in production; isolated store in tests).
     pub secret_store: Arc<dyn SecretStore>,
-    /// Optional backup store override (defaults to [`LocalBackupStore`] under `paths.backups_dir`).
+    /// Optional backup store override (defaults to [`LocalBackupStore`] under `paths.backup_dir`).
     pub backup_store: Option<Arc<dyn BackupStore>>,
+    /// Optional clipboard port override (defaults to [`MemoryClipboardPort`]).
+    pub clipboard: Option<Arc<dyn ClipboardPort>>,
+    /// Optional biometric gate override.
+    pub biometrics: Option<Arc<dyn BiometricGate>>,
     /// Use fast Argon2id parameters when creating vaults (tests only; defaults to `false`).
     pub use_fast_test_kdf: bool,
 }
@@ -321,6 +426,8 @@ impl ControllerConfig {
             paths,
             secret_store,
             backup_store: None,
+            clipboard: None,
+            biometrics: None,
             use_fast_test_kdf: false,
         }
     }
@@ -333,8 +440,8 @@ struct ActiveSession {
     vault: Arc<AsyncMutex<VaultService>>,
     cache: Arc<StdMutex<ProjectionCache>>,
     last_query: Arc<StdMutex<ProjectionRequest>>,
-    _managed: ManagedSync,
-    _vault_id: String,
+    managed: Arc<StdMutex<ManagedSync>>,
+    vault_id: String,
 }
 
 /// Owns a staged unregistered vault directory until onboarding succeeds.
@@ -368,6 +475,8 @@ pub struct AppController {
     paths: AppPaths,
     secret_store: Arc<dyn SecretStore>,
     backup_store: Arc<dyn BackupStore>,
+    clipboard: Arc<StdMutex<ClipboardTracker>>,
+    biometrics: Option<Arc<dyn BiometricGate>>,
     use_fast_test_kdf: bool,
     session_epoch: Arc<AtomicU64>,
     next_op_id: Arc<AtomicU64>,
@@ -401,12 +510,17 @@ impl AppController {
         let backup_store = config.backup_store.unwrap_or_else(|| {
             Arc::new(LocalBackupStore::new(config.paths.backup_dir.clone(), 10))
         });
+        let clipboard_port = config
+            .clipboard
+            .unwrap_or_else(|| Arc::new(MemoryClipboardPort::default()));
 
         Ok(Self {
             runtime: Some(runtime),
             paths: config.paths,
             secret_store: config.secret_store,
             backup_store,
+            clipboard: Arc::new(StdMutex::new(ClipboardTracker::new(clipboard_port))),
+            biometrics: config.biometrics,
             use_fast_test_kdf: config.use_fast_test_kdf,
             session_epoch: Arc::new(AtomicU64::new(1)),
             next_op_id: Arc::new(AtomicU64::new(1)),
@@ -658,6 +772,28 @@ impl AppController {
                     Ok(("History snapshot restored".into(), Some(entry_uuid)))
                 });
             }
+            AppCommand::SyncNow { webdav_secret } => self.spawn_sync_now(op_id, webdav_secret),
+            AppCommand::ChangeStorageBinding {
+                destination,
+                webdav_secret,
+            } => self.spawn_change_storage(op_id, destination, webdav_secret),
+            AppCommand::RemoveRegisteredVault {
+                vault_id,
+                force_unsynced,
+            } => self.spawn_remove_vault(op_id, vault_id, force_unsynced),
+            AppCommand::CopyToClipboard {
+                label,
+                secret,
+                ttl_secs,
+            } => self.spawn_copy_clipboard(label, secret, ttl_secs),
+            AppCommand::ClearClipboard => self.spawn_clear_clipboard(),
+            AppCommand::LoadSettings => self.spawn_load_settings(op_id),
+            AppCommand::SaveSettings(cfg) => self.spawn_save_settings(op_id, cfg),
+            AppCommand::CheckBiometricStatus => self.spawn_check_biometrics(op_id),
+            AppCommand::EnrollBiometric { password } => {
+                self.spawn_enroll_biometric(op_id, password);
+            }
+            AppCommand::RevokeBiometric => self.spawn_revoke_biometric(op_id),
         }
         op_id
     }
@@ -835,6 +971,7 @@ impl AppController {
             .lock()
             .ok()
             .and_then(|mut guard| guard.take());
+        let clipboard = Arc::clone(&self.clipboard);
         let sink = Arc::clone(&self.sink);
 
         self.spawn_task(async move {
@@ -856,6 +993,21 @@ impl AppController {
             } else {
                 Ok("Vault locked".to_owned())
             };
+
+            // Clipboard cleanup runs independently after the decrypted vault is dropped.
+            let clip_status = tokio::task::spawn_blocking(move || {
+                clipboard
+                    .lock()
+                    .ok()
+                    .and_then(|mut tracker| tracker.has_owned().then(|| tracker.clear_if_owned()))
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(status) = clip_status {
+                sink(AppEvent::ClipboardUpdated { status });
+            }
+
             sink(AppEvent::VaultLocked {
                 epoch: new_epoch,
                 result,
@@ -1145,6 +1297,534 @@ impl AppController {
                     epoch,
                     op_id,
                     result: write_res,
+                });
+            }
+        });
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn spawn_sync_now(&self, op_id: u64, webdav_secret: SecretString) {
+        let epoch = self.session_epoch();
+        let (vault, cache, last_query, managed_arc) = {
+            let Ok(guard) = self.active_session.lock() else {
+                return;
+            };
+            let Some(session) = guard.as_ref() else {
+                (self.sink)(AppEvent::StorageSynced {
+                    epoch,
+                    op_id,
+                    result: Err("Vault is locked".into()),
+                });
+                return;
+            };
+            (
+                Arc::clone(&session.vault),
+                Arc::clone(&session.cache),
+                Arc::clone(&session.last_query),
+                Arc::clone(&session.managed),
+            )
+        };
+        let secrets = Arc::clone(&self.secret_store);
+        let session_epoch = Arc::clone(&self.session_epoch);
+        let sink = Arc::clone(&self.sink);
+
+        self.spawn_task(async move {
+            let managed_copy = match managed_arc.lock() {
+                Ok(g) => g.clone(),
+                Err(_) => return,
+            };
+            let binding = managed_copy.record.storage.clone();
+            let prep = tokio::task::spawn_blocking(move || {
+                prepare_storage_provider(&binding, secrets.as_ref(), &webdav_secret)
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(std::convert::identity);
+
+            let (provider, remote_path) = match prep {
+                Ok(p) => p,
+                Err(err) => {
+                    if session_epoch.load(Ordering::Acquire) == epoch {
+                        sink(AppEvent::StorageSynced {
+                            epoch,
+                            op_id,
+                            result: Err(err),
+                        });
+                    }
+                    return;
+                }
+            };
+
+            let reconcile_res = managed_copy
+                .reconcile(
+                    &vault,
+                    provider.as_ref(),
+                    &remote_path,
+                    &mut mykeepass_sync::SyncSessionState::default(),
+                    None,
+                    mykeepass_sync::SyncCycleOptions::default(),
+                )
+                .await
+                .map_err(|e| e.to_string());
+
+            if session_epoch.load(Ordering::Acquire) != epoch {
+                return;
+            }
+
+            if let Err(err) = reconcile_res {
+                sink(AppEvent::StorageSynced {
+                    epoch,
+                    op_id,
+                    result: Err(err),
+                });
+                return;
+            }
+
+            // Refresh managed record metadata after reconciliation.
+            let store_refresh = managed_copy.store.clone();
+            let id_refresh = managed_copy.record.id.clone();
+            if let Ok(Some(updated)) = tokio::task::spawn_blocking(move || {
+                store_refresh
+                    .list()
+                    .ok()
+                    .and_then(|list| list.into_iter().find(|r| r.id == id_refresh))
+            })
+            .await
+                && let Ok(mut g) = managed_arc.lock()
+            {
+                g.record = updated;
+            }
+
+            let page_res = VaultWorker::new(vault)
+                .run(move |service| {
+                    let req = last_query
+                        .lock()
+                        .map_or_else(|_| ProjectionRequest::initial(), |g| g.clone());
+                    let mut cache_guard = cache
+                        .lock()
+                        .map_err(|_| mykeepass_core::VaultError::WorkerFailed)?;
+                    req.build_page(service, &mut cache_guard)
+                })
+                .await
+                .map_err(|e| e.to_string());
+
+            if session_epoch.load(Ordering::Acquire) == epoch {
+                sink(AppEvent::StorageSynced {
+                    epoch,
+                    op_id,
+                    result: page_res.map(|p| ("Storage synchronized".to_owned(), p)),
+                });
+            }
+        });
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn spawn_change_storage(
+        &self,
+        op_id: u64,
+        destination: StorageDestination,
+        webdav_secret: SecretString,
+    ) {
+        let epoch = self.session_epoch();
+        let (vault, cache, last_query, managed_arc) = {
+            let Ok(guard) = self.active_session.lock() else {
+                return;
+            };
+            let Some(session) = guard.as_ref() else {
+                (self.sink)(AppEvent::StorageChanged {
+                    epoch,
+                    op_id,
+                    result: Err("Vault is locked".into()),
+                });
+                return;
+            };
+            (
+                Arc::clone(&session.vault),
+                Arc::clone(&session.cache),
+                Arc::clone(&session.last_query),
+                Arc::clone(&session.managed),
+            )
+        };
+        let secrets = Arc::clone(&self.secret_store);
+        let session_epoch = Arc::clone(&self.session_epoch);
+        let sink = Arc::clone(&self.sink);
+
+        self.spawn_task(async move {
+            let new_binding = match build_storage_binding(destination) {
+                Ok(b) => b,
+                Err(err) => {
+                    sink(AppEvent::StorageChanged {
+                        epoch,
+                        op_id,
+                        result: Err(err),
+                    });
+                    return;
+                }
+            };
+            let managed_copy = match managed_arc.lock() {
+                Ok(g) => g.clone(),
+                Err(_) => return,
+            };
+
+            let binding_for_prep = new_binding.clone();
+            let prep = tokio::task::spawn_blocking(move || {
+                prepare_storage_provider(&binding_for_prep, secrets.as_ref(), &webdav_secret)
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(std::convert::identity);
+
+            let (provider, remote_path) = match prep {
+                Ok(p) => p,
+                Err(err) => {
+                    if session_epoch.load(Ordering::Acquire) == epoch {
+                        sink(AppEvent::StorageChanged {
+                            epoch,
+                            op_id,
+                            result: Err(err),
+                        });
+                    }
+                    return;
+                }
+            };
+
+            // Reconcile the candidate destination BEFORE switching the persisted binding!
+            let mut candidate = managed_copy;
+            candidate.record.storage = new_binding.clone();
+            candidate.record.storage_revision = None;
+            candidate.record.acknowledged_digest = None;
+            candidate.record.initial_publication = true;
+
+            let reconcile_res = candidate
+                .reconcile(
+                    &vault,
+                    provider.as_ref(),
+                    &remote_path,
+                    &mut mykeepass_sync::SyncSessionState::default(),
+                    None,
+                    mykeepass_sync::SyncCycleOptions::default(),
+                )
+                .await
+                .map_err(|e| e.to_string());
+
+            if session_epoch.load(Ordering::Acquire) != epoch {
+                return;
+            }
+
+            if let Err(err) = reconcile_res {
+                sink(AppEvent::StorageChanged {
+                    epoch,
+                    op_id,
+                    result: Err(format!(
+                        "Destination reconciliation failed; previous storage kept: {err}"
+                    )),
+                });
+                return;
+            }
+
+            // Destination reconciled cleanly — persist the switched binding!
+            let store_refresh = candidate.store.clone();
+            let id_refresh = candidate.record.id.clone();
+            let provider_label = provider_label_for(&new_binding);
+            if let Ok(Some(updated)) = tokio::task::spawn_blocking(move || {
+                store_refresh
+                    .list()
+                    .ok()
+                    .and_then(|list| list.into_iter().find(|r| r.id == id_refresh))
+            })
+            .await
+                && let Ok(mut g) = managed_arc.lock()
+            {
+                g.record = updated;
+            }
+
+            let page_res = VaultWorker::new(vault)
+                .run(move |service| {
+                    let req = last_query
+                        .lock()
+                        .map_or_else(|_| ProjectionRequest::initial(), |g| g.clone());
+                    let mut cache_guard = cache
+                        .lock()
+                        .map_err(|_| mykeepass_core::VaultError::WorkerFailed)?;
+                    req.build_page(service, &mut cache_guard)
+                })
+                .await
+                .map_err(|e| e.to_string());
+
+            if session_epoch.load(Ordering::Acquire) == epoch {
+                sink(AppEvent::StorageChanged {
+                    epoch,
+                    op_id,
+                    result: page_res.map(|p| {
+                        (
+                            provider_label,
+                            "Storage destination switched and synchronized".to_owned(),
+                            p,
+                        )
+                    }),
+                });
+            }
+        });
+    }
+
+    fn spawn_remove_vault(&self, op_id: u64, vault_id: String, force_unsynced: bool) {
+        let managed_dir = self.paths.managed_dir.clone();
+        let sink = Arc::clone(&self.sink);
+        self.spawn_task(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                let store = ManagedVaultStore::open(managed_dir).map_err(|e| e.to_string())?;
+                let record = store
+                    .list()
+                    .map_err(|e| e.to_string())?
+                    .into_iter()
+                    .find(|r| r.id == vault_id)
+                    .ok_or_else(|| "Vault not found in registry".to_owned())?;
+                let has_unsynced =
+                    record.initial_publication || store.pending(&record).unwrap_or(false);
+                if has_unsynced && !force_unsynced {
+                    return Err(
+                        "This vault has unsynced private changes. Confirm forced removal to remove it from this device (your external storage file will not be deleted)."
+                            .into(),
+                    );
+                }
+                store.remove(&record.id).map_err(|e| e.to_string())?;
+                Ok::<_, String>(record.id)
+            })
+            .await
+            .map_err(|e| format!("Remove vault worker failed: {e}"))
+            .and_then(std::convert::identity);
+            sink(AppEvent::VaultRemoved { op_id, result });
+        });
+    }
+
+    fn spawn_copy_clipboard(&self, label: String, secret: SecretString, ttl_secs: u64) {
+        let clipboard = Arc::clone(&self.clipboard);
+        let sink = Arc::clone(&self.sink);
+        let ttl = std::time::Duration::from_secs(ttl_secs.max(1));
+
+        self.spawn_task(async move {
+            let clip_for_copy = Arc::clone(&clipboard);
+            let copy_res = tokio::task::spawn_blocking(move || {
+                clip_for_copy
+                    .lock()
+                    .ok()
+                    .map(|mut tracker| tracker.copy(label, &secret, ttl))
+            })
+            .await
+            .ok()
+            .flatten();
+
+            let Some((generation, status)) = copy_res else {
+                return;
+            };
+            let should_expire = status.owned && status.error.is_none();
+            sink(AppEvent::ClipboardUpdated { status });
+
+            if should_expire {
+                tokio::time::sleep(ttl).await;
+                let clip_for_clear = Arc::clone(&clipboard);
+                let cleared = tokio::task::spawn_blocking(move || {
+                    let mut tracker = clip_for_clear.lock().ok()?;
+                    if tracker.generation() != generation {
+                        return None;
+                    }
+                    Some(tracker.clear_if_owned())
+                })
+                .await
+                .ok()
+                .flatten();
+                if let Some(status) = cleared {
+                    sink(AppEvent::ClipboardUpdated { status });
+                }
+            }
+        });
+    }
+
+    fn spawn_clear_clipboard(&self) {
+        let clipboard = Arc::clone(&self.clipboard);
+        let sink = Arc::clone(&self.sink);
+        self.spawn_task(async move {
+            let cleared = tokio::task::spawn_blocking(move || {
+                clipboard
+                    .lock()
+                    .ok()
+                    .map(|mut tracker| tracker.clear_if_owned())
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(status) = cleared {
+                sink(AppEvent::ClipboardUpdated { status });
+            }
+        });
+    }
+
+    fn spawn_load_settings(&self, op_id: u64) {
+        let config_file = self.paths.config_file.clone();
+        let sink = Arc::clone(&self.sink);
+        self.spawn_task(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                AppConfig::load(&config_file).map_err(|e| e.to_string())
+            })
+            .await
+            .map_err(|e| format!("Settings load worker failed: {e}"))
+            .and_then(std::convert::identity);
+            sink(AppEvent::SettingsLoaded { op_id, result });
+        });
+    }
+
+    fn spawn_save_settings(&self, op_id: u64, config: AppConfig) {
+        let config_file = self.paths.config_file.clone();
+        let sink = Arc::clone(&self.sink);
+        self.spawn_task(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                config.save(&config_file).map_err(|e| e.to_string())?;
+                Ok::<_, String>(config)
+            })
+            .await
+            .map_err(|e| format!("Settings save worker failed: {e}"))
+            .and_then(std::convert::identity);
+            sink(AppEvent::SettingsSaved { op_id, result });
+        });
+    }
+
+    fn spawn_check_biometrics(&self, op_id: u64) {
+        let epoch = self.session_epoch();
+        let vault_id = self
+            .active_session
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|s| s.vault_id.clone()));
+        let biometrics = self.biometrics.clone();
+        let secrets = Arc::clone(&self.secret_store);
+        let session_epoch = Arc::clone(&self.session_epoch);
+        let sink = Arc::clone(&self.sink);
+
+        self.spawn_task(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                let available = biometrics.as_ref().is_some_and(|gate| gate.is_available());
+                let enrolled = if let Some(id) = vault_id {
+                    secrets
+                        .get_secret(&format!("quick-unlock:{id}"))
+                        .is_ok_and(|v| v.is_some())
+                } else {
+                    false
+                };
+                let detail = if !available {
+                    "Biometric hardware unavailable on this device".into()
+                } else if enrolled {
+                    "Biometric quick-unlock enabled for this vault".into()
+                } else {
+                    "Biometrics available · not enrolled for this vault".into()
+                };
+                Ok::<_, String>(BiometricQuickUnlockStatus {
+                    available,
+                    enrolled,
+                    detail,
+                })
+            })
+            .await
+            .map_err(|e| format!("Biometric status worker failed: {e}"))
+            .and_then(std::convert::identity);
+
+            if session_epoch.load(Ordering::Acquire) == epoch {
+                sink(AppEvent::BiometricStatusUpdated {
+                    epoch,
+                    op_id,
+                    result,
+                });
+            }
+        });
+    }
+
+    fn spawn_enroll_biometric(&self, op_id: u64, password: SecretString) {
+        let epoch = self.session_epoch();
+        let vault_id = self
+            .active_session
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|s| s.vault_id.clone()));
+        let biometrics = self.biometrics.clone();
+        let secrets = Arc::clone(&self.secret_store);
+        let session_epoch = Arc::clone(&self.session_epoch);
+        let sink = Arc::clone(&self.sink);
+
+        self.spawn_task(async move {
+            let epoch_check = Arc::clone(&session_epoch);
+            let result = tokio::task::spawn_blocking(move || {
+                let Some(id) = vault_id else {
+                    return Err("Unlock a vault before enrolling biometrics".into());
+                };
+                let Some(gate) = biometrics else {
+                    return Err("Biometric hardware is unavailable".into());
+                };
+                gate.verify("Enroll MyKeePass vault for biometric quick-unlock")
+                    .map_err(|e| e.to_string())?;
+                if epoch_check.load(Ordering::Acquire) != epoch {
+                    return Err("Session locked before keychain enrollment".into());
+                }
+                secrets
+                    .set_secret(
+                        &format!("quick-unlock:{id}"),
+                        password.expose_secret().as_bytes(),
+                    )
+                    .map_err(|e| e.to_string())?;
+                Ok(BiometricQuickUnlockStatus {
+                    available: true,
+                    enrolled: true,
+                    detail: "Biometric quick-unlock enabled for this vault".into(),
+                })
+            })
+            .await
+            .map_err(|e| format!("Biometric enroll worker failed: {e}"))
+            .and_then(std::convert::identity);
+
+            if session_epoch.load(Ordering::Acquire) == epoch {
+                sink(AppEvent::BiometricStatusUpdated {
+                    epoch,
+                    op_id,
+                    result,
+                });
+            }
+        });
+    }
+
+    fn spawn_revoke_biometric(&self, op_id: u64) {
+        let epoch = self.session_epoch();
+        let vault_id = self
+            .active_session
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|s| s.vault_id.clone()));
+        let biometrics = self.biometrics.clone();
+        let secrets = Arc::clone(&self.secret_store);
+        let session_epoch = Arc::clone(&self.session_epoch);
+        let sink = Arc::clone(&self.sink);
+
+        self.spawn_task(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                let Some(id) = vault_id else {
+                    return Err("No active vault".into());
+                };
+                secrets
+                    .delete_secret(&format!("quick-unlock:{id}"))
+                    .map_err(|e| e.to_string())?;
+                let available = biometrics.as_ref().is_some_and(|g| g.is_available());
+                Ok(BiometricQuickUnlockStatus {
+                    available,
+                    enrolled: false,
+                    detail: "Biometric quick-unlock revoked for this vault".into(),
+                })
+            })
+            .await
+            .map_err(|e| format!("Biometric revoke worker failed: {e}"))
+            .and_then(std::convert::identity);
+
+            if session_epoch.load(Ordering::Acquire) == epoch {
+                sink(AppEvent::BiometricStatusUpdated {
+                    epoch,
+                    op_id,
+                    result,
                 });
             }
         });
@@ -1490,8 +2170,8 @@ async fn run_open_managed(
         vault: vault_arc,
         cache: cache_arc,
         last_query: Arc::new(StdMutex::new(ProjectionRequest::initial())),
-        _managed: final_managed,
-        _vault_id: summary.vault_id.clone(),
+        managed: Arc::new(StdMutex::new(final_managed)),
+        vault_id: summary.vault_id.clone(),
     };
 
     Ok((session, summary))
