@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 use std::sync::mpsc::{TrySendError, sync_channel};
 
-use mykeepass_slint_app::load_startup;
+use mykeepass_slint_app::load_startup_page;
 use mykeepass_slint_view::{AppWindow, VaultRow};
 use slint::ComponentHandle;
 
@@ -30,12 +30,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .select()?;
     let ui = AppWindow::new()?;
     let weak = ui.as_weak();
-    let (requests, receiver) = sync_channel::<()>(1);
+    let (requests, receiver) = sync_channel::<i32>(1);
     let worker = std::thread::Builder::new()
         .name("slint-startup".into())
         .spawn(move || {
-            while receiver.recv().is_ok() {
-                let snapshot = load_startup(root.clone());
+            while let Ok(page) = receiver.recv() {
+                let snapshot = load_startup_page(root.clone(), page);
                 if weak
                     .upgrade_in_event_loop(move |ui| {
                         ui.set_busy(false);
@@ -43,6 +43,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             Ok(snapshot) => {
                                 ui.set_error("".into());
                                 ui.set_dark(snapshot.dark);
+                                ui.set_registry_page(snapshot.page);
+                                ui.set_registry_pages(snapshot.pages);
                                 let rows: Vec<_> = snapshot
                                     .vaults
                                     .into_iter()
@@ -66,22 +68,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let retry = requests.clone();
     ui.on_retry(move || {
         if let Some(ui) = weak.upgrade() {
-            if ui.get_busy() {
-                return;
-            }
-            match retry.try_send(()) {
-                Ok(()) => {
-                    ui.set_error("".into());
-                    ui.set_busy(true);
-                }
-                Err(TrySendError::Full(())) => {}
-                Err(TrySendError::Disconnected(())) => {
-                    ui.set_error("Startup worker stopped; restart the preview".into());
-                }
-            }
+            request_page(&ui, &retry, ui.get_registry_page());
         }
     });
-    requests.try_send(())?;
+    let weak = ui.as_weak();
+    let pages = requests.clone();
+    ui.on_change_page(move |page| {
+        if let Some(ui) = weak.upgrade() {
+            request_page(&ui, &pages, page);
+        }
+    });
+    requests.try_send(0)?;
     let result = ui.run();
     // Drop the callback's sender before joining. The join happens after the UI
     // event loop ends, so filesystem completion cannot block an active window.
@@ -90,6 +87,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     worker.join().map_err(|_| "Startup worker failed")?;
     result?;
     Ok(())
+}
+
+// One in-flight worker request: page/retry callbacks only submit bounded work.
+fn request_page(ui: &AppWindow, requests: &std::sync::mpsc::SyncSender<i32>, page: i32) {
+    if ui.get_busy() {
+        return;
+    }
+    match requests.try_send(page) {
+        Ok(()) => {
+            ui.set_error("".into());
+            ui.set_busy(true);
+        }
+        Err(TrySendError::Full(_)) => {}
+        Err(TrySendError::Disconnected(_)) => {
+            ui.set_error("Startup worker stopped; restart the preview".into());
+        }
+    }
 }
 
 #[cfg(test)]

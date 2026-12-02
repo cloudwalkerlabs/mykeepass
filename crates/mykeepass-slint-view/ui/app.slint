@@ -20,7 +20,10 @@ export component AppWindow inherits Window {
     in property <string> error;
     in property <[VaultRow]> vaults;
     in-out property <bool> about-visible: false;
+    in property <int> registry-page: 0;
+    in property <int> registry-pages: 1;
     callback retry();
+    callback change-page(int);
 
     init => { Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
     changed dark => { Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
@@ -97,6 +100,22 @@ export component AppWindow inherits Window {
                         Text { text: vault.provider; color: root.muted; }
                     }
                 }
+            }
+        }
+        if !root.busy && root.error == "" && root.registry-pages > 1: HorizontalLayout {
+            spacing: 16px;
+            Button {
+                text: @tr("Previous"); enabled: root.registry-page > 0;
+                clicked => { root.change-page(root.registry-page - 1); }
+            }
+            Text {
+                text: @tr("Page {} of {}", root.registry-page + 1, root.registry-pages);
+                color: root.muted; horizontal-alignment: center; vertical-alignment: center;
+                horizontal-stretch: 1;
+            }
+            Button {
+                text: @tr("Next"); enabled: root.registry-page + 1 < root.registry-pages;
+                clicked => { root.change-page(root.registry-page + 1); }
             }
         }
         Text { text: @tr("Slint migration preview · Iced remains the default desktop app");

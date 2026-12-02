@@ -32,8 +32,9 @@ S0–S4's acceptance evidence exists; do not infer completion from a screenshot.
   existing `AppPaths` config and managed registry on one bounded worker.
   Loading/error/retry and empty/returning registry views are implemented;
   **vault creation/unlock/editing are not yet implemented**. No fake action
-  buttons are presented. Registry snapshots currently cap at 200 records and
-  report an explicit error above that cap; S1 needs registry paging.
+  buttons are presented. Registry snapshots page at 200 records per event-loop delivery. Paging and
+  retry share the single bounded startup worker; the view never reads disk.
+  Pages clamp after removal, and invalid negative requests fail explicitly.
 - `AboutSlint` is available through Help → About MyKeePass and the About button.
 - No default/packaging cutover. No portable engine code changes.
 - Extracted the unchanged desktop config/path/idle types into
@@ -61,6 +62,20 @@ that custom LicenseRef text is missing from automatic output. `about.hbs` now
 explicitly includes the reviewed complete royalty-free text and package list;
 the policy checker verifies the appendix/hash and scoped acceptance. The HTML
 generation passes and contains the notice. The global license list is unchanged.
+
+## Continuation checkpoint (2026-12-02)
+
+- Latest main `bf5fe07` includes PR #16 with all four CI jobs passing.
+- Owner waived Windows **resource baselines**; all other Windows gates remain.
+  The session scope is recorded in SLINT_MIGRATION. An authorized Linux SSH
+  host has Rust, fontconfig/Wayland/XKB/D-Bus headers, Xvfb and process sampling.
+- Registry pagination replaces the 200-vault startup failure. Tests cover 201
+  records, deterministic order, bounded delivery, invalid/oversized page
+  requests and shrinking/empty registries. Rendered pointer tests cover pager
+  admission and disabled endpoints; minimum-size screenshots are retained.
+- Iced baseline timing correction is in progress: redraw-request events are
+  not rendered frames. Frame capture receipts must be labelled diagnostics
+  including readback, rather than claiming physical input-to-visible timing.
 
 ## Verification and next work
 
