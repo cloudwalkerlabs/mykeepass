@@ -1,0 +1,109 @@
+{
+  "revision": "f545150",
+  "os": "macOS-27.2-arm64-arm-64bit",
+  "machine": "arm64",
+  "hardware": "Mac15,11 Apple M3 Max 36 GiB RAM",
+  "power_state": "AC, battery charged; concurrent release build on remote host",
+  "display": "platform native",
+  "renderer": "Iced tiny-skia",
+  "build": "caller-supplied release benchmark; verify build command in evidence",
+  "native_services": "injected memory clipboard/keychain; unavailable biometrics; no tray",
+  "scope": "fresh-process, fresh-data rendered-ready acknowledgement including readback",
+  "limitations": [
+    "not an installed/signed package; no OS cache flush between processes",
+    "timing starts inside main; process_exit_ms separately includes process launch/exit",
+    "no RSS, KDF, tray-only, keyboard-input or physical presentation qualification"
+  ],
+  "samples": [
+    {
+      "ready_frame_ack_ms": 401.069,
+      "process_exit_ms": 454.43004099999996
+    },
+    {
+      "ready_frame_ack_ms": 357.014,
+      "process_exit_ms": 390.15579099999997
+    },
+    {
+      "ready_frame_ack_ms": 348.894,
+      "process_exit_ms": 383.1165000000001
+    },
+    {
+      "ready_frame_ack_ms": 370.677,
+      "process_exit_ms": 403.25470900000005
+    },
+    {
+      "ready_frame_ack_ms": 345.687,
+      "process_exit_ms": 375.9898749999999
+    },
+    {
+      "ready_frame_ack_ms": 362.936,
+      "process_exit_ms": 392.46274999999997
+    },
+    {
+      "ready_frame_ack_ms": 313.685,
+      "process_exit_ms": 345.496292
+    },
+    {
+      "ready_frame_ack_ms": 323.281,
+      "process_exit_ms": 352.8367919999997
+    },
+    {
+      "ready_frame_ack_ms": 335.156,
+      "process_exit_ms": 366.5122919999999
+    },
+    {
+      "ready_frame_ack_ms": 348.593,
+      "process_exit_ms": 383.0256249999997
+    },
+    {
+      "ready_frame_ack_ms": 350.862,
+      "process_exit_ms": 384.9562079999997
+    },
+    {
+      "ready_frame_ack_ms": 318.668,
+      "process_exit_ms": 349.03262500000045
+    },
+    {
+      "ready_frame_ack_ms": 341.217,
+      "process_exit_ms": 374.8262500000008
+    },
+    {
+      "ready_frame_ack_ms": 350.536,
+      "process_exit_ms": 384.33412500000054
+    },
+    {
+      "ready_frame_ack_ms": 351.617,
+      "process_exit_ms": 384.57195899999965
+    },
+    {
+      "ready_frame_ack_ms": 369.923,
+      "process_exit_ms": 400.49075000000033
+    },
+    {
+      "ready_frame_ack_ms": 368.145,
+      "process_exit_ms": 398.39233300000035
+    },
+    {
+      "ready_frame_ack_ms": 357.554,
+      "process_exit_ms": 391.83841699999977
+    },
+    {
+      "ready_frame_ack_ms": 361.818,
+      "process_exit_ms": 391.8312909999999
+    },
+    {
+      "ready_frame_ack_ms": 356.124,
+      "process_exit_ms": 386.226916
+    }
+  ],
+  "ready_frame_ack": {
+    "n": 20,
+    "median_ms": 351.2395,
+    "p95_ms": 370.677
+  },
+  "process_exit": {
+    "n": 20,
+    "median_ms": 384.7640834999997,
+    "p95_ms": 403.25470900000005
+  }
+}

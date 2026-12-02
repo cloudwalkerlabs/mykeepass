@@ -90,6 +90,17 @@ generation passes and contains the notice. The global license list is unchanged.
   isolating X11/runtime/data/config/cache. Initial Linux capture exposed portal
   activation and a temporary document mount; both are cleaned up. Repeat via
   this tighter wrapper before accepting Linux evidence.
+- Retained native startup diagnostic raw report:
+  [macOS](benchmarks/slint-s0/macos-startup.json), 20 fresh processes at
+  `f545150`, M3 Max / 36 GiB / AC: median **351.2395 ms**, p95 **370.677 ms**.
+  This is unpackaged frame-acknowledged startup, **not** the packaged gate.
+- Reviewed [native macOS](screenshots/slint-s0-native-macos.png),
+  [paged registry](screenshots/slint-s0-registry-pages.png) and
+  [minimum pager](screenshots/slint-s0-registry-pages-minimum.png). Native
+  snapshot excludes OS title/menu chrome; the app contents are actual winit
+  software output. Linux/Windows native results remain pending.
+- The headless production-KDF diagnostic now takes 20 unlock samples to match
+  the minimum distribution protocol; it remains explicitly headless.
 - S0 paging suite: 5 tests pass (including rendered pointer delivery), policy
   checker and all 9 policy tests pass. Native measurements are next.
 

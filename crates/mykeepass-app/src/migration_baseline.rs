@@ -108,7 +108,7 @@ async fn isolated_iced_baseline() -> Result {
     let worker = VaultWorker::new(Arc::new(tokio::sync::Mutex::new(vault)));
     let mut unlock = Vec::new();
     let mut command = Vec::new();
-    for _ in 0..10 {
+    for _ in 0..20 {
         let path = path.clone();
         let start = Instant::now();
         worker
