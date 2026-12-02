@@ -13,6 +13,8 @@ chrono.workspace = true
 mykeepass-core.workspace = true
 mykeepass-kdbx.workspace = true
 mykeepass-merge.workspace = true
+sha2.workspace = true
+uuid.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
@@ -20,7 +22,6 @@ tracing.workspace = true
 [dev-dependencies]
 secrecy.workspace = true
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
-uuid.workspace = true
 
 [lints]
 workspace = true

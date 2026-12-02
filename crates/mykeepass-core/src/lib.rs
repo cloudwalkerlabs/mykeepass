@@ -6,6 +6,7 @@
 
 pub mod error;
 pub mod generator;
+pub mod managed;
 pub mod platform;
 pub mod search;
 pub mod vault;

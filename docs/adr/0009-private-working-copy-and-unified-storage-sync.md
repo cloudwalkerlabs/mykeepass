@@ -145,3 +145,22 @@ above.
   concurrent writers, offline restart/unlock, lock during sync, lossless conflicts,
   missing targets/copies and access repair, using isolated state and
   ephemeral loopback WebDAV only.
+
+### S1 implementation: local coordination contract
+
+`StorageProvider` is the provider-neutral trait (`RemoteStorage` remains an API
+alias). Local creation uses an atomic create-only hard link of flushed sibling
+staging. Local replacement takes a persistent sibling advisory lock, checks the
+ciphertext digest, flushes staging, checks the digest again and renames. This
+serializes cooperating processes and detects external changes observed before
+replacement. It **cannot** exclude an external client that ignores the lock and
+writes in the final check/rename window. The default local adapter therefore
+rejects replacement with a capability error; callers must explicitly select
+advisory coordination for ordinary desktop files. Filesystem/document providers
+that cannot offer these operations must report errors. Unconditional WebDAV
+writes are rejected too; MOVE uses a destination-tagged WebDAV `If` condition.
+
+Private state uses per-vault atomic records and owner-only directories/files on
+Unix. Publication acknowledgement contains the exact private ciphertext digest:
+any subsequent save is durably pending without a separate metadata-write window.
+Windows inherits the user's private app-data ACL; no broader ACL is granted.

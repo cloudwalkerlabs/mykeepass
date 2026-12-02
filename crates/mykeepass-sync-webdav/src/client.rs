@@ -395,7 +395,11 @@ impl WebDavClient {
                     return Err(SyncError::Conflict);
                 }
             }
-            UploadCondition::Unconditional => {}
+            UploadCondition::Unconditional => {
+                return Err(SyncError::Capability(
+                    "conditional storage writes are required".into(),
+                ));
+            }
         }
 
         let tmp_url = sibling_temp_url(target_url)?;
@@ -425,9 +429,12 @@ impl WebDavClient {
         };
         move_headers.insert(HeaderName::from_static("overwrite"), overwrite);
         if let UploadCondition::IfMatch(etag) = condition {
-            let val = HeaderValue::from_str(etag)
-                .map_err(|_| SyncError::InvalidConfig("invalid If-Match header".into()))?;
-            move_headers.insert(IF_MATCH, val);
+            // If-Match on MOVE applies to the temporary source, not Destination.
+            // A tagged WebDAV If condition protects the destination atomically.
+            let value = format!("<{}> ([{}])", target_url.as_str(), etag);
+            let val = HeaderValue::from_str(&value)
+                .map_err(|_| SyncError::InvalidConfig("invalid destination condition".into()))?;
+            move_headers.insert(HeaderName::from_static("if"), val);
         }
 
         let move_resp = self
@@ -621,7 +628,11 @@ fn apply_condition_headers(
         UploadCondition::IfNoneMatchAny => {
             headers.insert(IF_NONE_MATCH, HeaderValue::from_static("*"));
         }
-        UploadCondition::Unconditional => {}
+        UploadCondition::Unconditional => {
+            return Err(SyncError::Capability(
+                "conditional storage writes are required".into(),
+            ));
+        }
     }
     Ok(())
 }
