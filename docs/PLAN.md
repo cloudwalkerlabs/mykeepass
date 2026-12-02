@@ -5,7 +5,7 @@ Detailed phased roadmap for `cloudwalkerlabs/mykeepass`. See
 [`docs/HANDOFF.md`](HANDOFF.md) for current progress and the "done means"
 checklist.
 
-## Immediate priority — Managed vault storage and unified sync (Iced)
+## Completed foundation — Managed vault storage and unified sync (Iced)
 
 [ADR 0009](adr/0009-private-working-copy-and-unified-storage-sync.md) corrects the
 storage model: the app always edits a private encrypted working copy in its
@@ -22,7 +22,6 @@ coordination guarantee and its noncooperating-writer limitation.
 **Implemented:** per-vault atomic registry, owner-only private directories/files
 on Unix, ciphertext acknowledgement digests, `StorageProvider` (`RemoteStorage`
 alias), local create-only/coordinated replacement, and strict conditional WebDAV.
-
 
 - Add a stable vault registry and private encrypted working copies, isolated from
   user-selected storage paths. Persist provider binding, revision, last success
@@ -44,7 +43,6 @@ alias), local create-only/coordinated replacement, and strict conditional WebDAV
 backup, bounded revision retry, durable acknowledgement, and missing-target
 protection. The same provider conformance scenario runs against local files and
 loopback WebDAV; interruption/restart and worker-ordering regressions also pass.
-
 
 - Save accepted edits to the private KDBX first, then fetch/validate storage,
   merge using the existing lossless algorithm, back up and atomically commit the
@@ -69,7 +67,6 @@ validated encrypted staging, offline returning unlock, missing-copy recovery,
 per-vault Storage repair/change, status/retry, removal confirmation, and
 cancellation of stalled storage-change transport on lock. Screenshots use the
 isolated ignored `capture_managed_storage` test.
-
 
 - Startup: loading → managed-vault chooser (**Create vault** / **Open existing
   vault**) → **Local file** / **WebDAV** → native path picker or server/resource/

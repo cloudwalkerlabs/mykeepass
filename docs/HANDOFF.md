@@ -12,8 +12,8 @@ hard invariants.
   app data, shared local-file/WebDAV fetch/merge/conditional publication, durable
   pending acknowledgements, and managed startup/Storage settings. Returning
   vaults unlock offline; missing private copies require explicit validated
-  recovery with local-path or WebDAV-access repair before unlock. Settings reconcile a destination before switching the binding and
-  removal preserves user storage while warning about unsynced private changes.
+  recovery with local-path or WebDAV-access repair before unlock. Settings
+  reconcile a destination before switching the binding, and removal preserves user storage while warning about unsynced private changes.
   No legacy app-state migration is provided. KMP stays unchanged for this work.
   Local-file replacement has the explicit advisory-coordination limitation
   recorded in ADR 0009; noncooperating simultaneous external writes cannot be
