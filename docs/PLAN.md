@@ -5,6 +5,17 @@ Detailed phased roadmap for `cloudwalkerlabs/mykeepass`. See
 [`docs/HANDOFF.md`](HANDOFF.md) for current progress and the "done means"
 checklist.
 
+## Immediate priority — Slint desktop replacement
+
+[ADR 0010](adr/0010-slint-desktop-ui.md) selects Slint with direct Rust APIs.
+Follow [SLINT_MIGRATION.md](SLINT_MIGRATION.md) S0–S5 for production dependency
+policy, managed-vault slice, editing/storage/native parity, release qualification
+and default cutover. The MVP replaces Iced on Linux/macOS/Windows with its current
+behavior, including the managed-storage foundation below. Mobile implementation
+is deferred; keep the portable-core/controller boundary reusable. KMP/Compose,
+its native bridge and dedicated internal JSON-RPC service/tooling are retired.
+Iced remains the working default until the replacement gates pass.
+
 ## Completed foundation — Managed vault storage and unified sync (Iced)
 
 [ADR 0009](adr/0009-private-working-copy-and-unified-storage-sync.md) corrects the
@@ -12,7 +23,7 @@ storage model: the app always edits a private encrypted working copy in its
 data/state directory, and the user chooses **Local file** or **WebDAV** storage.
 Both providers always use the same fetch → entry-level merge → conditional atomic
 publish workflow. S1–S3 below are implemented in the current Iced app after the
-historical Phases 1–3. KMP/Compose changes are out of scope. macOS arm64 provides
+historical Phases 1–3. The Slint replacement must preserve this behavior. macOS arm64 provides
 the current local verification evidence; native Linux/Windows qualification
 remains with CI/release checks. See ADR 0009 for the ordinary-file advisory
 coordination guarantee and its noncooperating-writer limitation.
@@ -104,17 +115,14 @@ isolated ignored `capture_managed_storage` test.
   and removal warnings. Include responsive loading and lock-during-sync
   regressions; test WebDAV only on `127.0.0.1:0`.
 
-## Separate migration track
+## Desktop migration and product sequencing
 
-[ADR 0007](adr/0007-compose-multiplatform-and-embedded-json-rpc.md) selects Compose
-Multiplatform over an embedded Rust JSON-RPC service. Follow
-[COMPOSE_MIGRATION.md](COMPOSE_MIGRATION.md) phases M0–M7 for the active work,
-agent task boundaries, prerequisites and gates when that track resumes. KMP work
-is deferred for the immediate storage correction above. Historical phases 0–3 remain
-completed; Iced remains available until desktop parity and release qualification.
-Phase 4 engine/protocol work may proceed alongside migration; its new approval UI
-targets Compose after M3. Phase 5 must qualify the selected desktop UI. Mobile
-release has separate M5/M6 gates.
+The active UI track is [Slint S0–S5](SLINT_MIGRATION.md), not the retired Compose
+M0–M7 plan. Historical product phases 0–3 remain completed. Phase 4 engine/browser
+work may proceed independently; its new approval UI targets Slint. Unimplemented
+Phase 4 features are separate from current-desktop parity. Phase 5 release
+verification must qualify the Slint desktop packages after cutover. Mobile apps
+remain future product scope and do not gate the desktop MVP.
 
 ---
 
@@ -220,7 +228,7 @@ optional WebDAV settings with the managed-vault/storage workflow.
   `mykeepass-browser` (`interprocess` IPC + pure-Rust NaCl `crypto_box`
   protocol supporting pairing, `get-logins`, `set-login`, `generate-password`,
   `lock-database`, `passkeys-register`, `passkeys-get`).
-- Add Compose approval screens after migration M3 (pairing, login access,
+- Add Slint approval screens on the replacement desktop shell (pairing, login access,
   passkey create/sign-in) and a Settings Native Messaging manifest installer
   (Linux/macOS/Windows) with
   KeePassXC coexistence detection and backup/restore.
@@ -247,11 +255,12 @@ optional WebDAV settings with the managed-vault/storage workflow.
 
 ## Phase 6+ — Post-v0.1 Expansion
 
-- **Mobile Apps:** The previous separate SwiftUI/Android shell plan is replaced
-  by [migration M0–M7](COMPOSE_MIGRATION.md): shared Compose UI, a minimal embedded
-  message bridge, iOS AutoFill/Passkey extension and Android Autofill/Credential
-  Provider integration. Implementation starts on the active migration track;
-  mobile distribution remains subject to its own qualification gates.
+- **Mobile Apps (future, not started):** retain the pure-Rust engine,
+  toolkit-independent application controllers and injected capabilities so Slint
+  mobile shells remain possible. Android/iOS packaging, scoped file access,
+  lifecycle/secure storage, autofill/passkey providers, independent extension
+  engines, cross-process writers and physical-device budgets need a separate
+  mobile plan. Do not reintroduce KMP or a domain bridge as a desktop prerequisite.
 - **Additional Features:** TOTP 2FA codes & browser TOTP autofill, Fluent
   `i18n-embed` localization, standalone `mykeepass-cli`, and additional
   `RemoteStorage` providers (S3, SFTP, OpenDAL cloud backends).

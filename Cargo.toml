@@ -8,9 +8,7 @@ members = [
     "crates/mykeepass-sync",
     "crates/mykeepass-sync-webdav",
     "crates/mykeepass-core",
-    "crates/mykeepass-service",
     # Desktop & Native Shell Tier (Linux / macOS / Windows / Android / iOS)
-    "crates/mykeepass-bridge",
     "crates/mykeepass-platform-desktop",
     "crates/mykeepass-browser",
     "crates/mykeepass-proxy",
@@ -41,7 +39,6 @@ mykeepass-merge = { path = "crates/mykeepass-merge" }
 mykeepass-sync = { path = "crates/mykeepass-sync" }
 mykeepass-sync-webdav = { path = "crates/mykeepass-sync-webdav" }
 mykeepass-core = { path = "crates/mykeepass-core" }
-mykeepass-service = { path = "crates/mykeepass-service" }
 mykeepass-platform-desktop = { path = "crates/mykeepass-platform-desktop" }
 mykeepass-browser = { path = "crates/mykeepass-browser" }
 
@@ -82,7 +79,6 @@ tracing = "0.1"
 url = "2"
 
 # Desktop & Native Shell Tier dependencies (NEVER imported by Portable Core crates)
-jni = "0.21"
 arboard = { version = "3.6", default-features = false }
 chacha20poly1305 = "0.10"
 dirs = "6"

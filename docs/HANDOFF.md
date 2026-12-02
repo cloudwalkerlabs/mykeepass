@@ -6,6 +6,23 @@ hard invariants.
 
 ## Current status
 
+- **Slint selected for the desktop replacement:**
+  [ADR 0010](adr/0010-slint-desktop-ui.md) adopts Slint with ordinary Rust API
+  integration. Follow [SLINT_MIGRATION.md](SLINT_MIGRATION.md): S0 dependencies,
+  licensing/generated-code policy and baselines; S1 managed-vault slice; S2
+  editing/tools; S3 storage/native parity; S4 qualification; S5 default cutover.
+  Production Slint implementation has not started. Iced remains the working
+  default until every desktop parity/security/resource/release gate passes.
+  Mobile implementation is deferred; keep the core/controller boundaries reusable.
+  Disposable Slint POCs were reviewed and discarded, not promoted to production.
+
+- **KMP/Compose retired:** the `kmp/` tree, dedicated Rust JSON-RPC service and
+  native bridge, internal contract fixtures/tools, Compose screenshots/benchmark
+  script and JVM/Gradle CI jobs are removed. Historical ADRs 0007/0008 are marked
+  superseded; their code/evidence remains in Git history. The workspace again
+  has no active unsafe exception. The future generated-only Slint exception must
+  be implemented/enforced in S0; it is not present in current code.
+
 - **Managed vault storage S1–S3 implemented in Iced:**
   [ADR 0009](adr/0009-private-working-copy-and-unified-storage-sync.md) now has
   private encrypted working copies and a stable per-vault registry under local
@@ -15,60 +32,11 @@ hard invariants.
   recovery with local-path or WebDAV-access repair before unlock. Settings
   reconcile a destination before switching the binding, and removal preserves user storage while warning about unsynced private changes.
   No legacy app-state migration is required for this pre-release app.
-  KMP stays unchanged for this work.
+  Slint must preserve this implemented behavior when replacing Iced.
   Local-file replacement has the explicit advisory-coordination limitation
   recorded in ADR 0009; noncooperating simultaneous external writes cannot be
   given filesystem CAS guarantees. Native Linux/Windows qualification remains
   with CI/release validation; local evidence is macOS arm64.
-
-- **Compose migration M3 implemented (Conditional GO into M4); Iced remains default:**
-  [ADR 0007](adr/0007-compose-multiplatform-and-embedded-json-rpc.md) adopts
-  shared Compose screens over an embedded Rust JSON-RPC service, and
-  [ADR 0008](adr/0008-minimal-audited-ffi-bridge.md) adopts a minimal audited C
-  ABI (`cinterop` for iOS) + JNI (Desktop JVM & Android) bridge in shell-tier
-  `crates/mykeepass-bridge` with a narrowly scoped `unsafe` exception confined
-  to `src/c_abi.rs` and `src/jni_abi.rs` (all Portable Core and existing desktop
-  crates stay strictly `unsafe_code = "forbid"`).
-
-  `kmp/compose-ui` delivers the shared responsive Compose Multiplatform vertical
-  slice (`VaultAppController`, dark/light MyKeePass theme, compact/medium/expanded
-  navigation, keyboard shortcuts, accessibility semantics, and immediate
-  presentation-secret wipe on lock) over `kmp/client` (`MyKeePassClient`) and
-  strictly frozen Protocol v1 methods. Small platform launchers wire native
-  scoped file access in `kmp/desktop-app` (AWT `FileDialog` -> `DesktopScopedFile`
-  + `jpackage` DMG), `kmp/android-app` (SAF `ContentResolver` -> `AndroidScopedFile`),
-  and `kmp/ios-app` (`UIDocumentPickerViewController` -> `IosScopedFile` +
-  `MyKeePassComposeApp.xcframework`).
-
-  Real-Rust M3 verification passed across all three platforms:
-  - **Desktop JVM (`aarch64-apple-darwin`, release Rust):** 14/14 `:client:jvmTest`,
-    6/6 `:compose-ui:jvmTest`, and `:desktop-app:test` passed, covering
-    disposable vault create/lock/reopen, KeePassXC 4.1 lossless edit/save/reopen
-    with private-key export denial, XML v2.0 keyfile binary transfer,
-    lock-during-in-flight secret clearance, compact phone navigation + `Ctrl+L`
-    shortcut, and 10,000-entry search/pagination (**7.84 ms median / 9.23 ms p95**,
-    n=20).
-  - **Android (`aarch64-linux-android`, `Pixel_8` AVD):** Connected
-    `AndroidComposeVerticalSliceTest` passed (`OK (1 test)`, 3.12 s,
-    `LiveBridgeCounts(0, 0, 0)`) over packaged `libmykeepass_bridge.so`, plus
-    visual unlock & KeePassXC 4.1 workspace verification (`android-app-release-unsigned.apk`
-    = **11 MiB**).
-  - **iOS (`aarch64-apple-ios` + `aarch64-apple-ios-sim`, `iPhone 17 Pro` Simulator):**
-    `MyKeePassComposeApp.xcframework` built for device and simulator slices,
-    linked into `kmp/ios-app` via `xcodebuild`, and verified live on Simulator
-    for unlock and KeePassXC 4.1 workspace against real `libmykeepass_bridge.a`.
-  - **Paired macOS arm64 native baseline & M3 budgets ([`protocol/BUDGETS.md`](../protocol/BUDGETS.md)):**
-    Cold startup (992.49 ms p95 vs 321.27 ms Iced), input-to-visible 10k search
-    (110.14 ms p95 vs 130.89 ms Iced), peak unlock RSS (411.27 MiB vs 325.25 MiB
-    Iced), installed app size (117.29 MiB vs 16.91 MiB Iced), and DMG size
-    (60.20 MiB vs 7.20 MiB Iced) all **PASS**. Two memory items stay **OPEN**
-    for M4 without weakening budgets: unlocked open-window steady RSS on macOS
-    Retina (426.69 MiB vs 350 MiB abs / +127.1 MiB paired over 299.62 MiB Iced)
-    and tray-only hidden-window locked RSS (not yet wired in M3). Linux/Windows
-    native baselines and physical mobile devices remain open M4/M5/M6 gates.
-
-  Iced remains the working default application until M4 parity, memory/tray-hide
-  gates, and M6 qualification pass.
 
 - **Completed:**
   - GitHub repository setup (`cloudwalkerlabs/mykeepass`, default branch
@@ -143,8 +111,8 @@ change-storage, unsynced removal, and cancelling stalled transport on lock.
 Existing responsiveness regressions remain required. macOS arm64 validation
 passes formatting, strict workspace Clippy, workspace tests, dependency boundaries,
 audit (eight permitted warnings), license generation, Protocol v1, and the
-required JVM/Compose/desktop tests with JDK 21. The final Iced suite passes
-54 GUI regressions (three opt-in captures ignored). Capture actual tiny-skia
+desktop regression suite. Historical JVM/Compose checks were retired with KMP.
+The Iced suite passes 54 GUI regressions (three opt-in captures ignored). Capture actual tiny-skia
 previews with the ignored `capture_managed_storage` test and an isolated
 `MYKEEPASS_SCREENSHOT_DIR`; reviewed images live under `docs/screenshots/managed-*`.
 
@@ -158,7 +126,8 @@ space. Long URLs and custom values wrap at character boundaries without changing
 stored or copied values. Settings opens to General; Sync has a separate tab with
 advanced server options collapsed initially. Switching sections retains draft
 edits and returns the content scroll position to the top. Cancel discards edits.
-The Compose migration scope and default-shell decision remain as described above.
+The Slint migration preserves these behaviors; default cutover is gated by
+[SLINT_MIGRATION.md](SLINT_MIGRATION.md).
 
 UI verification uses isolated `iced_test` fixtures. Run the ignored
 `capture_ui_polish` test with `MYKEEPASS_SCREENSHOT_DIR` pointing to a fresh temp
@@ -224,11 +193,10 @@ future desktop features. See
 2. **Never bypass `#![forbid(unsafe_code)]`** in workspace crates.
 3. **Protect the two-tier boundary.** Portable Core crates
    (`mykeepass-kdbx`, `mykeepass-passkey`, `mykeepass-merge`,
-   `mykeepass-sync`, `mykeepass-sync-webdav`, `mykeepass-core`,
-   `mykeepass-service`) must stay pure
-   Rust with zero C FFI and zero desktop-only crates so desktop, iOS and Android
-   Compose shells can embed the Rust engine through a small message bridge.
-   Native exports stay outside Portable Core.
+   `mykeepass-sync`, `mykeepass-sync-webdav`, `mykeepass-core`) must stay pure
+   Rust with zero C FFI and zero desktop/UI dependencies. Slint uses direct Rust
+   APIs; future mobile shells must reuse these boundaries. Desktop/native
+   capabilities stay in the shell tier, injected through core traits.
 4. **Update docs alongside code.** When you finish a phase, update this file's
    status section; when you introduce a security exception or new architectural
    decision, update [`docs/DEPENDENCY_SECURITY.md`](DEPENDENCY_SECURITY.md) or
@@ -236,7 +204,10 @@ future desktop features. See
 
 ## "Done means" checklist
 
-Every PR must pass all of the following before merge:
+Every PR must pass the applicable checks below before merge. CI remains the
+authoritative Linux display/packaging qualification; local macOS Rust tests use
+injected native services and disposable data. Add Slint-specific gates in S0
+when its dependencies/code land:
 
 - [ ] `cargo fmt --all --check`
 - [ ] `cargo clippy --workspace --all-targets --locked -- -D warnings`
@@ -248,27 +219,18 @@ Every PR must pass all of the following before merge:
   - `iced` and desktop-only crates are not in Portable Core crates or
     `mykeepass-proxy`
 - [ ] `cargo about generate --locked --fail about.hbs -o THIRD_PARTY_LICENSES.html`
-- [ ] `python3 tools/check_protocol.py` (install `protocol/requirements.txt` in a virtual environment)
-- [ ] `./kmp/gradlew -p kmp :client:jvmTest :compose-ui:jvmTest :desktop-app:test --no-daemon` (Kotlin v1 schema drift, packaged JAR, conformance/stress, and Compose vertical-slice UI tests)
 - [ ] Relevant docs (`docs/HANDOFF.md`, `docs/ARCHITECTURE.md`, ADRs) updated
 
 ## What to build next
 
-Managed storage S1–S3 is implemented in Iced. Preserve its shared provider
-conformance and private-state/lock/recovery regressions in follow-up work, and
-complete native Linux/Windows qualification through CI/release validation.
-KMP/Compose storage integration remains a separate task, not part of S1–S3.
+Start [Slint S0](SLINT_MIGRATION.md#s0--establish-production-dependencies-and-policy)
+with the dependency/license/generated-code boundary, opt-in desktop launcher,
+parity mapping and native Iced baselines. Follow S1–S5 to replace Iced; do not
+restart the retired Compose migration or add mobile targets.
 
-When resuming the separate Compose migration, start [M4 desktop feature parity](COMPOSE_MIGRATION.md#m4--reach-desktop-feature-parity)
-following M3's Conditional GO gate decision. Extend the frozen protocol contract
-first (before screen work) for M4 parity features (groups, entry CRUD/move,
-generators, attachments, history, WebDAV settings/sync, clipboard, biometrics,
-tray lifecycle). Resolve M3's two open memory gates in M4: measure tray-only
-hidden-window locked RSS (`<= 200 MiB` target) when disposing the Compose window
-on tray minimize, and review macOS/Linux/Windows paired open-window steady RSS
-against the 350 MiB absolute target before M6/M7 cutover. Keep Iced as the
-working default application until M4 and M6 qualification gates pass.
-
-[Product Phase 4 — Browser Integration & Passkeys](PLAN.md#phase-4--browser-integration--passkeys)
-can continue for portable protocol/engine work; new approval UI now targets
-Compose per M3's Conditional GO.
+Preserve managed storage S1–S3, worker responsiveness, native service cleanup,
+lossless fixtures and shared local/WebDAV conformance throughout. Native
+Linux/Windows storage qualification remains part of CI/release checks.
+[Product Phase 4](PLAN.md#phase-4--browser-integration--passkeys) engine/browser
+work remains separate; its new approval UI targets Slint. It does not expand
+the replacement MVP to unimplemented product features.

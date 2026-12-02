@@ -55,15 +55,14 @@ jobs:
 
           # Enforce the two-tier mobile-ready boundary: Portable Core crates
           # must remain pure Rust with zero desktop crates and zero C FFI.
-          forbidden='^(iced|wgpu|ksni|tray-icon|rfd|arboard|interprocess|keyring|nusb|rusb|openssl-sys|libsodium-sys|mykeepass-bridge|jni) '
+          forbidden='^(iced|wgpu|ksni|tray-icon|rfd|arboard|interprocess|keyring|nusb|rusb|openssl-sys|libsodium-sys|slint|i-slint-[^ ]+|jni) '
           for crate in \
             mykeepass-kdbx \
             mykeepass-passkey \
             mykeepass-merge \
             mykeepass-sync \
             mykeepass-sync-webdav \
-            mykeepass-core \
-            mykeepass-service; do
+            mykeepass-core; do
             deps=$(cargo tree -p "$crate" --target all --locked -e normal --prefix none)
             if printf '%s\n' "$deps" | grep -Eq "$forbidden"; then
               echo "Portable Core crate $crate pulled in a forbidden desktop or C FFI dependency:"
@@ -72,25 +71,13 @@ jobs:
             fi
           done
 
-          # Enforce ADR 0008 narrowly scoped unsafe boundary: only mykeepass-bridge
-          # may opt out of workspace unsafe_code = "forbid", and only its thin ABI
-          # export modules (src/c_abi.rs and src/jni_abi.rs) may contain unsafe code.
+          # Every remaining workspace crate inherits unsafe_code = forbid.
           for manifest in crates/*/Cargo.toml; do
-            if [ "$manifest" = "crates/mykeepass-bridge/Cargo.toml" ]; then
-              continue
-            fi
             if ! grep -q '^workspace = true$' "$manifest" || grep -q 'unsafe_code' "$manifest"; then
               echo "Crate manifest $manifest violates workspace unsafe_code = forbid policy"
               exit 1
             fi
           done
-          if grep -rn 'unsafe' crates/mykeepass-bridge/src/ \
-            --exclude='c_abi.rs' --exclude='jni_abi.rs' \
-            | grep -v '#!\[deny(unsafe_code)\]' \
-            | grep -v '//'; then
-            echo "Found unsafe outside crates/mykeepass-bridge/src/{c_abi,jni_abi}.rs"
-            exit 1
-          fi
 
           cargo audit --deny unsound
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -124,34 +111,6 @@ jobs:
         with:
           tool: cargo-about@0.9
       - run: cargo about generate --locked --fail about.hbs -o THIRD_PARTY_LICENSES.html
-
-  protocol:
-    name: Embedded service contract
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v6
-        with:
-          python-version: '3.12'
-      - run: python -m pip install -r protocol/requirements.txt
-      - run: python tools/check_protocol.py
-
-  kmp:
-    name: Kotlin Multiplatform client and native bridge
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '21'
-      - uses: gradle/actions/setup-gradle@v4
-      - name: Build Linux native bridge, package JVM JAR, and run KMP client + Compose UI tests
-        run: ./kmp/gradlew -p kmp :client:jvmTest :compose-ui:jvmTest :desktop-app:test --no-daemon
 
   packaging-lint:
     name: Packaging scripts

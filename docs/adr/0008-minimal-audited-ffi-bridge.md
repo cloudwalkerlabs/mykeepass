@@ -1,7 +1,10 @@
 # 0008. Adopt a minimal audited C ABI and JNI bridge with a narrowly scoped unsafe exception
 
-- Status: Accepted
+- Status: Superseded by [ADR 0010](0010-slint-desktop-ui.md)
 - Date: 2026-12-01
+
+> Historical record: the KMP/Compose implementation, dedicated service/bridge
+> and associated tooling are retired. Follow ADR 0010 and the Slint desktop plan.
 
 ## Context
 

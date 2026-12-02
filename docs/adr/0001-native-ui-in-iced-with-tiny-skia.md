@@ -1,6 +1,6 @@
 # 0001. Build the desktop UI in Rust with iced and the tiny-skia renderer
 
-- Status: Accepted
+- Status: Superseded as target UI by [ADR 0010](0010-slint-desktop-ui.md); Iced remains the working default until cutover
 - Date: 2026-12-01
 
 ## Context

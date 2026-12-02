@@ -1,8 +1,11 @@
 # 0007. Share a Compose Multiplatform UI over an embedded Rust JSON-RPC service
 
-- Status: Accepted
+- Status: Superseded by [ADR 0010](0010-slint-desktop-ui.md)
 - Date: 2026-12-01
 - Supersedes: the long-term UI choice in ADR 0001 and the future SwiftUI/domain-object UniFFI shell plan in ADR 0002; their existing Iced renderer and portable-core constraints remain applicable during migration.
+
+> Historical record: the KMP/Compose implementation, dedicated service/bridge
+> and associated tooling are retired. Follow ADR 0010 and the Slint desktop plan.
 
 ## Context
 
@@ -24,7 +27,7 @@ Adopt Kotlin Multiplatform with Compose Multiplatform for shared desktop,
 Android and iOS application screens. Retain Rust ownership of the authoritative
 vault, KDBX codec, cryptography, merge, persistence and sync ordering. Kotlin
 owns navigation, forms and presentation state; native adapters own OS integration.
-Implement the migration in gated phases in [the migration plan](../COMPOSE_MIGRATION.md).
+Implement the migration in gated phases in [the historical migration plan](https://github.com/cloudwalkerlabs/mykeepass/blob/631315f34b2bdeb1777fe2a4fdceffddf615fe2c/docs/COMPOSE_MIGRATION.md).
 This ADR approves the direction, not a claim that the new clients exist or a
 waiver of the gates. Keep the working Iced app until desktop parity is verified.
 
