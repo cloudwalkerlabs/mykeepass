@@ -73,9 +73,13 @@ generation passes and contains the notice. The global license list is unchanged.
   records, deterministic order, bounded delivery, invalid/oversized page
   requests and shrinking/empty registries. Rendered pointer tests cover pager
   admission and disabled endpoints; minimum-size screenshots are retained.
-- Iced baseline timing correction is in progress: redraw-request events are
-  not rendered frames. Frame capture receipts must be labelled diagnostics
-  including readback, rather than claiming physical input-to-visible timing.
+- Iced native benchmark now waits for a redraw after the matching projection,
+  then a screenshot receipt. `*_FRAME_ACK_MS` includes capture overhead; it
+  does not claim physical input-to-visible timing. Locked idle still has an
+  open window and must not be reported as tray-only memory. Benchmark password
+  storage now uses `SecretString`. Release build and strict Clippy pass.
+- S0 paging suite: 5 tests pass (including rendered pointer delivery), policy
+  checker and all 9 policy tests pass. Native measurements are next.
 
 ## Verification and next work
 
