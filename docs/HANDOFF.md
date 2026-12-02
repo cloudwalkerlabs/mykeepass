@@ -6,6 +6,17 @@ hard invariants.
 
 ## Current status
 
+- **Immediate priority — storage model correction (accepted, not implemented):**
+  [ADR 0009](adr/0009-private-working-copy-and-unified-storage-sync.md) requires
+  a durable encrypted working copy in app data/state, separate from the user's
+  chosen local-file or WebDAV storage. Both providers must use the same
+  fetch/entry-level merge/conditional atomic publish workflow. Implement
+  [PLAN S1–S3](PLAN.md#immediate-priority--managed-vault-storage-and-unified-sync-iced)
+  in the current Iced app, including managed-vault startup, per-vault Storage
+  settings, offline/pending status, recovery and legacy migration. KMP work is
+  out of scope for this priority. The completed phases below describe the older
+  file-first implementation and do not satisfy ADR 0009.
+
 - **Compose migration M3 implemented (Conditional GO into M4); Iced remains default:**
   [ADR 0007](adr/0007-compose-multiplatform-and-embedded-json-rpc.md) adopts
   shared Compose screens over an embedded Rust JSON-RPC service, and
@@ -226,7 +237,13 @@ Every PR must pass all of the following before merge:
 
 ## What to build next
 
-Start [M4 desktop feature parity](COMPOSE_MIGRATION.md#m4--reach-desktop-feature-parity)
+Implement [managed storage S1–S3](PLAN.md#immediate-priority--managed-vault-storage-and-unified-sync-iced)
+in Iced first: private working copies and registry, local/WebDAV provider parity,
+durable sync recovery, then startup/settings and legacy migration under ADR 0009.
+Use isolated state and loopback WebDAV tests. KMP/Compose work is deferred for
+this task; preserve its existing gates and historical evidence below.
+
+When resuming the separate Compose migration, start [M4 desktop feature parity](COMPOSE_MIGRATION.md#m4--reach-desktop-feature-parity)
 following M3's Conditional GO gate decision. Extend the frozen protocol contract
 first (before screen work) for M4 parity features (groups, entry CRUD/move,
 generators, attachments, history, WebDAV settings/sync, clipboard, biometrics,

@@ -27,7 +27,7 @@ see [phases M0–M7](COMPOSE_MIGRATION.md).
 | **Shipped Binaries (v0.1)** | Desktop GUI (`mykeepass`) + Native Messaging proxy (`mykeepass-proxy`). Core remains modular so `mykeepass-cli` can be added anytime. |
 | **KDBX Engine** | Lossless pure-Rust KDBX 4.0/4.1 read/write (+ KDBX 3.1 read) built on RustCrypto + `quick-xml` |
 | **Browser Integration** | Direct hook into `keepassxc-browser` via `mykeepass-proxy` + `interprocess` IPC + pure-Rust NaCl `crypto_box`, including **Passkeys/WebAuthn** (`KPEX_PASSKEY_*`) |
-| **Remote Sync** | Modular `RemoteStorage` async trait + day-one WebDAV (`reqwest` + `rustls`), automatic entry-level background merge **while unlocked**, sync credentials in **OS Keychain** |
+| **Vault Storage & Sync** | Private encrypted working copy in app data/state; user-selected local file or WebDAV storage; shared fetch/entry-level merge/conditional atomic publish **while unlocked**; credentials in **OS Keychain** ([ADR 0009](adr/0009-private-working-copy-and-unified-storage-sync.md), implementation pending) |
 | **v0.1 Feature Set** | Core CRUD & search, password/passphrase generator, Keyfiles, File attachments (`<Binaries>`), Browser login autofill + Passkeys/WebAuthn, System tray + auto-lock + timed clipboard auto-clear, OS Biometric quick-unlock |
 | **Localization & Signing** | English-only for v0.1 (Fluent `i18n-embed` post-v0.1); macOS signed with org `MACOS_CERT_P12` + `LAContext` Touch ID quick-unlock |
 | **Deferred (Post-v0.1)** | TOTP 2FA, additional `RemoteStorage` providers (S3/SFTP/OpenDAL), mobile release (shared Compose/embedded Rust migration starts now; independent qualification gates) |
@@ -299,7 +299,33 @@ mykeepass/
   - Implements the portable `KPEX_PASSKEY_*` schema (`KPEX_PASSKEY_CREDENTIAL_ID`, `KPEX_PASSKEY_PRIVATE_KEY_PEM`, `KPEX_PASSKEY_RELYING_PARTY`, `KPEX_PASSKEY_USERNAME`, `KPEX_PASSKEY_USER_HANDLE`, `KPEX_PASSKEY_FLAG_BE`), compatible with KeePassXC, KeePassDX, Strongbox, and KeePassium.
   - Pure-Rust WebAuthn cryptography: ES256 (`p256`), EdDSA (`ed25519-dalek`), CBOR/COSE (`ciborium`).
 
-### 4.3 WebDAV & Entry-Level Background Sync (`mykeepass-sync`, `mykeepass-sync-webdav`, `mykeepass-merge`)
+### 4.3 Managed Storage & Entry-Level Background Sync (`mykeepass-sync`, `mykeepass-sync-webdav`, `mykeepass-merge`)
+
+**Accepted target, implementation pending:**
+[ADR 0009](adr/0009-private-working-copy-and-unified-storage-sync.md) supersedes
+the remote-only model. Each vault has a durable encrypted private working copy
+in app data/state and one user-selected storage target: local file or WebDAV.
+The user does not choose or manage the working-copy path. Accepted edits save
+there atomically before publishing to storage; pending publication survives
+restart, lock and offline use. The managed-vault registry tracks the provider,
+revision and sync status; credentials stay in `SecretStore`.
+
+Both providers fetch and validate current storage, use the existing lossless
+entry-level merger, back up and commit the merged private copy, then publish
+conditionally and atomically. Revision conflicts re-fetch/re-merge, and failed
+publication retains pending edits. Local files need a new provider with revision
+validation and coordinated atomic replacement; rename alone cannot guarantee
+compare-and-swap against arbitrary writers. Specify platform guarantees and fail
+recoverably when required coordination is unavailable. Never silently overwrite
+or recreate a missing registered target. The private-copy commit and provider
+publication need durable recovery across interruptions, not a distributed atomic
+transaction. See [PLAN S1–S3](PLAN.md#s1--managed-vault-persistence-and-provider-contract)
+for implementation and acceptance gates in the current Iced app; KMP is out of
+scope for this correction.
+
+The existing WebDAV API and merger below are reusable implementation foundations;
+`RemoteStorage` must be generalized to a provider-neutral contract with a local
+adapter before this accepted model is complete.
 
 - **Modular `RemoteStorage` trait:**
   - `test_connection() -> Result<ServerCapabilities, SyncError>`
@@ -327,6 +353,17 @@ mykeepass/
   - Saves rolling local pre-merge backups (last 5 snapshots) before atomic local commit.
 
 ### 4.4 Desktop Platform & Iced GUI (`mykeepass-platform-desktop`, `mykeepass-app`)
+
+**Planned storage/startup replacement (ADR 0009):** loading → managed-vault
+chooser → Create/Open → Local file/WebDAV configuration → create credentials or
+unlock → workspace. Existing registered vaults unlock their private copy even
+offline and reconcile in the background. Initial open requires fetching the
+selected storage; a missing private copy offers recovery. Per-vault **Storage**
+settings replace optional WebDAV settings for both providers. Workspace status
+distinguishes **Saved on this device**, pending/offline/errors and **Synced to
+storage**, with last success and retry. Storage changes validate/merge before
+switching the binding; migration preserves legacy files and pending edits.
+These changes target Iced; the following describes its current feature set.
 
 - **Iced (`tiny-skia`) UI:** Unlock/Create view, 3-pane workspace (Group Tree | Searchable Entry List | Entry Inspector with attachments, passkey indicator, and history diff/restore), Password Generator modal, WebDAV Sync status pill & settings, Browser Integration settings & approval modals.
 - **OS Biometric Quick-Unlock:**

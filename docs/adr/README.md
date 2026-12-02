@@ -14,9 +14,14 @@ them instead.
 | [0006](0006-async-vault-service-and-worker-scheduling.md) | Expose async vault services and serialize blocking persistence on workers | Accepted |
 | [0007](0007-compose-multiplatform-and-embedded-json-rpc.md) | Share a Compose Multiplatform UI over an embedded Rust JSON-RPC service | Accepted |
 | [0008](0008-minimal-audited-ffi-bridge.md) | Adopt a minimal audited C ABI and JNI bridge with a narrowly scoped unsafe exception | Accepted |
+| [0009](0009-private-working-copy-and-unified-storage-sync.md) | Keep a private working copy and synchronize local/WebDAV storage through entry-level merge | Accepted |
 
 ADR 0007 supersedes the long-term UI/mobile shell choices in ADRs 0001 and
 0002; the original records remain unchanged as historical decisions.
+
+ADR 0009 supersedes the remote-only storage/sync model in ADR 0003. Its lossless
+codec and deterministic merge decisions remain accepted; the original record
+remains unchanged as historical context.
 
 Template for new records:
 

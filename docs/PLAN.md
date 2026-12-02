@@ -5,12 +5,96 @@ Detailed phased roadmap for `cloudwalkerlabs/mykeepass`. See
 [`docs/HANDOFF.md`](HANDOFF.md) for current progress and the "done means"
 checklist.
 
-## Active migration track
+## Immediate priority — Managed vault storage and unified sync (Iced)
+
+[ADR 0009](adr/0009-private-working-copy-and-unified-storage-sync.md) corrects the
+storage model: the app always edits a private encrypted working copy in its
+data/state directory, and the user chooses **Local file** or **WebDAV** storage.
+Both providers always use the same fetch → entry-level merge → conditional atomic
+publish workflow. This is outstanding implementation work after historical
+Phases 1–3, not a claim that those phases already deliver this model. Implement
+it in the current Iced app; KMP/Compose changes are out of scope for this work.
+
+### S1 — Managed vault persistence and provider contract
+
+- Add a stable vault registry and private encrypted working copies, isolated from
+  user-selected storage paths. Persist provider binding, revision, last success
+  and pending publication state durably; keep credentials in `SecretStore`.
+- Generalize `RemoteStorage` into a provider-neutral contract and add the local
+  file adapter alongside WebDAV. Specify revision/precondition, create-only,
+  conditional atomic replacement and capability-error semantics. Validate local
+  concurrent-writer guarantees; temp-file rename alone is not compare-and-swap.
+- Keep crypto, file access and registry work on workers under ADR 0006, with one
+  authoritative writer and existing stale-completion/lock protections.
+- **Acceptance:** isolated registry/private-copy creation, permissions, atomic
+  save and restart recovery tests pass. Provider conformance tests cover missing
+  targets, create collisions, revision changes and unsupported coordination; no
+  path falls back to unconditional overwrite.
+
+### S2 — Reconcile every provider and recover pending work
+
+- Save accepted edits to the private KDBX first, then fetch/validate storage,
+  merge using the existing lossless algorithm, back up and atomically commit the
+  merged private state, and conditionally publish. Re-fetch/re-merge on revision
+  conflicts, including edits arriving during synchronization.
+- Schedule on unlock, debounced edits, periodic checks and manual sync for local
+  and WebDAV alike. Preserve pending state across offline operation, lock, quit
+  and interrupted/ambiguous publication; distinguish local save from sync success.
+- Preserve all copies on key mismatch/corruption or missing/inaccessible storage;
+  never silently recreate a previously registered target. Reuse conflict-history,
+  tombstone, metadata and attachment preservation rules for both providers.
+- **Acceptance:** run the same merge/concurrency suite for local and loopback
+  WebDAV: external edits, conflict retry, simultaneous local edits, history,
+  tombstones, attachments, offline restart, key mismatch, revoked access and
+  interruption before/after each private commit/publication boundary. Lock/quit
+  tests prove durable accepted edits and rejection of stale completions.
+
+### S3 — Iced startup, storage settings and migration
+
+- Startup: loading → managed-vault chooser (**Create vault** / **Open existing
+  vault**) → **Local file** / **WebDAV** → native path picker or server/resource/
+  credentials → create credentials or existing-vault unlock → workspace. Show
+  progress, cancellation, validation errors and retry at each asynchronous step.
+  The three primary paths are:
+
+  1. **Create new:** ask where to store it, create the private database, then
+     upload/publish it to that target with a create-only precondition.
+  2. **Open existing:** ask where it is stored, download into encrypted staging
+     in app data/state, unlock/validate, then promote to the private working copy
+     and register it. Clean up cancelled/failed staging without broken recents.
+  3. **Previously opened:** open the corresponding private database, restore
+     that vault's provider/access and pending state, and start background sync
+     after unlock. Fetch/merge before publishing any offline edits.
+- Establish the private copy before entering the workspace. Existing uncached
+  vaults require an initial fetch; new vaults can remain durably saved with
+  initial publication pending. Return visits unlock the private copy immediately
+  and reconcile in the background, including offline startup. A missing private
+  copy offers recovery from storage rather than an empty vault.
+- Replace optional WebDAV Sync settings with per-vault **Storage** settings for
+  either provider, including location, connection/access repair, **Sync now**,
+  last success, pending/error status and retry. Show **Saved on this device**
+  separately from **Synced to storage**; do not expose the private working path.
+- Changing storage merges with an existing destination or publishes create-only
+  to an absent destination before switching the binding. Preserve the previous
+  target. Removing a registration warns before deleting private unsynced changes
+  and never implicitly deletes the user's storage target.
+- Migrate legacy recent-file/WebDAV settings after unlock/validation, preserving
+  originals and recovery backups. Ask which single target to retain when both
+  were configured; merge differing copies before completion. Cancellation and
+  failure leave legacy state recoverable.
+- **Acceptance:** isolated `iced_test` flows cover first launch, create/open on
+  both providers, existing-target collision, returning offline unlock, missing
+  private-copy recovery, auth/key/access failure, sync status, change-storage,
+  removal warnings and retryable migration. Include responsive loading and
+  lock-during-sync regressions; test WebDAV only on `127.0.0.1:0`.
+
+## Separate migration track
 
 [ADR 0007](adr/0007-compose-multiplatform-and-embedded-json-rpc.md) selects Compose
 Multiplatform over an embedded Rust JSON-RPC service. Follow
 [COMPOSE_MIGRATION.md](COMPOSE_MIGRATION.md) phases M0–M7 for the active work,
-agent task boundaries, prerequisites and gates. Historical phases 0–3 remain
+agent task boundaries, prerequisites and gates when that track resumes. KMP work
+is deferred for the immediate storage correction above. Historical phases 0–3 remain
 completed; Iced remains available until desktop parity and release qualification.
 Phase 4 engine/protocol work may proceed alongside migration; its new approval UI
 targets Compose after M3. Phase 5 must qualify the selected desktop UI. Mobile
@@ -64,6 +148,9 @@ packaging skeleton so every subsequent phase ships with green CI from day one.
 
 ## Phase 2 — Entry-Level Merge & Background WebDAV Sync
 
+**Historical scope:** completed remote-only implementation; ADR 0009 and S1–S3
+above add the required private working copy and local/WebDAV provider parity.
+
 **Crates:** `mykeepass-merge`, `mykeepass-sync`, `mykeepass-sync-webdav`
 
 - Implement pure, deterministic entry/group/metadata/attachment merger in
@@ -84,6 +171,9 @@ packaging skeleton so every subsequent phase ships with green CI from day one.
 ---
 
 ## Phase 3 — Desktop Platform & Iced (`tiny-skia`) GUI
+
+**Historical scope:** completed file-first UI; S3 above replaces its startup and
+optional WebDAV settings with the managed-vault/storage workflow.
 
 **Crates:** `mykeepass-platform-desktop`, `mykeepass-app`
 
@@ -125,6 +215,9 @@ packaging skeleton so every subsequent phase ships with green CI from day one.
 ---
 
 ## Phase 5 — Full Release Verification & v0.1.0 Launch
+
+- Complete ADR 0009 / S1–S3 storage, startup and migration acceptance gates
+  before release qualification.
 
 - Run full `build.yml` verification across macOS universal DMG + Homebrew Cask,
   Windows NSIS install/uninstall, Debian 12/13 `.deb` + APT repo, and Arch
