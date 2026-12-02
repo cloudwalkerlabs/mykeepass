@@ -8,9 +8,26 @@ S0–S4's acceptance evidence exists; do not infer completion from a screenshot.
 
 - Started 2026-12-02 from fetched `origin/main` **67c2576** on
   `feat/slint-desktop`, merging it into the existing planning worktree.
-- Continuation started 2026-12-02 from freshly fetched `origin/main` **bf5fe07**,
-  which includes merged PR #16, on `feat/slint-native-baselines`.
-- S0 implementation is in progress. S1–S5 remain pending.
+- Continuation started 2026-12-02 from freshly fetched `origin/main` **e1d3608**
+  (merged PR #17; Windows native smoke CI run `46874060114` passed).
+- **S1 implemented** on `feat/slint-s1-managed-vault`:
+  - Added toolkit-independent `crates/mykeepass-app-model` (`forbid(unsafe_code)`,
+    strict Clippy, zero UI/native dependencies) with `AppController`,
+    revision-cached `ProjectionCache`, bounded 200-row `WorkspacePage`,
+    shared local-file & WebDAV provider resolution, session/operation epoch
+    guards, and passkey private-key exclusion (even when imported XML marks it plain).
+  - Wired `mykeepass-slint-view` (`ui/app.slint`) and `mykeepass-slint-app`
+    with Startup/Registry, Create/Open Onboarding (Local + WebDAV), Returning
+    Vault Unlock (with missing-copy recovery toggle), and 3-pane Unlocked
+    Workspace (Groups, virtualized Entry List, Detail Inspector with explicit
+    password reveal, long-URL `char-wrap`, light/dark themes, 920×620 minimum layout).
+  - Controller tests (`controller_s1.rs`, 6 tests) cover production-KDF local
+    create/lock/offline reopen, loopback WebDAV open + offline return,
+    KeePassXC KDBX 3.1 fixture, plain passkey private-key exclusion,
+    lock-during-unlock late-delivery revocation, and 10,000-entry search.
+  - Software-rendered screenshots retained under `docs/screenshots/slint-s1-*.png`
+    (`onboarding-create`, `unlock`, `workspace-light`, `workspace-dark`, `workspace-minimum`).
+  - S2–S5 remain pending; Iced remains the default desktop shell.
 - Continuation PR: [#16 — Slint S0 foundation and screenshots](https://github.com/cloudwalkerlabs/mykeepass/pull/16)
   (merged into `bf5fe07`). Previous branch: `feat/slint-desktop`.
   Continue from `feat/slint-native-baselines`; finish the S0 exit list.

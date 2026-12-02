@@ -12,13 +12,18 @@ name = "mykeepass-slint"
 path = "src/main.rs"
 
 [dependencies]
+image.workspace = true
+mykeepass-app-model.workspace = true
 mykeepass-core.workspace = true
 mykeepass-desktop-config.workspace = true
 mykeepass-slint-view = { path = "../mykeepass-slint-view" }
+secrecy.workspace = true
 slint.workspace = true
-image.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
+mykeepass-kdbx.workspace = true
 tempfile = "3"
 
 [lints]

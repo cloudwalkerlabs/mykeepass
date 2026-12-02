@@ -14,6 +14,7 @@ members = [
     "crates/mykeepass-browser",
     "crates/mykeepass-proxy",
     "crates/mykeepass-app",
+    "crates/mykeepass-app-model",
     "crates/mykeepass-slint-view",
     "crates/mykeepass-slint-app",
 ]
@@ -44,6 +45,7 @@ mykeepass-sync-webdav = { path = "crates/mykeepass-sync-webdav" }
 mykeepass-core = { path = "crates/mykeepass-core" }
 mykeepass-platform-desktop = { path = "crates/mykeepass-platform-desktop" }
 mykeepass-desktop-config = { path = "crates/mykeepass-desktop-config" }
+mykeepass-app-model = { path = "crates/mykeepass-app-model" }
 mykeepass-browser = { path = "crates/mykeepass-browser" }
 
 thiserror = "2"
