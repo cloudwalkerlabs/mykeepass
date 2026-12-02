@@ -17,6 +17,12 @@ hard invariants.
   default until every desktop parity/security/resource/release gate passes.
   Mobile implementation is deferred; keep the core/controller boundaries reusable.
   Disposable Slint POCs were reviewed and discarded, not promoted to production.
+  Current S0 checkpoint `c1f3321` has the pinned software shell, generated-code
+  and license guards, shared desktop-config extraction, startup/render tests
+  and reviewed `docs/screenshots/slint-s0-*` images. Local strict Clippy and
+  151 workspace tests pass. S0 native baselines/three-OS qualification remain
+  open; S1–S5 have not started. Use [SLINT_PARITY.md](SLINT_PARITY.md) for the
+  exact retained oracle tests and missing replacement coverage.
 
 - **KMP/Compose retired:** the `kmp/` tree, dedicated Rust JSON-RPC service and
   native bridge, internal contract fixtures/tools, Compose screenshots/benchmark

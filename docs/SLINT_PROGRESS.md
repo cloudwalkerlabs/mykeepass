@@ -59,6 +59,53 @@ generation passes and contains the notice. The global license list is unchanged.
 
 ## Verification and next work
 
+### Verified checkpoint: `c1f3321` (2026-12-02)
+
+Local host: macOS 27.2 arm64, Rust 1.100.0; Slint 1.16.1,
+winit/software selected in the launcher, fluent style. Tests use injected
+offscreen `MinimalSoftwareWindow`, never native clipboard/keychain/display.
+
+| Check | Result |
+| --- | --- |
+| `cargo fmt --all --check` / `git diff --check` | Pass |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | Pass |
+| `cargo test --workspace --all-targets --locked` | 151 passed, 4 opt-in tests ignored; includes 54 retained Iced GUI regressions |
+| Final rendered-view check after palette/list layout fixes | Pass; screenshots regenerated and visually inspected |
+| `cargo build -p mykeepass-slint-app --locked`; `mykeepass-slint --help` | Pass, no duplicate native menu symbols in the isolated preview |
+| `python3.14 tools/check_slint_policy.py`; unittest discovery under `tools` | Pass; 9 policy tests |
+| `cargo audit --deny unsound` | Pass, 12 allowed unmaintained warnings; no vulnerability/unsound ignore added |
+| All-target normal/build/dev graph | No `wgpu` or `lru` |
+| Six portable-core crates and proxy normal all-target graphs | No Slint/Iced/native adapters/desktop config |
+| `cargo about generate --locked --offline --fail about.hbs ...` | Pass, expected custom LicenseRef warnings; verified complete explicit notice in generated HTML |
+| Linux/Windows compilation/tests | CI configured; results pending at this checkpoint |
+| Native three-OS baseline, accessibility and installed attribution | Pending; offscreen screenshots do not satisfy these gates |
+
+Reviewed [welcome](screenshots/slint-s0-welcome.png),
+[returning registry](screenshots/slint-s0-registry.png),
+[AboutSlint](screenshots/slint-s0-about.png),
+[dark minimum window](screenshots/slint-s0-minimum-dark.png) and remaining
+`slint-s0-*` PNGs are from the real software rasterizer at 1×, 1100×740 or
+920×620. These show S0 startup only. No resource budget has been measured or
+declared passed. Capture reproduction and scenario mapping are in
+[SLINT_PARITY.md](SLINT_PARITY.md).
+
+### S0 exit checklist
+
+- [x] Pin/review software-only desktop dependencies; keep stronger all-target bans.
+- [x] Confine generated code and generated Clippy allowances; add fail-closed CI checks.
+- [x] Scope royalty-free acceptance, verify/bundle notice, expose AboutSlint.
+- [x] Opt-in launcher, bounded startup worker, shared config/path identity and isolated tests.
+- [x] Inventory retained scenarios and reproducible rendered screenshots.
+- [ ] Confirm Linux/Windows CI results and native shell launch on each OS.
+- [ ] Capture paired native Iced baseline on all three OSes using the fixed
+  protocol, production KDF and isolated session/data. Record revision, hardware,
+  renderer, features, power state, sample distributions, RSS and size.
+- [ ] Installed attribution/native runtime review and baseline evidence accepted.
+
+**S0 is not accepted yet. S1–S5 are not started.** The next agent should finish
+the unchecked S0 gates, then perform the existing-controller extraction below.
+Do not rename this preview as the production app or remove the Iced oracle.
+
 - Initial 1.19.1 `cargo check -p mykeepass-slint-app` passed on macOS arm64.
 - Initial Clippy caught generated `unwrap` calls; scoped generated-module
   allowance added. Re-run after selecting the final pin.
