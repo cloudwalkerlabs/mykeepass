@@ -53,7 +53,21 @@ S0–S4's acceptance evidence exists; do not infer completion from a screenshot.
     clipboard clear failure/retry) and rendered screenshots
     (`docs/screenshots/slint-s3-*.png`: `settings-general`, `settings-storage`,
     `clipboard-status`) pass.
-  - S4–S5 remain pending; Iced remains the default desktop shell.
+- **S4 qualification implemented** on stacked branch `feat/slint-s4-qualification` (based on `feat/slint-s3-storage-native`):
+  - Added release qualification harness `crates/mykeepass-slint-app/examples/slint_bench.rs`
+    and recorded Linux x86_64 release measurements in `docs/benchmarks/slint-s4/linux-qualification.json`:
+    - Non-I/O typed Rust command round-trip (n=50): p50 **0.083 ms**, p95 **0.148 ms** (budget ≤ 10 ms)
+    - Changed-query 10,000-entry search (n=50, 200-row pages): p50 **4.223 ms**, p95 **7.310 ms** (budget ≤ 100 ms)
+    - Production-KDF unlock (n=20, 64 MiB Argon2id): p50 **208.525 ms**, p95 **214.257 ms** (budget ≤ 1,000 ms)
+    - Peak unlock RSS (`VmHWM`, 10k entries / 64 MiB Argon2id): **190.96 MiB** (budget ≤ 512 MiB)
+    - Unstripped release binary size (`mykeepass-slint`): **39 MiB** (budget ≤ 250 MiB)
+  - Fixed X11 softbuffer `alpha = 0` normalization in `native_smoke.rs` and
+    captured real Linux release winit/software window evidence under
+    `tools/run_isolated_desktop.sh` (`docs/screenshots/slint-s4-native-linux-release.png`).
+  - Wired `mykeepass-app-model` into CI's all-target UI/native-free boundary
+    check and Windows Slint CI test job.
+  - S5 cutover remains the final phase; macOS/Windows native release sign-off
+    notes remain tracked for cross-OS release builds.
 - Continuation PR: [#16 — Slint S0 foundation and screenshots](https://github.com/cloudwalkerlabs/mykeepass/pull/16)
   (merged into `bf5fe07`). Previous branch: `feat/slint-desktop`.
   Continue from `feat/slint-native-baselines`; finish the S0 exit list.

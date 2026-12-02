@@ -1,0 +1,16 @@
+{
+  "suite": "slint-s4-linux-release",
+  "renderer": "winit/software",
+  "entries": 10000,
+  "kdf": "Argon2id 64 MiB (DatabaseConfig::default_v4_1)",
+  "command_roundtrip_n": 50,
+  "command_roundtrip_p50_ms": 0.083,
+  "command_roundtrip_p95_ms": 0.148,
+  "search_10k_n": 50,
+  "search_10k_p50_ms": 4.223,
+  "search_10k_p95_ms": 7.310,
+  "prod_kdf_unlock_n": 20,
+  "prod_kdf_unlock_p50_ms": 208.525,
+  "prod_kdf_unlock_p95_ms": 214.257,
+  "peak_rss_mib": 190.96
+}
