@@ -78,6 +78,10 @@ generation passes and contains the notice. The global license list is unchanged.
   does not claim physical input-to-visible timing. Locked idle still has an
   open window and must not be reported as tray-only memory. Benchmark password
   storage now uses `SecretString`. Release build and strict Clippy pass.
+- Reusable `tools/capture_iced_startup.py` records at least 20 fresh native
+  processes with raw samples/metadata and explicit limitations. Four regression
+  tests cover percentile boundaries, invalid distributions, marker validation
+  and distinct disposable data paths; all 13 tool tests pass.
 - S0 paging suite: 5 tests pass (including rendered pointer delivery), policy
   checker and all 9 policy tests pass. Native measurements are next.
 
