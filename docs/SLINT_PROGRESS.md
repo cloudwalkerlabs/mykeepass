@@ -82,6 +82,14 @@ generation passes and contains the notice. The global license list is unchanged.
   processes with raw samples/metadata and explicit limitations. Four regression
   tests cover percentile boundaries, invalid distributions, marker validation
   and distinct disposable data paths; all 13 tool tests pass.
+- Native smoke example now shares real launcher window setup/startup binding,
+  sets the existing app ID, captures actual winit/software pixels and writes
+  PNG on its worker with create-new output. macOS native capture passes. Linux
+  and Windows CI now run this independently of the offscreen view tests.
+- `tools/run_isolated_desktop.sh` disables D-Bus service activation as well as
+  isolating X11/runtime/data/config/cache. Initial Linux capture exposed portal
+  activation and a temporary document mount; both are cleaned up. Repeat via
+  this tighter wrapper before accepting Linux evidence.
 - S0 paging suite: 5 tests pass (including rendered pointer delivery), policy
   checker and all 9 policy tests pass. Native measurements are next.
 

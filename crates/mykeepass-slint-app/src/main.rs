@@ -4,8 +4,8 @@
 use std::path::PathBuf;
 use std::sync::mpsc::{TrySendError, sync_channel};
 
-use mykeepass_slint_app::load_startup_page;
-use mykeepass_slint_view::{AppWindow, VaultRow};
+use mykeepass_slint_app::{apply_startup, load_startup_page, native_window};
+use mykeepass_slint_view::AppWindow;
 use slint::ComponentHandle;
 
 fn data_dir(args: &[String]) -> Result<Option<PathBuf>, String> {
@@ -24,11 +24,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         return Ok(());
     };
-    slint::BackendSelector::new()
-        .backend_name("winit".into())
-        .renderer_name("software".into())
-        .select()?;
-    let ui = AppWindow::new()?;
+    let ui = native_window()?;
     let weak = ui.as_weak();
     let (requests, receiver) = sync_channel::<i32>(1);
     let worker = std::thread::Builder::new()
@@ -40,21 +36,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .upgrade_in_event_loop(move |ui| {
                         ui.set_busy(false);
                         match snapshot {
-                            Ok(snapshot) => {
-                                ui.set_error("".into());
-                                ui.set_dark(snapshot.dark);
-                                ui.set_registry_page(snapshot.page);
-                                ui.set_registry_pages(snapshot.pages);
-                                let rows: Vec<_> = snapshot
-                                    .vaults
-                                    .into_iter()
-                                    .map(|(name, provider)| VaultRow {
-                                        name: name.into(),
-                                        provider: provider.into(),
-                                    })
-                                    .collect();
-                                ui.set_vaults(std::rc::Rc::new(slint::VecModel::from(rows)).into());
-                            }
+                            Ok(snapshot) => apply_startup(&ui, snapshot),
                             Err(error) => ui.set_error(error.into()),
                         }
                     })

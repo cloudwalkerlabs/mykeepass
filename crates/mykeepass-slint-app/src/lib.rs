@@ -5,6 +5,38 @@ use std::path::PathBuf;
 use mykeepass_core::managed::{ManagedVaultStore, StorageBinding};
 use mykeepass_desktop_config::{AppConfig, AppPaths, ThemePreference};
 
+/// Create the real native software window with the existing desktop identity.
+/// Must be called on the native event-loop thread.
+///
+/// # Errors
+/// Reports backend/window initialization failures.
+pub fn native_window() -> Result<mykeepass_slint_view::AppWindow, slint::PlatformError> {
+    slint::BackendSelector::new()
+        .backend_name("winit".into())
+        .renderer_name("software".into())
+        .select()?;
+    slint::set_xdg_app_id(mykeepass_core::APP_ID)?;
+    mykeepass_slint_view::AppWindow::new()
+}
+
+/// Apply the non-secret, bounded worker snapshot on the UI thread.
+pub fn apply_startup(ui: &mykeepass_slint_view::AppWindow, snapshot: StartupSnapshot) {
+    ui.set_busy(false);
+    ui.set_error("".into());
+    ui.set_dark(snapshot.dark);
+    ui.set_registry_page(snapshot.page);
+    ui.set_registry_pages(snapshot.pages);
+    let rows: Vec<_> = snapshot
+        .vaults
+        .into_iter()
+        .map(|(name, provider)| mykeepass_slint_view::VaultRow {
+            name: name.into(),
+            provider: provider.into(),
+        })
+        .collect();
+    ui.set_vaults(std::rc::Rc::new(slint::VecModel::from(rows)).into());
+}
+
 /// Maximum registry rows sent in one event-loop update.
 pub const REGISTRY_PAGE_SIZE: usize = 200;
 

@@ -59,9 +59,10 @@ python3 tools/capture_iced_startup.py \
   --power-state '<AC/battery and power mode>' --output /tmp/fresh-startup-report.json
 ```
 
-On Linux run the Python command inside a private session, with a fresh runtime
-and data search path, `WAYLAND_DISPLAY` unset, and
-`dbus-run-session -- xvfb-run --auto-servernum`. The runner creates separate
+On Linux prefix the Python command with `tools/run_isolated_desktop.sh`. It
+creates fresh X11/runtime/data/config/cache paths, unsets Wayland, and creates
+a D-Bus session with **no activation directories**. Default session configs can
+still activate system portal helpers/FUSE mounts despite an isolated bus. The runner creates separate
 fresh app data for every process, rejects missing/duplicate markers, records raw
 samples and nearest-rank p95, and refuses to overwrite a report.
 
@@ -72,3 +73,23 @@ also records total process lifetime separately from timing inside `main`.
 No claim of OS cache flushing or installed/signed-package startup is made.
 The steady benchmark still uses no native tray and keeps a locked window open;
 its locked RSS is not the tray-only acceptance metric.
+
+
+Native Slint smoke uses the same `native_window`/`apply_startup` path as the
+preview, selects winit/software explicitly and sets the existing desktop app
+ID. It waits for startup, allows native painting, reads back an actual native
+window snapshot and encodes the PNG on its worker. No native services or vaults
+are opened. A 15-second worker receipt timeout and CI step timeout bound failure.
+Run `cargo build -p mykeepass-slint-app --example native_smoke --locked`, then:
+
+```sh
+smoke=$(mktemp -d /tmp/mkp-slint-smoke.XXXXXX)
+# Prefix with tools/run_isolated_desktop.sh on Linux.
+target/debug/examples/native_smoke --data-dir "$smoke/data" --output "$smoke/native.png"
+# Inspect native.png, retain evidence, then remove "$smoke".
+```
+
+PNG output uses create-new semantics. A native snapshot demonstrates a real
+backend/window launch and software render; the fixed capture delay is never a
+startup performance sample. Linux and Windows CI retain these native images
+separately from the injected offscreen layouts.
