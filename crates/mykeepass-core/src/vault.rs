@@ -322,6 +322,21 @@ impl VaultService {
         Ok(())
     }
 
+    /// Mutates the root group's `<CustomData>` (e.g. `KeePassXC-Browser Settings`)
+    /// and marks the vault dirty for persistence.
+    ///
+    /// # Errors
+    /// Returns [`VaultError::Locked`] if the vault is locked, or the updater's error.
+    pub fn update_root_custom_data<F>(&mut self, updater: F) -> Result<(), VaultError>
+    where
+        F: FnOnce(&mut mykeepass_kdbx::CustomData) -> Result<(), VaultError>,
+    {
+        let unlocked = self.state.as_mut().ok_or(VaultError::Locked)?;
+        updater(&mut unlocked.database.root.custom_data)?;
+        unlocked.mark_dirty();
+        Ok(())
+    }
+
     /// Replaces the master credentials used for subsequent saves.
     ///
     /// # Errors

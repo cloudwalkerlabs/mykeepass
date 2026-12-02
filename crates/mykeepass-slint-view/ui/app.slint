@@ -46,6 +46,20 @@ export struct HistoryRow {
     password-differs: bool,
 }
 
+export struct BrowserManifestRow {
+    browser: string,
+    status: string,
+    action-label: string,
+    installed: bool,
+    has-backup: bool,
+}
+
+export struct BrowserApprovalOption {
+    id: string,
+    label: string,
+    sublabel: string,
+}
+
 export component AppWindow inherits Window {
     title: root.screen == "workspace" ? "MyKeePass · " + root.vault-name : "MyKeePass — Locked";
     icon: @image-url("../../../assets/window_icon.png");
@@ -198,6 +212,21 @@ export component AppWindow inherits Window {
     callback cancel-settings();
     callback switch-storage-local(string);
     callback toggle-biometric-enrollment();
+
+    // Phase 4: Browser integration & passkey approval state
+    in-out property <bool> settings-browser-enabled: false;
+    in property <string> browser-settings-status;
+    in property <[BrowserManifestRow]> browser-manifests;
+    in-out property <bool> browser-approval-visible: false;
+    in property <string> browser-approval-title;
+    in property <string> browser-approval-detail;
+    in property <bool> browser-approval-show-name: false;
+    in-out property <string> browser-approval-name;
+    in property <[BrowserApprovalOption]> browser-approval-options;
+    in-out property <int> browser-approval-selected: 0;
+    callback browser-manifest-action(int);
+    callback approve-browser-request();
+    callback deny-browser-request();
 
     init => { Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
     changed dark => { Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
@@ -1228,6 +1257,11 @@ export component AppWindow inherits Window {
                     primary: root.settings-tab == 1;
                     clicked => { root.settings-tab = 1; }
                 }
+                Button {
+                    text: @tr("Browser");
+                    primary: root.settings-tab == 2;
+                    clicked => { root.settings-tab = 2; }
+                }
             }
 
             Rectangle { height: 1px; background: root.line; }
@@ -1309,11 +1343,110 @@ export component AppWindow inherits Window {
                 }
             }
 
+            if root.settings-tab == 2: VerticalLayout {
+                vertical-stretch: 1; spacing: 10px;
+                CheckBox {
+                    text: @tr("Enable Browser Integration (keepassxc-browser & Passkeys)");
+                    checked <=> root.settings-browser-enabled;
+                }
+                if root.browser-settings-status != "": Text {
+                    text: root.browser-settings-status;
+                    color: root.accent; font-size: 12px; wrap: word-wrap;
+                }
+                Text {
+                    text: @tr("Native Messaging Manifests (backs up existing KeePassXC manifests automatically)");
+                    color: root.muted; font-size: 12px; wrap: word-wrap;
+                }
+                ScrollView {
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        spacing: 6px;
+                        for row[idx] in root.browser-manifests: Rectangle {
+                            background: root.surface-alt; border-color: root.line; border-width: 1px; border-radius: 6px;
+                            HorizontalLayout {
+                                padding: 8px; spacing: 10px;
+                                VerticalLayout {
+                                    horizontal-stretch: 1; spacing: 2px;
+                                    Text { text: row.browser; color: root.ink; font-weight: 600; font-size: 13px; }
+                                    Text { text: row.status; color: root.muted; font-size: 11px; wrap: word-wrap; }
+                                }
+                                Button {
+                                    text: row.action-label;
+                                    primary: !row.installed;
+                                    clicked => { root.browser-manifest-action(idx); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             HorizontalLayout {
                 spacing: 8px;
                 Rectangle { horizontal-stretch: 1; background: transparent; }
                 Button { text: @tr("Cancel"); clicked => { root.cancel-settings(); } }
                 Button { text: @tr("Save Settings"); primary: true; clicked => { root.save-settings(); } }
+            }
+        }
+    }
+
+    // ==================== BROWSER / PASSKEY APPROVAL OVERLAY ====================
+    if root.browser-approval-visible: Rectangle {
+        background: root.surface;
+        border-color: root.accent; border-width: 2px; border-radius: 12px;
+        width: 560px; height: 390px;
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        VerticalLayout {
+            padding: 24px; spacing: 14px;
+            Text {
+                text: root.browser-approval-title;
+                color: root.ink; font-size: 20px; font-weight: 700;
+            }
+            Text {
+                text: root.browser-approval-detail;
+                color: root.muted; wrap: word-wrap;
+            }
+            if root.browser-approval-show-name: VerticalLayout {
+                spacing: 4px;
+                Text { text: @tr("Association Name"); color: root.ink; font-weight: 600; font-size: 13px; }
+                LineEdit {
+                    text <=> root.browser-approval-name;
+                    placeholder-text: "Browser pairing name";
+                }
+            }
+            if root.browser-approval-options.length > 0: ScrollView {
+                vertical-stretch: 1;
+                VerticalLayout {
+                    spacing: 6px;
+                    for opt[idx] in root.browser-approval-options: Rectangle {
+                        background: idx == root.browser-approval-selected ? root.accent-soft : root.surface-alt;
+                        border-color: idx == root.browser-approval-selected ? root.accent : root.line;
+                        border-width: 1px; border-radius: 6px;
+                        TouchArea {
+                            clicked => { root.browser-approval-selected = idx; }
+                        }
+                        VerticalLayout {
+                            padding: 10px; spacing: 2px;
+                            Text { text: opt.label; color: root.ink; font-weight: 600; font-size: 13px; }
+                            Text { text: opt.sublabel; color: root.muted; font-size: 11px; }
+                        }
+                    }
+                }
+            }
+            Rectangle { vertical-stretch: 1; background: transparent; }
+            HorizontalLayout {
+                spacing: 10px;
+                Rectangle { horizontal-stretch: 1; background: transparent; }
+                Button {
+                    text: @tr("Deny");
+                    clicked => { root.deny-browser-request(); }
+                }
+                Button {
+                    text: @tr("Approve");
+                    primary: true;
+                    clicked => { root.approve-browser-request(); }
+                }
             }
         }
     }

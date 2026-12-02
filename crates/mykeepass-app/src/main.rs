@@ -1,12 +1,17 @@
 //! MyKeePass desktop application entry point (Slint).
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::cell::RefCell;
 use std::process::ExitCode;
+use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use mykeepass_app::browser_ui::BrowserApprovalQueue;
 use mykeepass_app::cli::{CliCommand, VERSION, help_text, parse_args};
-use mykeepass_app::{IsolatedMemorySecrets, handle_event, native_window, wire_callbacks};
+use mykeepass_app::{
+    IsolatedMemorySecrets, handle_event, native_window, wire_browser_callbacks, wire_callbacks,
+};
 use mykeepass_app_model::{AppCommand, AppController, ControllerConfig};
 use mykeepass_desktop_config::AppPaths;
 use slint::ComponentHandle;
@@ -47,6 +52,7 @@ fn run_gui(launch: mykeepass_app::cli::LaunchOptions) -> Result<(), Box<dyn std:
     let slot_for_sink = Arc::clone(&controller_slot);
 
     let paths = AppPaths::resolve(launch.data_dir);
+    let paths_for_browser = paths.clone();
     let secrets = Arc::new(IsolatedMemorySecrets::default());
     let controller = Arc::new(AppController::new(
         ControllerConfig::new(paths, secrets),
@@ -70,6 +76,8 @@ fn run_gui(launch: mykeepass_app::cli::LaunchOptions) -> Result<(), Box<dyn std:
     }
 
     wire_callbacks(&ui, &controller);
+    let approval_queue = Rc::new(RefCell::new(BrowserApprovalQueue::default()));
+    wire_browser_callbacks(&ui, &paths_for_browser, &approval_queue);
     controller.submit(AppCommand::LoadStartup { page: 0 });
 
     let result = ui.run();

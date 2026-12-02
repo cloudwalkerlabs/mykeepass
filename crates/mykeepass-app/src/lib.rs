@@ -4,6 +4,7 @@
 //! [`mykeepass_app_model::AppController`]'s worker pool; Slint callbacks submit
 //! typed Rust commands and apply small, epoch-guarded snapshots on the UI thread.
 
+pub mod browser_ui;
 pub mod cli;
 
 use std::cell::RefCell;
@@ -913,6 +914,7 @@ pub fn wire_callbacks(ui: &AppWindow, controller: &Arc<AppController>) {
                     },
                     clipboard_clear_seconds,
                     auto_lock_minutes,
+                    browser_integration_enabled: ui.get_settings_browser_enabled(),
                     ..AppConfig::default()
                 };
                 ctrl.submit(AppCommand::SaveSettings(cfg));
@@ -951,6 +953,46 @@ pub fn wire_callbacks(ui: &AppWindow, controller: &Arc<AppController>) {
                 } else {
                     ctrl.submit(AppCommand::CheckBiometricStatus);
                 }
+            }
+        });
+    }
+}
+
+/// Wires Phase 4 browser manifest installer and approval modal callbacks on `ui`.
+///
+/// Manifest inspection and installation run on background worker threads so Slint
+/// callbacks never perform filesystem I/O.
+pub fn wire_browser_callbacks(
+    ui: &AppWindow,
+    paths: &AppPaths,
+    approvals: &Rc<RefCell<browser_ui::BrowserApprovalQueue>>,
+) {
+    let installer = browser_ui::manifest_installer_for_paths(paths);
+    browser_ui::spawn_inspect_manifests(ui, installer.clone());
+
+    {
+        let weak = ui.as_weak();
+        ui.on_browser_manifest_action(move |idx| {
+            if let Some(ui) = weak.upgrade() {
+                browser_ui::spawn_toggle_manifest(&ui, installer.clone(), idx);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let queue = Rc::clone(approvals);
+        ui.on_approve_browser_request(move || {
+            if let Some(ui) = weak.upgrade() {
+                queue.borrow_mut().approve_active(&ui);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let queue = Rc::clone(approvals);
+        ui.on_deny_browser_request(move || {
+            if let Some(ui) = weak.upgrade() {
+                queue.borrow_mut().deny_active(&ui);
             }
         });
     }
@@ -1089,6 +1131,7 @@ pub fn handle_event(ui: &AppWindow, controller: &AppController, event: AppEvent)
                     ui.set_dark(cfg.theme == ThemePreference::Dark);
                     ui.set_settings_clipboard_secs(cfg.clipboard_clear_seconds.to_string().into());
                     ui.set_settings_idle_mins(cfg.auto_lock_minutes.to_string().into());
+                    ui.set_settings_browser_enabled(cfg.browser_integration_enabled);
                 }
                 Err(error) => ui.set_error(error.into()),
             }

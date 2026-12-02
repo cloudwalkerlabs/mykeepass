@@ -322,7 +322,85 @@ fn software_layouts_about_and_s1_workspace() -> Result<(), Box<dyn std::error::E
     let settings_storage = render(&window, 1160, 760);
     assert_ne!(settings_gen.as_bytes(), settings_storage.as_bytes());
     capture("s3-settings-storage", &settings_storage)?;
+
+    // 7. Phase 4 Browser Settings tab (manifest installer with KeePassXC coexistence)
+    {
+        let temp = tempfile::tempdir()?;
+        let installer = mykeepass_browser::ManifestInstaller::with_dirs(
+            temp.path().join("home"),
+            temp.path().join("config"),
+            std::path::PathBuf::from("/usr/bin/mykeepass-proxy"),
+        );
+        let ff_path = installer.manifest_path(mykeepass_browser::BrowserKind::Firefox);
+        if let Some(parent) = ff_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(
+            &ff_path,
+            r#"{"name":"org.keepassxc.keepassxc_browser","path":"/usr/bin/keepassxc-proxy","type":"stdio"}"#,
+        )?;
+        let _ = installer.install(mykeepass_browser::BrowserKind::Chrome)?;
+        let statuses = installer.inspect_all();
+        mykeepass_app::browser_ui::apply_manifest_statuses(&ui, &statuses);
+        ui.set_settings_browser_enabled(true);
+        ui.set_settings_tab(2);
+        let settings_browser = render(&window, 1160, 760);
+        assert_ne!(settings_storage.as_bytes(), settings_browser.as_bytes());
+        capture("p4-browser-settings", &settings_browser)?;
+    }
     ui.set_settings_visible(false);
+
+    // 7b. Phase 4 Passkey Sign-In Approval Modal & queue resolution
+    {
+        let mut queue = mykeepass_app::browser_ui::BrowserApprovalQueue::default();
+        let cand_uuid = uuid::Uuid::from_bytes([0x22; 16]);
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        queue.enqueue(
+            &ui,
+            mykeepass_browser::PendingApprovalEnvelope {
+                request: mykeepass_browser::ApprovalRequest::PasskeyGet {
+                    origin: "https://github.com".to_owned(),
+                    rp_id: "github.com".to_owned(),
+                    candidates: vec![mykeepass_browser::PasskeyCandidate {
+                        entry_uuid: cand_uuid,
+                        title: "GitHub Passkey Login".to_owned(),
+                        relying_party: "github.com".to_owned(),
+                        username: "octocat".to_owned(),
+                    }],
+                },
+                respond: tx,
+            },
+        );
+        assert!(ui.get_browser_approval_visible());
+        let passkey_modal = render(&window, 1160, 760);
+        capture("p4-passkey-approval", &passkey_modal)?;
+
+        queue.approve_active(&ui);
+        assert!(!ui.get_browser_approval_visible());
+        let decision = rx.try_recv()?;
+        assert_eq!(
+            decision,
+            mykeepass_browser::ApprovalDecision::ApprovedPasskey {
+                entry_uuid: cand_uuid
+            }
+        );
+
+        // Pending approval must be denied on lock
+        let (tx2, mut rx2) = tokio::sync::oneshot::channel();
+        queue.enqueue(
+            &ui,
+            mykeepass_browser::PendingApprovalEnvelope {
+                request: mykeepass_browser::ApprovalRequest::Associate {
+                    client_id: "firefox-123".to_owned(),
+                    suggested_name: "Firefox".to_owned(),
+                },
+                respond: tx2,
+            },
+        );
+        queue.deny_all(&ui);
+        assert!(!ui.get_browser_approval_visible());
+        assert_eq!(rx2.try_recv()?, mykeepass_browser::ApprovalDecision::Denied);
+    }
 
     // Locking clears all secrets and models from the Slint view.
     clear_workspace_secrets(&ui);

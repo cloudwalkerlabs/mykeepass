@@ -6,7 +6,31 @@ hard invariants.
 
 ## Current status
 
-- **Slint selected for the desktop replacement:**
+- **Phase 4 — Browser Integration & Passkeys implemented (`feat/phase-4-browser-passkeys`):**
+  - **`mykeepass-passkey`** (Portable Core, pure Rust, zero C FFI / desktop deps):
+    WebAuthn ES256 (`p256`) and `EdDSA` (`ed25519-dalek`) key generation,
+    CBOR/COSE (`ciborium`) `attestationObject` & `authenticatorData`,
+    origin/`rpId` spoofing validation, assertion signing/verification, and
+    lossless `KPEX_PASSKEY_*` attribute codec with zeroized protected PEMs.
+  - **`mykeepass-browser`**: pure-Rust `NaCl` `crypto_box` (`Curve25519` +
+    `XSalsa20` + `Poly1305`) `keepassxc-browser` protocol v1 server (`change-public-keys`,
+    `get-databasehash`, `associate`, `test-associate`, `get-logins`, `set-login`,
+    `generate-password`, `lock-database`, `get-database-groups`, `create-new-group`,
+    `passkeys-register`, `passkeys-get`), root `CustomData["KeePassXC-Browser Settings"]`
+    association storage, non-blocking `ApprovalGate`, cross-platform `interprocess`
+    local IPC server (`0600` Unix socket / Named Pipe), and Native Messaging
+    manifest installer (`Firefox`, `Chrome`, `Chromium`, `Brave`, `Edge`, `Vivaldi`)
+    with KeePassXC coexistence detection and atomic backup/restore.
+  - **`mykeepass-proxy`**: minimal standalone Native Messaging binary bridging
+    4-byte length-prefixed JSON on `stdin`/`stdout` to local IPC with zero UI
+    toolkit dependencies.
+  - **Slint UI (`mykeepass-slint-view` + `mykeepass-app`)**: Browser Settings tab
+    (integration toggle + non-blocking worker manifest installer with KeePassXC
+    backup/restore status) and explicit Browser/Passkey Approval modal overlay
+    with automatic denial on vault lock (`docs/screenshots/slint-p4-browser-settings.png`,
+    `docs/screenshots/slint-p4-passkey-approval.png`).
+
+- **Slint selected for the desktop replacement (S0–S5 merged into `main`):**
   [ADR 0010](adr/0010-slint-desktop-ui.md) adopts Slint with ordinary Rust API
   integration. Follow [SLINT_MIGRATION.md](SLINT_MIGRATION.md): S0 dependencies,
   licensing/generated-code policy and baselines; S1 managed-vault slice; S2
@@ -246,15 +270,16 @@ when its dependencies/code land:
 
 ## What to build next
 
-Finish [Slint S0](SLINT_MIGRATION.md#s0--establish-production-dependencies-and-policy)
-using the current [implementation handoff](SLINT_PROGRESS.md),
-with the dependency/license/generated-code boundary, opt-in desktop launcher,
-parity mapping and native Iced baselines. Follow S1–S5 to replace Iced; do not
-restart the retired Compose migration or add mobile targets.
+With Slint S0–S5 merged to `main` and Phase 4 (Browser Integration & Passkeys)
+implemented, the next milestones are:
 
-Preserve managed storage S1–S3, worker responsiveness, native service cleanup,
-lossless fixtures and shared local/WebDAV conformance throughout. Native
-Linux/Windows storage qualification remains part of CI/release checks.
-[Product Phase 4](PLAN.md#phase-4--browser-integration--passkeys) engine/browser
-work remains separate; its new approval UI targets Slint. It does not expand
-the replacement MVP to unimplemented product features.
+1. **Close remaining Slint lifecycle & cross-OS parity items** tracked in
+   [SLINT_PARITY.md](SLINT_PARITY.md) (idle-lock/quit waiting on admitted saves,
+   mutations, and clipboard clear; native tray/window and accessibility checks
+   per OS; live `BrowserIpcServer` background startup wiring on vault unlock).
+2. **[Phase 5 — Full Release Verification & v0.1.0 Launch](PLAN.md#phase-5--full-release-verification--v010-launch)**:
+   run full `build.yml` packaging verification (macOS universal DMG + Homebrew
+   Cask, Windows NSIS, Debian 12/13 `.deb` + APT repo, Arch `PKGBUILD`),
+   security audit (`cargo-audit`, `cargo-geiger`, zeroization review, real
+   Nextcloud/Synology WebDAV & live `keepassxc-browser` manual testing), and
+   publish `v0.1.0`.
