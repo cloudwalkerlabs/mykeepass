@@ -3,7 +3,10 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
-use mykeepass_app::{apply_workspace_page, clear_workspace_secrets, tray_status_from_ui};
+use mykeepass_app::{
+    DialogWindows, FEEDBACK_AUTO_DISMISS_DURATION, apply_workspace_page, clear_workspace_secrets,
+    show_transient_feedback, tray_status_from_ui,
+};
 use mykeepass_app_model::{ProjectionCache, ProjectionRequest};
 use mykeepass_core::{MasterCredentials, VaultService};
 use mykeepass_kdbx::{
@@ -160,14 +163,14 @@ fn software_layouts_about_and_s1_workspace() -> Result<(), Box<dyn std::error::E
         VaultRow {
             id: "v1".into(),
             name: "Personal · disposable fixture".into(),
-            provider: "Local file · offline copy".into(),
+            provider: "Local file".into(),
             offline_present: true,
             pending: false,
         },
         VaultRow {
             id: "v2".into(),
             name: "Shared · disposable fixture".into(),
-            provider: "WebDAV · offline copy".into(),
+            provider: "WebDAV".into(),
             offline_present: true,
             pending: true,
         },
@@ -202,7 +205,7 @@ fn software_layouts_about_and_s1_workspace() -> Result<(), Box<dyn std::error::E
     // 3. S1 Returning vault Unlock screen
     ui.set_screen("unlock".into());
     ui.set_selected_vault_name("Personal · disposable fixture".into());
-    ui.set_selected_vault_provider("Local file · offline copy".into());
+    ui.set_selected_vault_provider("Local file".into());
     ui.set_selected_vault_missing_copy(false);
     let unlock = render(&window, 1160, 760);
     capture("s1-unlock", &unlock)?;
@@ -284,18 +287,28 @@ fn software_layouts_about_and_s1_workspace() -> Result<(), Box<dyn std::error::E
     capture("s1-workspace-light", &ws_light)?;
 
     ui.set_mutating(true);
-    ui.set_mutating_label("Deleting entry…".into());
     let ws_deleting = render(&window, 1160, 760);
     assert_ne!(ws_light.as_bytes(), ws_deleting.as_bytes());
     capture("workspace-deleting", &ws_deleting)?;
 
     ui.set_mutating(false);
-    ui.set_mutating_label("".into());
-    ui.set_workspace_feedback("Entry moved to Recycle Bin".into());
+    let dialogs = DialogWindows::default();
+    show_transient_feedback(&ui, &dialogs, "Sync complete · Already up to date");
+    assert_eq!(
+        ui.get_workspace_feedback().as_str(),
+        "Sync complete · Already up to date"
+    );
     let ws_deleted = render(&window, 1160, 760);
     assert_ne!(ws_deleting.as_bytes(), ws_deleted.as_bytes());
     capture("workspace-deleted-feedback", &ws_deleted)?;
-    ui.set_workspace_feedback("".into());
+
+    // Advance virtual render clock past FEEDBACK_AUTO_DISMISS_DURATION and verify auto-dismiss.
+    RENDER_TIME.set(RENDER_TIME.get() + FEEDBACK_AUTO_DISMISS_DURATION);
+    slint::platform::update_timers_and_animations();
+    assert!(
+        ui.get_workspace_feedback().is_empty(),
+        "Transient completion notice must auto-dismiss after timeout"
+    );
 
     ui.set_sync_state("syncing".into());
     ui.set_sync_label("Syncing…".into());
@@ -414,7 +427,7 @@ fn software_layouts_about_and_s1_workspace() -> Result<(), Box<dyn std::error::E
     settings_dlg.set_biometric_available(true);
     settings_dlg.set_biometric_enrolled(false);
     settings_dlg.set_biometric_status("Biometrics available · not enrolled for this vault".into());
-    settings_dlg.set_vault_provider_label("Local file · offline copy".into());
+    settings_dlg.set_vault_provider_label("Local file".into());
     settings_dlg.set_sync_state("pending".into());
     settings_dlg.set_sync_label("Pending sync".into());
     settings_dlg.set_sync_detail("Local changes waiting to sync".into());
