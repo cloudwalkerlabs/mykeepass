@@ -19,6 +19,8 @@ The IPC listener enforces a 4 MiB frame limit. Accepted connections run in detac
 
 ### 2. Bound work on imported and remote data
 
+**Vault and transport limits implemented.** Encrypted files and GET responses are limited to 128 MiB. PROPFIND is limited to 1 MiB. Decompressed input and legacy attachment expansion share a 256 MiB budget, with limits on XML nesting and event count. The codec serializes KDF execution and limits Argon2 to 256 MiB, 32 iterations, 16 lanes, and 1 GiB of memory passes, and AES-KDF to 20 million rounds. These are fixed compatibility limits for this release. The writer checks output against the reopen limits. Large desktop resource qualification remains open.
+
 The KDBX codec accepts a memory request up to 4 GiB for Argon2 and executes the declared AES-KDF round count. Vault and legacy attachment decompression read into growing buffers. WebDAV buffers GET and PROPFIND bodies. Worker offloading protects the UI thread and still leaves process resources exposed to these inputs. [KDF](../crates/mykeepass-kdbx/src/crypto.rs) · [Vault codec](../crates/mykeepass-kdbx/src/lib.rs) · [XML codec](../crates/mykeepass-kdbx/src/xml.rs) · [WebDAV client](../crates/mykeepass-sync-webdav/src/client.rs)
 
 - Define explicit limits for file and response bytes, aggregate decompressed output and attachments, XML nesting and sizes, and KDF memory and work. Set values from KeePassXC fixtures, representative large vaults, and the supported desktop resource budget. Give oversized inputs a recoverable error and decide during implementation whether unusually expensive local vaults need an explicit opt-in.

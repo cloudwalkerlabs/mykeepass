@@ -5,6 +5,10 @@ use thiserror::Error;
 /// Errors produced while reading, decrypting, or writing KDBX databases.
 #[derive(Debug, Error)]
 pub enum KdbxError {
+    /// Input or output exceeds the supported resource budget.
+    #[error("KDBX resource limit exceeded: {0}")]
+    ResourceLimit(&'static str),
+
     /// The input does not begin with the KDBX magic signature bytes.
     #[error("invalid KDBX file signature")]
     InvalidSignature,

@@ -43,6 +43,7 @@ impl ManagedSync {
         let revision = result.remote.etag.clone();
         let time = session.last_synced_at.map(|time| time.to_rfc3339());
         if !session.pending_upload {
+            session.pending_upload = true;
             let acknowledged = VaultWorker::new(vault.clone())
                 .run(move |vault| {
                     if !vault.is_unlocked()
@@ -51,7 +52,9 @@ impl ManagedSync {
                     {
                         return Ok(false);
                     }
-                    let bytes = std::fs::read(context.store.working_path(&context.record.id)?)?;
+                    let bytes = mykeepass_kdbx::read_vault_file(
+                        &context.store.working_path(&context.record.id)?,
+                    )?;
                     let mut record = context.record;
                     record.acknowledged_digest = Some(ManagedVaultStore::digest(&bytes));
                     record.storage_revision = revision;

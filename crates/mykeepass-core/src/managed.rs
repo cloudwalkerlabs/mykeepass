@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 /// Non-secret provider binding. Credentials belong exclusively in `SecretStore`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StorageBinding {
     /// A user-owned KDBX, distinct from the private working copy.
     LocalFile(PathBuf),
@@ -26,6 +26,15 @@ pub enum StorageBinding {
         /// Key used to resolve credentials through `SecretStore`.
         credential_key: String,
     },
+}
+
+impl std::fmt::Debug for StorageBinding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::LocalFile(_) => f.debug_tuple("LocalFile").finish_non_exhaustive(),
+            Self::WebDav { .. } => f.debug_struct("WebDav").finish_non_exhaustive(),
+        }
+    }
 }
 
 /// Stable registration and last acknowledged publication.
@@ -159,8 +168,8 @@ impl ManagedVaultStore {
     /// Missing/corrupt private state is an explicit recovery error.
     pub fn pending(&self, record: &ManagedVault) -> std::io::Result<bool> {
         Ok(record.acknowledged_digest.as_ref()
-            != Some(&Self::digest(&std::fs::read(
-                self.working_path(&record.id)?,
+            != Some(&Self::digest(&mykeepass_kdbx::read_vault_file(
+                &self.working_path(&record.id)?,
             )?)))
     }
 

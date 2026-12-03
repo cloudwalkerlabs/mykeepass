@@ -124,7 +124,7 @@ impl KeyFile {
     /// # Errors
     /// Returns [`KdbxError::Io`] or [`KdbxError::InvalidKeyFile`].
     pub fn from_file(path: &Path) -> Result<Self, KdbxError> {
-        let raw = Zeroizing::new(std::fs::read(path)?);
+        let raw = Zeroizing::new(crate::read_vault_file(path)?);
         Self::parse(&raw)
     }
 

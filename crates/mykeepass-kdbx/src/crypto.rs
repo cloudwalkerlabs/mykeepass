@@ -27,8 +27,12 @@ type HmacSha256 = Hmac<Sha256>;
 /// Default block size for KDBX 4 HMAC block streams (1 MiB).
 pub const HMAC_BLOCK_SIZE: usize = 1024 * 1024;
 
-/// Maximum Argon2 memory limit allowed when parsing untrusted files (4 GiB).
-const MAX_ARGON2_MEMORY_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const MAX_ARGON2_MEMORY_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_ARGON2_MEMORY_PASSES: u64 = 1024 * 1024 * 1024;
+const MAX_ARGON2_ITERATIONS: u64 = 32;
+const MAX_ARGON2_LANES: u32 = 16;
+const MAX_AES_KDF_ROUNDS: u64 = 20_000_000;
+static KDF_WORKER: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Salsa20 fixed 8-byte IV specified by the KDBX format.
 const SALSA20_IV: [u8; 8] = [0xE8, 0x30, 0x09, 0x4B, 0x97, 0x20, 0x5D, 0x2A];
@@ -510,7 +514,15 @@ impl KdfConfig {
     /// Returns [`KdbxError::InvalidKdf`] if KDF parameters are out of range or Argon2 fails.
     pub fn transform(&self, composite_key: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>, KdbxError> {
         match self {
-            Self::Aes { seed, rounds } => Ok(transform_aes_kdf(composite_key, seed, *rounds)),
+            Self::Aes { seed, rounds } => {
+                if *rounds > MAX_AES_KDF_ROUNDS {
+                    return Err(KdbxError::ResourceLimit("AES-KDF rounds"));
+                }
+                let _worker = KDF_WORKER
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                Ok(transform_aes_kdf(composite_key, seed, *rounds))
+            }
             Self::Argon2 {
                 variant,
                 salt,
@@ -521,10 +533,12 @@ impl KdfConfig {
                 secret_key,
                 associated_data,
             } => {
-                if *memory_bytes > MAX_ARGON2_MEMORY_BYTES {
-                    return Err(KdbxError::InvalidKdf(format!(
-                        "Argon2 memory parameter ({memory_bytes} bytes) exceeds safety limit"
-                    )));
+                if *memory_bytes > MAX_ARGON2_MEMORY_BYTES
+                    || *iterations > MAX_ARGON2_ITERATIONS
+                    || *parallelism > MAX_ARGON2_LANES
+                    || memory_bytes.saturating_mul(*iterations) > MAX_ARGON2_MEMORY_PASSES
+                {
+                    return Err(KdbxError::ResourceLimit("Argon2 work"));
                 }
                 let m_cost_kib = u32::try_from(*memory_bytes / 1024)
                     .map_err(|_| KdbxError::InvalidKdf("Argon2 memory KiB overflows u32".into()))?;
@@ -571,6 +585,9 @@ impl KdfConfig {
                 };
 
                 let mut out = Zeroizing::new([0u8; 32]);
+                let _worker = KDF_WORKER
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 argon2
                     .hash_password_into(composite_key, salt, &mut *out)
                     .map_err(|e| KdbxError::InvalidKdf(format!("Argon2 derivation failed: {e}")))?;
