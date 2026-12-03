@@ -3704,6 +3704,7 @@ dependencies = [
 name = "mykeepass-app"
 version = "0.1.0"
 dependencies = [
+ "i-slint-backend-winit",
  "image",
  "mykeepass-app-model",
  "mykeepass-browser",

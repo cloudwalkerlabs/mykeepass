@@ -270,6 +270,10 @@ async fn groups_entries_attachments_history_and_reopen_roundtrip()
         AppEvent::MutationApplied { page, .. } => {
             assert_eq!(page.total_entry_count, 0);
             assert_eq!(page.recycle_bin_count, 1);
+            assert!(
+                page.selected_entry.is_none(),
+                "Deleted entry must be cleared from the detail inspector"
+            );
         }
         other => return Err(format!("Unexpected delete entry: {other:?}").into()),
     }

@@ -267,6 +267,8 @@ pub struct WorkspacePage {
     pub pages: usize,
     /// Bounded slice (at most [`ENTRY_PAGE_SIZE`]) of non-secret entry rows.
     pub entries: Vec<EntryRowView>,
+    /// Shared non-secret ranked search hits for virtualized continuous list scrolling.
+    pub all_hits: Arc<Vec<SearchHit>>,
     /// Selected entry detail, if any.
     pub selected_entry: Option<Arc<EntryDetailView>>,
     /// Total non-recycle-bin entry count.
@@ -402,6 +404,7 @@ impl ProjectionRequest {
             page,
             pages,
             entries,
+            all_hits: snapshot.entries,
             selected_entry: snapshot.selected_entry,
             total_entry_count: snapshot.total_entry_count,
             passkey_count: snapshot.passkey_count,

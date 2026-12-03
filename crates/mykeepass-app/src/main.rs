@@ -7,14 +7,17 @@ use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use mykeepass_app::browser_ui::BrowserApprovalQueue;
 use mykeepass_app::cli::{CliCommand, VERSION, help_text, parse_args};
 use mykeepass_app::{
-    IsolatedMemorySecrets, handle_event, native_window, wire_browser_callbacks, wire_callbacks,
+    DialogWindows, IsolatedMemorySecrets, handle_event, native_window, wire_callbacks,
 };
 use mykeepass_app_model::{AppCommand, AppController, ControllerConfig};
 use mykeepass_desktop_config::AppPaths;
 use slint::ComponentHandle;
+
+thread_local! {
+    static ACTIVE_DIALOGS: RefCell<Option<Rc<DialogWindows>>> = const { RefCell::new(None) };
+}
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -47,12 +50,17 @@ fn main() -> ExitCode {
 
 fn run_gui(launch: mykeepass_app::cli::LaunchOptions) -> Result<(), Box<dyn std::error::Error>> {
     let ui = native_window()?;
+    let dialogs = Rc::new(DialogWindows::default());
+    ACTIVE_DIALOGS.with(|slot| {
+        *slot.borrow_mut() = Some(Rc::clone(&dialogs));
+    });
+
     let weak = ui.as_weak();
     let controller_slot: Arc<OnceLock<Arc<AppController>>> = Arc::new(OnceLock::new());
     let slot_for_sink = Arc::clone(&controller_slot);
 
     let paths = AppPaths::resolve(launch.data_dir);
-    let paths_for_browser = paths.clone();
+    let paths_for_ui = paths.clone();
     let secrets = Arc::new(IsolatedMemorySecrets::default());
     let controller = Arc::new(AppController::new(
         ControllerConfig::new(paths, secrets),
@@ -61,7 +69,11 @@ fn run_gui(launch: mykeepass_app::cli::LaunchOptions) -> Result<(), Box<dyn std:
             let slot = Arc::clone(&slot_for_sink);
             let _ = weak.upgrade_in_event_loop(move |ui| {
                 if let Some(ctrl) = slot.get() {
-                    handle_event(&ui, ctrl, event);
+                    ACTIVE_DIALOGS.with(|dialogs_cell| {
+                        if let Some(dialogs) = dialogs_cell.borrow().as_ref() {
+                            handle_event(&ui, ctrl, dialogs, event);
+                        }
+                    });
                 }
             });
         }),
@@ -75,12 +87,15 @@ fn run_gui(launch: mykeepass_app::cli::LaunchOptions) -> Result<(), Box<dyn std:
         ui.set_screen("onboarding".into());
     }
 
-    wire_callbacks(&ui, &controller);
-    let approval_queue = Rc::new(RefCell::new(BrowserApprovalQueue::default()));
-    wire_browser_callbacks(&ui, &paths_for_browser, &approval_queue);
+    wire_callbacks(&ui, &controller, &dialogs, &paths_for_ui);
     controller.submit(AppCommand::LoadStartup { page: 0 });
 
     let result = ui.run();
+    dialogs.hide_all();
+    ACTIVE_DIALOGS.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
+    drop(dialogs);
     drop(ui);
     if let Ok(ctrl) = Arc::try_unwrap(controller) {
         ctrl.shutdown(Duration::from_secs(5));

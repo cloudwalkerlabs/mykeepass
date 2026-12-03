@@ -11,21 +11,24 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use i_slint_backend_winit::WinitWindowAccessor;
 use mykeepass_app_model::{
     AppCommand, AppController, AppEvent, EntryDraftInput, EntryFilter, OpenedVaultSummary,
     StartupSnapshot, StorageDestination, WorkspacePage,
 };
-use mykeepass_core::{PassphraseConfig, PasswordConfig, PlatformError, SecretStore};
+use mykeepass_core::{PassphraseConfig, PasswordConfig, PlatformError, SearchHit, SecretStore};
 use mykeepass_desktop_config::{
     AppConfig, AppPaths, ThemePreference, WebDavAuthKind, WebDavSyncSettings,
 };
 use mykeepass_slint_view::{
-    AppWindow, AttachmentRow, CustomFieldRow, EntryRow, GroupRow, HistoryRow, VaultRow,
+    AboutDialog, AppWindow, AttachmentRow, CustomFieldRow, EntryRow, GeneratorDialog, GroupRow,
+    HistoryRow, SettingsDialog, VaultRow,
 };
 use secrecy::{ExposeSecret, SecretString};
-use slint::{ComponentHandle, VecModel};
+use slint::{ComponentHandle, ModelNotify, ModelTracker, VecModel};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -67,18 +70,120 @@ impl SecretStore for IsolatedMemorySecrets {
     }
 }
 
+/// Lazily virtualized Slint [`slint::Model`] over non-secret [`SearchHit`] metadata.
+///
+/// Slint's `ListView` only queries [`slint::Model::row_data`] for currently visible
+/// viewport rows, allowing smooth continuous scrolling across 10,000+ entries without
+/// copying the database into Slint or forcing Prev/Next pagination.
+struct VirtualEntryModel {
+    hits: Arc<Vec<SearchHit>>,
+    selected: Option<Uuid>,
+    notify: ModelNotify,
+}
+
+impl VirtualEntryModel {
+    fn new(hits: Arc<Vec<SearchHit>>, selected: Option<Uuid>) -> Self {
+        Self {
+            hits,
+            selected,
+            notify: ModelNotify::default(),
+        }
+    }
+}
+
+impl slint::Model for VirtualEntryModel {
+    type Data = EntryRow;
+
+    fn row_count(&self) -> usize {
+        self.hits.len()
+    }
+
+    fn row_data(&self, row: usize) -> Option<Self::Data> {
+        let hit = self.hits.get(row)?;
+        Some(EntryRow {
+            uuid: hit.entry_uuid.to_string().into(),
+            title: hit.title.as_str().into(),
+            username: hit.username.as_str().into(),
+            url: hit.url.as_str().into(),
+            has_passkey: hit.has_passkey,
+            attachment_count: i32::try_from(hit.attachment_count).unwrap_or(i32::MAX),
+            selected: self.selected == Some(hit.entry_uuid),
+        })
+    }
+
+    fn model_tracker(&self) -> &dyn ModelTracker {
+        &self.notify
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+/// Native secondary OS dialog windows owned on the UI thread.
+#[derive(Default)]
+pub struct DialogWindows {
+    settings: RefCell<Option<SettingsDialog>>,
+    generator: RefCell<Option<GeneratorDialog>>,
+    about: RefCell<Option<AboutDialog>>,
+}
+
+impl DialogWindows {
+    /// Hides all open secondary dialog windows and clears any generated secret text.
+    pub fn hide_all(&self) {
+        if let Some(settings) = self.settings.borrow().as_ref() {
+            settings.set_settings_show_advanced(false);
+            let _ = settings.hide();
+        }
+        if let Some(generator) = self.generator.borrow().as_ref() {
+            generator.set_generator_output("".into());
+            generator.set_generator_entropy("".into());
+            let _ = generator.hide();
+        }
+        if let Some(about) = self.about.borrow().as_ref() {
+            let _ = about.hide();
+        }
+    }
+}
+
 /// Create the real native software window with the existing desktop identity.
 /// Must be called on the native event-loop thread.
 ///
 /// # Errors
 /// Reports backend/window initialization failures.
 pub fn native_window() -> Result<AppWindow, slint::PlatformError> {
-    slint::BackendSelector::new()
-        .backend_name("winit".into())
-        .renderer_name("software".into())
-        .select()?;
+    let is_main_window = Arc::new(AtomicBool::new(true));
+    let backend = i_slint_backend_winit::Backend::builder()
+        .with_renderer_name("software")
+        .with_window_attributes_hook(move |attrs| {
+            // Slint's winit backend enables `with_transparent(true)` by default,
+            // which makes macOS's native titlebar background transparent while
+            // leaving the titlebar visible. Keep all windows opaque; give the
+            // primary window a proper macOS full-size content view with titlebar
+            // dragging, while secondary Dialog windows keep standard OS chrome.
+            let attrs = attrs.with_transparent(false);
+            let first = is_main_window.swap(false, Ordering::AcqRel);
+            #[cfg(target_os = "macos")]
+            let attrs = if first {
+                use i_slint_backend_winit::winit::platform::macos::WindowAttributesExtMacOS;
+                attrs
+                    .with_titlebar_transparent(true)
+                    .with_title_hidden(true)
+                    .with_fullsize_content_view(true)
+            } else {
+                attrs
+            };
+            #[cfg(not(target_os = "macos"))]
+            let _ = first;
+            attrs
+        })
+        .build()?;
+    slint::platform::set_platform(Box::new(backend))
+        .map_err(|err| slint::PlatformError::Other(err.to_string()))?;
     slint::set_xdg_app_id(mykeepass_core::APP_ID)?;
-    AppWindow::new()
+    let ui = AppWindow::new()?;
+    ui.set_macos_titlebar(cfg!(target_os = "macos"));
+    Ok(ui)
 }
 
 /// Apply a non-secret, bounded startup snapshot on the UI thread.
@@ -102,7 +207,7 @@ pub fn apply_startup(ui: &AppWindow, snapshot: StartupSnapshot) {
     ui.set_vaults(Rc::new(VecModel::from(rows)).into());
 }
 
-/// Apply a bounded workspace projection page on the UI thread.
+/// Apply a workspace projection on the UI thread.
 #[allow(clippy::too_many_lines)]
 pub fn apply_workspace_page(ui: &AppWindow, page: &WorkspacePage) {
     ui.set_busy(false);
@@ -116,8 +221,6 @@ pub fn apply_workspace_page(ui: &AppWindow, page: &WorkspacePage) {
     ui.set_attachment_count(i32::try_from(page.attachment_count).unwrap_or(i32::MAX));
     ui.set_recycle_bin_count(i32::try_from(page.recycle_bin_count).unwrap_or(i32::MAX));
     ui.set_matching_count(i32::try_from(page.total_matching).unwrap_or(i32::MAX));
-    ui.set_entry_page(i32::try_from(page.page).unwrap_or(0));
-    ui.set_entry_pages(i32::try_from(page.pages).unwrap_or(1));
 
     let groups: Vec<GroupRow> = page
         .groups
@@ -134,25 +237,19 @@ pub fn apply_workspace_page(ui: &AppWindow, page: &WorkspacePage) {
     ui.set_groups(Rc::new(VecModel::from(groups)).into());
 
     let selected_uuid = page.selected_entry.as_ref().map(|e| e.uuid);
-    let entries: Vec<EntryRow> = page
-        .entries
-        .iter()
-        .map(|e| EntryRow {
-            uuid: e.uuid.to_string().into(),
-            title: e.title.clone().into(),
-            username: e.username.clone().into(),
-            url: e.url.clone().into(),
-            has_passkey: e.has_passkey,
-            attachment_count: i32::try_from(e.attachment_count).unwrap_or(i32::MAX),
-            selected: selected_uuid == Some(e.uuid),
-        })
-        .collect();
-    ui.set_entries(Rc::new(VecModel::from(entries)).into());
+    ui.set_entries(
+        Rc::new(VirtualEntryModel::new(
+            Arc::clone(&page.all_hits),
+            selected_uuid,
+        ))
+        .into(),
+    );
 
     // Reset reveal state whenever the selected entry changes or updates.
     ui.set_detail_password_revealed(false);
     if let Some(detail) = &page.selected_entry {
         ui.set_has_selected_entry(true);
+        ui.set_detail_entry_uuid(detail.uuid.to_string().into());
         ui.set_detail_title(detail.title.clone().into());
         ui.set_detail_group_path(detail.group_path.clone().into());
         ui.set_detail_username(detail.username.clone().into());
@@ -245,16 +342,12 @@ pub fn clear_workspace_secrets(ui: &AppWindow) {
     ui.set_editor_tags("".into());
     ui.set_editor_notes("".into());
     ui.set_new_group_name("".into());
-    ui.set_generator_visible(false);
-    ui.set_generator_output("".into());
-    ui.set_generator_entropy("".into());
-    ui.set_settings_visible(false);
-    ui.set_settings_show_advanced(false);
     clear_entry_detail(ui);
 }
 
 fn clear_entry_detail(ui: &AppWindow) {
     ui.set_has_selected_entry(false);
+    ui.set_detail_entry_uuid("".into());
     ui.set_detail_title("".into());
     ui.set_detail_group_path("".into());
     ui.set_detail_username("".into());
@@ -326,11 +419,73 @@ struct QueryState {
     page: usize,
 }
 
-/// Wires all Slint UI callbacks directly to [`AppController`] without blocking
-/// the event loop.
+fn active_entry_uuid(ui: &AppWindow, qs: &QueryState) -> Option<Uuid> {
+    Uuid::parse_str(ui.get_detail_entry_uuid().as_str())
+        .ok()
+        .or(qs.selected)
+}
+
+/// Wires all Slint UI callbacks directly to [`AppController`] and native secondary
+/// [`DialogWindows`] without blocking the event loop.
 #[allow(clippy::too_many_lines)]
-pub fn wire_callbacks(ui: &AppWindow, controller: &Arc<AppController>) {
+pub fn wire_callbacks(
+    ui: &AppWindow,
+    controller: &Arc<AppController>,
+    dialogs: &Rc<DialogWindows>,
+    paths: &AppPaths,
+) {
     let query_state = Rc::new(RefCell::new(QueryState::default()));
+    let manifest_installer = browser_ui::manifest_installer_for_paths(paths);
+
+    // Native titlebar dragging / zoom (used by unified macOS titlebar)
+    {
+        let weak = ui.as_weak();
+        ui.on_start_window_drag(move || {
+            if let Some(ui) = weak.upgrade() {
+                let _ = ui.window().with_winit_window(|window| {
+                    let _ = window.drag_window();
+                });
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_toggle_window_maximize(move || {
+            if let Some(ui) = weak.upgrade() {
+                let _ = ui.window().with_winit_window(|window| {
+                    window.set_maximized(!window.is_maximized());
+                });
+            }
+        });
+    }
+
+    // Native About dialog window
+    {
+        let weak = ui.as_weak();
+        let dialogs = Rc::clone(dialogs);
+        ui.on_open_about(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let mut slot = dialogs.about.borrow_mut();
+            if slot.is_none() {
+                let Ok(dlg) = AboutDialog::new() else {
+                    return;
+                };
+                let dlg_weak = dlg.as_weak();
+                dlg.on_close_about(move || {
+                    if let Some(dlg) = dlg_weak.upgrade() {
+                        let _ = dlg.hide();
+                    }
+                });
+                dlg.window()
+                    .on_close_requested(|| slint::CloseRequestResponse::HideWindow);
+                *slot = Some(dlg);
+            }
+            if let Some(dialog) = slot.as_ref() {
+                dialog.set_dark(ui.get_dark());
+                let _ = dialog.show();
+            }
+        });
+    }
 
     // Startup retry
     {
@@ -384,7 +539,9 @@ pub fn wire_callbacks(ui: &AppWindow, controller: &Arc<AppController>) {
     {
         let weak = ui.as_weak();
         let ctrl = Arc::clone(controller);
+        let dialogs = Rc::clone(dialogs);
         ui.on_cancel_to_startup(move || {
+            dialogs.hide_all();
             if let Some(ui) = weak.upgrade() {
                 clear_workspace_secrets(&ui);
                 ui.set_error("".into());
@@ -557,23 +714,6 @@ pub fn wire_callbacks(ui: &AppWindow, controller: &Arc<AppController>) {
         });
     }
 
-    // Workspace: entry page navigation
-    {
-        let ctrl = Arc::clone(controller);
-        let qs = Rc::clone(&query_state);
-        ui.on_change_entry_page(move |page| {
-            let mut st = qs.borrow_mut();
-            st.page = usize::try_from(page).unwrap_or(0);
-            ctrl.submit(AppCommand::QueryWorkspace {
-                group: st.group,
-                selected: st.selected,
-                query: st.query.clone(),
-                filter: st.filter,
-                page: st.page,
-            });
-        });
-    }
-
     // Workspace: entry selection
     {
         let ctrl = Arc::clone(controller);
@@ -596,8 +736,10 @@ pub fn wire_callbacks(ui: &AppWindow, controller: &Arc<AppController>) {
         let weak = ui.as_weak();
         let ctrl = Arc::clone(controller);
         let qs = Rc::clone(&query_state);
+        let dialogs = Rc::clone(dialogs);
         ui.on_lock_vault(move || {
             *qs.borrow_mut() = QueryState::default();
+            dialogs.hide_all();
             if let Some(ui) = weak.upgrade() {
                 clear_workspace_secrets(&ui);
                 ui.set_screen("startup".into());
@@ -711,7 +853,7 @@ pub fn wire_callbacks(ui: &AppWindow, controller: &Arc<AppController>) {
             let editing_uuid = if ui.get_editor_is_new() {
                 None
             } else {
-                st.selected
+                active_entry_uuid(&ui, &st)
             };
             ctrl.submit(AppCommand::SaveEntry(EntryDraftInput {
                 editing_uuid,
@@ -729,10 +871,20 @@ pub fn wire_callbacks(ui: &AppWindow, controller: &Arc<AppController>) {
 
     // S2: Delete selected entry
     {
+        let weak = ui.as_weak();
         let ctrl = Arc::clone(controller);
         let qs = Rc::clone(&query_state);
         ui.on_delete_selected_entry(move || {
-            if let Some(entry_uuid) = qs.borrow().selected {
+            let Some(ui) = weak.upgrade() else { return };
+            let entry_uuid = {
+                let mut st = qs.borrow_mut();
+                let uuid = active_entry_uuid(&ui, &st);
+                if uuid.is_some() {
+                    st.selected = None;
+                }
+                uuid
+            };
+            if let Some(entry_uuid) = entry_uuid {
                 ctrl.submit(AppCommand::DeleteEntry {
                     entry_uuid,
                     permanent: false,
@@ -751,10 +903,12 @@ pub fn wire_callbacks(ui: &AppWindow, controller: &Arc<AppController>) {
 
     // S2: Remove attachment
     {
+        let weak = ui.as_weak();
         let ctrl = Arc::clone(controller);
         let qs = Rc::clone(&query_state);
         ui.on_remove_attachment(move |name| {
-            if let Some(entry_uuid) = qs.borrow().selected {
+            let Some(ui) = weak.upgrade() else { return };
+            if let Some(entry_uuid) = active_entry_uuid(&ui, &qs.borrow()) {
                 ctrl.submit(AppCommand::RemoveAttachment {
                     entry_uuid,
                     name: name.to_string(),
@@ -765,11 +919,13 @@ pub fn wire_callbacks(ui: &AppWindow, controller: &Arc<AppController>) {
 
     // S2: Restore history snapshot
     {
+        let weak = ui.as_weak();
         let ctrl = Arc::clone(controller);
         let qs = Rc::clone(&query_state);
         ui.on_restore_history(move |idx| {
+            let Some(ui) = weak.upgrade() else { return };
             if let (Some(entry_uuid), Ok(history_index)) =
-                (qs.borrow().selected, usize::try_from(idx))
+                (active_entry_uuid(&ui, &qs.borrow()), usize::try_from(idx))
             {
                 ctrl.submit(AppCommand::RestoreEntryHistory {
                     entry_uuid,
@@ -779,40 +935,66 @@ pub fn wire_callbacks(ui: &AppWindow, controller: &Arc<AppController>) {
         });
     }
 
-    // S2: Generator modal
+    // S2: Native Generator dialog window
     {
         let weak = ui.as_weak();
         let ctrl = Arc::clone(controller);
+        let dialogs = Rc::clone(dialogs);
         ui.on_open_generator(move || {
-            if let Some(ui) = weak.upgrade() {
-                ui.set_generator_visible(true);
-                if ui.get_generator_passphrase() {
+            let Some(ui) = weak.upgrade() else { return };
+            let mut slot = dialogs.generator.borrow_mut();
+            if slot.is_none() {
+                let Ok(dlg) = GeneratorDialog::new() else {
+                    return;
+                };
+                {
+                    let ctrl_regen = Arc::clone(&ctrl);
+                    dlg.on_regenerate_secret(move |passphrase| {
+                        if passphrase {
+                            ctrl_regen.submit(AppCommand::GeneratePassphrase(
+                                PassphraseConfig::default(),
+                            ));
+                        } else {
+                            ctrl_regen
+                                .submit(AppCommand::GeneratePassword(PasswordConfig::default()));
+                        }
+                    });
+                }
+                {
+                    let main_weak = ui.as_weak();
+                    let dlg_weak = dlg.as_weak();
+                    dlg.on_apply_generated_secret(move || {
+                        if let (Some(main_ui), Some(dlg)) =
+                            (main_weak.upgrade(), dlg_weak.upgrade())
+                        {
+                            let generated = dlg.get_generator_output();
+                            if !generated.is_empty() {
+                                main_ui.set_editor_password(generated);
+                            }
+                            let _ = dlg.hide();
+                        }
+                    });
+                }
+                {
+                    let dlg_weak = dlg.as_weak();
+                    dlg.on_close_generator(move || {
+                        if let Some(dlg) = dlg_weak.upgrade() {
+                            let _ = dlg.hide();
+                        }
+                    });
+                }
+                dlg.window()
+                    .on_close_requested(|| slint::CloseRequestResponse::HideWindow);
+                *slot = Some(dlg);
+            }
+            if let Some(dialog) = slot.as_ref() {
+                dialog.set_dark(ui.get_dark());
+                let _ = dialog.show();
+                if dialog.get_generator_passphrase() {
                     ctrl.submit(AppCommand::GeneratePassphrase(PassphraseConfig::default()));
                 } else {
                     ctrl.submit(AppCommand::GeneratePassword(PasswordConfig::default()));
                 }
-            }
-        });
-    }
-    {
-        let ctrl = Arc::clone(controller);
-        ui.on_regenerate_secret(move |passphrase| {
-            if passphrase {
-                ctrl.submit(AppCommand::GeneratePassphrase(PassphraseConfig::default()));
-            } else {
-                ctrl.submit(AppCommand::GeneratePassword(PasswordConfig::default()));
-            }
-        });
-    }
-    {
-        let weak = ui.as_weak();
-        ui.on_apply_generated_secret(move || {
-            if let Some(ui) = weak.upgrade() {
-                let generated = ui.get_generator_output();
-                if !generated.is_empty() {
-                    ui.set_editor_password(generated);
-                }
-                ui.set_generator_visible(false);
             }
         });
     }
@@ -873,127 +1055,145 @@ pub fn wire_callbacks(ui: &AppWindow, controller: &Arc<AppController>) {
         });
     }
 
-    // S3: Settings modal open / save / cancel / switch storage / biometrics
+    // S3 + P4: Native Settings dialog window
     {
         let weak = ui.as_weak();
         let ctrl = Arc::clone(controller);
+        let dialogs = Rc::clone(dialogs);
         ui.on_open_settings(move || {
-            if let Some(ui) = weak.upgrade() {
-                ui.set_settings_tab(0);
-                ui.set_settings_show_advanced(false);
-                ui.set_settings_visible(true);
+            let Some(ui) = weak.upgrade() else { return };
+            let mut slot = dialogs.settings.borrow_mut();
+            if slot.is_none() {
+                let Ok(dlg) = SettingsDialog::new() else {
+                    return;
+                };
+                {
+                    let main_weak = ui.as_weak();
+                    dlg.on_dark_toggled(move |dark| {
+                        if let Some(main_ui) = main_weak.upgrade() {
+                            main_ui.set_dark(dark);
+                        }
+                    });
+                }
+                {
+                    let main_weak = ui.as_weak();
+                    let dlg_weak = dlg.as_weak();
+                    let ctrl_save = Arc::clone(&ctrl);
+                    dlg.on_save_settings(move || {
+                        let Some(dlg) = dlg_weak.upgrade() else {
+                            return;
+                        };
+                        let clipboard_clear_seconds = dlg
+                            .get_settings_clipboard_secs()
+                            .as_str()
+                            .trim()
+                            .parse::<u64>()
+                            .unwrap_or(30)
+                            .clamp(5, 300);
+                        let auto_lock_minutes = dlg
+                            .get_settings_idle_mins()
+                            .as_str()
+                            .trim()
+                            .parse::<u64>()
+                            .unwrap_or(15)
+                            .clamp(1, 240);
+                        let dark = dlg.get_dark();
+                        let browser_enabled = dlg.get_settings_browser_enabled();
+                        if let Some(main_ui) = main_weak.upgrade() {
+                            main_ui.set_dark(dark);
+                            main_ui.set_settings_clipboard_secs(
+                                clipboard_clear_seconds.to_string().into(),
+                            );
+                            main_ui.set_settings_idle_mins(auto_lock_minutes.to_string().into());
+                            main_ui.set_settings_browser_enabled(browser_enabled);
+                        }
+                        let cfg = AppConfig {
+                            theme: if dark {
+                                ThemePreference::Dark
+                            } else {
+                                ThemePreference::Light
+                            },
+                            clipboard_clear_seconds,
+                            auto_lock_minutes,
+                            browser_integration_enabled: browser_enabled,
+                            ..AppConfig::default()
+                        };
+                        ctrl_save.submit(AppCommand::SaveSettings(cfg));
+                        let _ = dlg.hide();
+                    });
+                }
+                {
+                    let dlg_weak = dlg.as_weak();
+                    dlg.on_cancel_settings(move || {
+                        if let Some(dlg) = dlg_weak.upgrade() {
+                            dlg.set_settings_show_advanced(false);
+                            let _ = dlg.hide();
+                        }
+                    });
+                }
+                {
+                    let ctrl_sync = Arc::clone(&ctrl);
+                    dlg.on_sync_now(move || {
+                        ctrl_sync.submit(AppCommand::SyncNow {
+                            webdav_secret: SecretString::from(String::new()),
+                        });
+                    });
+                }
+                {
+                    let ctrl_switch = Arc::clone(&ctrl);
+                    dlg.on_switch_storage_local(move |path| {
+                        let trimmed = path.trim();
+                        if !trimmed.is_empty() {
+                            ctrl_switch.submit(AppCommand::ChangeStorageBinding {
+                                destination: StorageDestination::LocalFile(PathBuf::from(trimmed)),
+                                webdav_secret: SecretString::from(String::new()),
+                            });
+                        }
+                    });
+                }
+                {
+                    let dlg_weak = dlg.as_weak();
+                    let ctrl_bio = Arc::clone(&ctrl);
+                    dlg.on_toggle_biometric_enrollment(move || {
+                        if let Some(dlg) = dlg_weak.upgrade() {
+                            if dlg.get_biometric_enrolled() {
+                                ctrl_bio.submit(AppCommand::RevokeBiometric);
+                            } else {
+                                ctrl_bio.submit(AppCommand::CheckBiometricStatus);
+                            }
+                        }
+                    });
+                }
+                {
+                    let dlg_weak = dlg.as_weak();
+                    let installer = manifest_installer.clone();
+                    dlg.on_browser_manifest_action(move |idx| {
+                        if let Some(dlg) = dlg_weak.upgrade() {
+                            browser_ui::spawn_toggle_manifest(&dlg, installer.clone(), idx);
+                        }
+                    });
+                }
+                dlg.window()
+                    .on_close_requested(|| slint::CloseRequestResponse::HideWindow);
+                *slot = Some(dlg);
             }
+            if let Some(dialog) = slot.as_ref() {
+                dialog.set_dark(ui.get_dark());
+                dialog.set_settings_tab(0);
+                dialog.set_settings_show_advanced(false);
+                dialog.set_vault_provider_label(ui.get_vault_provider_label());
+                dialog.set_settings_clipboard_secs(ui.get_settings_clipboard_secs());
+                dialog.set_settings_idle_mins(ui.get_settings_idle_mins());
+                dialog.set_settings_browser_enabled(ui.get_settings_browser_enabled());
+                dialog.set_biometric_available(ui.get_biometric_available());
+                dialog.set_biometric_enrolled(ui.get_biometric_enrolled());
+                dialog.set_biometric_status(ui.get_biometric_status());
+                browser_ui::spawn_inspect_manifests(dialog, manifest_installer.clone());
+                let _ = dialog.show();
+            }
+
             ctrl.submit(AppCommand::LoadSettings);
             ctrl.submit(AppCommand::CheckBiometricStatus);
-        });
-    }
-    {
-        let weak = ui.as_weak();
-        let ctrl = Arc::clone(controller);
-        ui.on_save_settings(move || {
-            if let Some(ui) = weak.upgrade() {
-                let clipboard_clear_seconds = ui
-                    .get_settings_clipboard_secs()
-                    .as_str()
-                    .trim()
-                    .parse::<u64>()
-                    .unwrap_or(30)
-                    .clamp(5, 300);
-                let auto_lock_minutes = ui
-                    .get_settings_idle_mins()
-                    .as_str()
-                    .trim()
-                    .parse::<u64>()
-                    .unwrap_or(15)
-                    .clamp(1, 240);
-                let cfg = AppConfig {
-                    theme: if ui.get_dark() {
-                        ThemePreference::Dark
-                    } else {
-                        ThemePreference::Light
-                    },
-                    clipboard_clear_seconds,
-                    auto_lock_minutes,
-                    browser_integration_enabled: ui.get_settings_browser_enabled(),
-                    ..AppConfig::default()
-                };
-                ctrl.submit(AppCommand::SaveSettings(cfg));
-                ui.set_settings_visible(false);
-            }
-        });
-    }
-    {
-        let weak = ui.as_weak();
-        ui.on_cancel_settings(move || {
-            if let Some(ui) = weak.upgrade() {
-                ui.set_settings_visible(false);
-                ui.set_settings_show_advanced(false);
-            }
-        });
-    }
-    {
-        let ctrl = Arc::clone(controller);
-        ui.on_switch_storage_local(move |path| {
-            let trimmed = path.trim();
-            if !trimmed.is_empty() {
-                ctrl.submit(AppCommand::ChangeStorageBinding {
-                    destination: StorageDestination::LocalFile(PathBuf::from(trimmed)),
-                    webdav_secret: SecretString::from(String::new()),
-                });
-            }
-        });
-    }
-    {
-        let weak = ui.as_weak();
-        let ctrl = Arc::clone(controller);
-        ui.on_toggle_biometric_enrollment(move || {
-            if let Some(ui) = weak.upgrade() {
-                if ui.get_biometric_enrolled() {
-                    ctrl.submit(AppCommand::RevokeBiometric);
-                } else {
-                    ctrl.submit(AppCommand::CheckBiometricStatus);
-                }
-            }
-        });
-    }
-}
-
-/// Wires Phase 4 browser manifest installer and approval modal callbacks on `ui`.
-///
-/// Manifest inspection and installation run on background worker threads so Slint
-/// callbacks never perform filesystem I/O.
-pub fn wire_browser_callbacks(
-    ui: &AppWindow,
-    paths: &AppPaths,
-    approvals: &Rc<RefCell<browser_ui::BrowserApprovalQueue>>,
-) {
-    let installer = browser_ui::manifest_installer_for_paths(paths);
-    browser_ui::spawn_inspect_manifests(ui, installer.clone());
-
-    {
-        let weak = ui.as_weak();
-        ui.on_browser_manifest_action(move |idx| {
-            if let Some(ui) = weak.upgrade() {
-                browser_ui::spawn_toggle_manifest(&ui, installer.clone(), idx);
-            }
-        });
-    }
-    {
-        let weak = ui.as_weak();
-        let queue = Rc::clone(approvals);
-        ui.on_approve_browser_request(move || {
-            if let Some(ui) = weak.upgrade() {
-                queue.borrow_mut().approve_active(&ui);
-            }
-        });
-    }
-    {
-        let weak = ui.as_weak();
-        let queue = Rc::clone(approvals);
-        ui.on_deny_browser_request(move || {
-            if let Some(ui) = weak.upgrade() {
-                queue.borrow_mut().deny_active(&ui);
-            }
         });
     }
 }
@@ -1001,7 +1201,12 @@ pub fn wire_browser_callbacks(
 /// Applies an [`AppEvent`] on the Slint UI thread, enforcing `session_epoch` guards
 /// so late completions from a locked session can never reopen the workspace.
 #[allow(clippy::too_many_lines)]
-pub fn handle_event(ui: &AppWindow, controller: &AppController, event: AppEvent) {
+pub fn handle_event(
+    ui: &AppWindow,
+    controller: &AppController,
+    dialogs: &DialogWindows,
+    event: AppEvent,
+) {
     match event {
         AppEvent::StartupLoaded { result, .. } => {
             ui.set_busy(false);
@@ -1027,6 +1232,7 @@ pub fn handle_event(ui: &AppWindow, controller: &AppController, event: AppEvent)
             apply_workspace_page(ui, &page);
         }
         AppEvent::VaultLocked { result, .. } => {
+            dialogs.hide_all();
             clear_workspace_secrets(ui);
             ui.set_screen("startup".into());
             match result {
@@ -1058,10 +1264,12 @@ pub fn handle_event(ui: &AppWindow, controller: &AppController, event: AppEvent)
         }
         AppEvent::SecretGenerated { result, .. } => match result {
             Ok(generated) => {
-                ui.set_generator_output(generated.secret.expose_secret().into());
-                ui.set_generator_entropy(
-                    format!("{:.0} bits entropy", generated.entropy_bits).into(),
-                );
+                if let Some(gen_dlg) = dialogs.generator.borrow().as_ref() {
+                    gen_dlg.set_generator_output(generated.secret.expose_secret().into());
+                    gen_dlg.set_generator_entropy(
+                        format!("{:.0} bits entropy", generated.entropy_bits).into(),
+                    );
+                }
             }
             Err(error) => ui.set_error(error.into()),
         },
@@ -1098,7 +1306,10 @@ pub fn handle_event(ui: &AppWindow, controller: &AppController, event: AppEvent)
             }
             match result {
                 Ok((label, notice, page)) => {
-                    ui.set_vault_provider_label(label.into());
+                    ui.set_vault_provider_label(label.clone().into());
+                    if let Some(settings) = dialogs.settings.borrow().as_ref() {
+                        settings.set_vault_provider_label(label.into());
+                    }
                     ui.set_notice(notice.into());
                     apply_workspace_page(ui, &page);
                 }
@@ -1128,10 +1339,19 @@ pub fn handle_event(ui: &AppWindow, controller: &AppController, event: AppEvent)
         AppEvent::SettingsLoaded { result, .. } | AppEvent::SettingsSaved { result, .. } => {
             match result {
                 Ok(cfg) => {
-                    ui.set_dark(cfg.theme == ThemePreference::Dark);
+                    let dark = cfg.theme == ThemePreference::Dark;
+                    ui.set_dark(dark);
                     ui.set_settings_clipboard_secs(cfg.clipboard_clear_seconds.to_string().into());
                     ui.set_settings_idle_mins(cfg.auto_lock_minutes.to_string().into());
                     ui.set_settings_browser_enabled(cfg.browser_integration_enabled);
+                    if let Some(settings) = dialogs.settings.borrow().as_ref() {
+                        settings.set_dark(dark);
+                        settings.set_settings_clipboard_secs(
+                            cfg.clipboard_clear_seconds.to_string().into(),
+                        );
+                        settings.set_settings_idle_mins(cfg.auto_lock_minutes.to_string().into());
+                        settings.set_settings_browser_enabled(cfg.browser_integration_enabled);
+                    }
                 }
                 Err(error) => ui.set_error(error.into()),
             }
@@ -1144,9 +1364,19 @@ pub fn handle_event(ui: &AppWindow, controller: &AppController, event: AppEvent)
                 Ok(status) => {
                     ui.set_biometric_available(status.available);
                     ui.set_biometric_enrolled(status.enrolled);
-                    ui.set_biometric_status(status.detail.into());
+                    ui.set_biometric_status(status.detail.clone().into());
+                    if let Some(settings) = dialogs.settings.borrow().as_ref() {
+                        settings.set_biometric_available(status.available);
+                        settings.set_biometric_enrolled(status.enrolled);
+                        settings.set_biometric_status(status.detail.into());
+                    }
                 }
-                Err(error) => ui.set_biometric_status(error.into()),
+                Err(error) => {
+                    ui.set_biometric_status(error.clone().into());
+                    if let Some(settings) = dialogs.settings.borrow().as_ref() {
+                        settings.set_biometric_status(error.into());
+                    }
+                }
             }
         }
     }
