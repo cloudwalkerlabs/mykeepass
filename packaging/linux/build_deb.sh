@@ -29,8 +29,8 @@ packaging=$(cd "$(dirname "$0")" && pwd)
 assets=$packaging/../../assets
 arch=$(dpkg --print-architecture)
 
-# The Native Messaging proxy must stay lightweight and never link iced.
-if LC_ALL=C grep -aq iced_winit "$proxy"; then
+# The Native Messaging proxy must stay lightweight and never link Slint.
+if LC_ALL=C grep -aq i_slint_backend_winit "$proxy"; then
   echo "build_deb.sh: $proxy has the UI in it; build it with cargo build -p mykeepass-proxy alone" >&2
   exit 1
 fi
@@ -73,7 +73,7 @@ depends=$(
   exit 1
 }
 test -n "$depends"
-# Runtime dlopen dependencies for Iced (tiny-skia + winit Wayland/X11).
+# Runtime dlopen dependencies for Slint (winit software renderer, Wayland/X11).
 # Draws in software, so no GPU driver is required.
 depends="$depends, libxcb1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxrandr2, fontconfig, fonts-dejavu-core | fonts-freefont-ttf | fonts-liberation"
 recommends="xdg-desktop-portal"

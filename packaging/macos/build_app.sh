@@ -40,8 +40,8 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 apps=
 proxies=
 for dir in "$@"; do
-  # The Native Messaging proxy must stay lightweight and never link iced.
-  if LC_ALL=C grep -aq iced_winit "$dir/mykeepass-proxy"; then
+  # The Native Messaging proxy must stay lightweight and never link Slint.
+  if LC_ALL=C grep -aq i_slint_backend_winit "$dir/mykeepass-proxy"; then
     echo "build_app.sh: $dir/mykeepass-proxy has the UI in it; build it with cargo build -p mykeepass-proxy alone" >&2
     exit 1
   fi
