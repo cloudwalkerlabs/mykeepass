@@ -153,6 +153,7 @@ impl BrowserIpcServer {
         }
 
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+        #[cfg(unix)]
         let path_for_cleanup = socket_path.clone();
 
         let task = tokio::spawn(async move {
