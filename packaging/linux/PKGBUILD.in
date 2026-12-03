@@ -11,11 +11,11 @@ pkgdesc='Pure-Rust KeePass password manager with WebDAV sync and browser passkey
 arch=(x86_64 aarch64)
 url='https://github.com/cloudwalkerlabs/mykeepass'
 license=(MIT)
-# The .deb's Depends under Arch's names: glibc and libgcc from the ELF files,
-# and the libraries Iced/winit load at runtime. Draws in software, so no GPU
-# driver is required.
+# The .deb's Depends under Arch's names: glibc, libgcc and dbus from the ELF
+# files, and the libraries Slint/winit load at runtime. Draws in software, so
+# no GPU driver is required.
 depends=(
-  glibc gcc-libs hicolor-icon-theme fontconfig ttf-font
+  glibc gcc-libs dbus hicolor-icon-theme fontconfig ttf-font
   libxcb libxkbcommon libxkbcommon-x11 wayland libx11 libxcursor libxi libxrandr
 )
 optdepends=(

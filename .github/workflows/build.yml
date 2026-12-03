@@ -305,7 +305,8 @@ jobs:
         run: |
           apt-get update
           apt-get install -y --no-install-recommends \
-            ca-certificates curl git gcc libc6-dev pkg-config dpkg-dev
+            ca-certificates curl git gcc libc6-dev pkg-config dpkg-dev \
+            libxkbcommon-dev libwayland-dev libdbus-1-dev libfontconfig1-dev
           git config --global --add safe.directory '*'
       - uses: actions/checkout@v7
         with:
