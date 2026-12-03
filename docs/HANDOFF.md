@@ -288,6 +288,7 @@ implemented, the next milestones are:
    mutations, and clipboard clear; native tray/window and accessibility checks
    per OS).
 2. **[Phase 5 — Full Release Verification & v0.1.0 Launch](PLAN.md#phase-5--full-release-verification--v010-launch)**:
+   follow the [pre-release security hardening plan](HARDENING.md) before tagging,
    run full `build.yml` packaging verification (macOS universal DMG + Homebrew
    Cask, Windows NSIS, Debian 12/13 `.deb` + APT repo, Arch `PKGBUILD`),
    security audit (`cargo-audit`, `cargo-geiger`, zeroization review, real

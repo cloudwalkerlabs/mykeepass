@@ -1,0 +1,49 @@
+# Pre-release security hardening
+
+Scope covers the desktop app, portable vault and sync code, browser bridge, and release pipeline. The plan is based on a source review of `fix/windows-browser-ipc-ci` at `2b41783`. Findings below describe code and coverage observed during planning. Runtime behavior and platform-specific protections still need verification.
+
+Protect decrypted vault contents, passkey private keys, WebDAV credentials, and the integrity and recoverability of saved vaults. Treat browser traffic, imported files, and remote responses as untrusted inputs. Test the local IPC boundary against other OS users and treat same-user clients as callers that still need protocol authorization and approval. A compromised OS or an attacker who can inspect the unlocked process is outside this plan’s protection model.
+
+## P0 · Release blockers, in implementation order
+
+### 1. Revoke sessions on lock, quit, and browser disable
+
+The IPC listener enforces a 4 MiB frame limit. Accepted connections run in detached tasks beyond listener shutdown. Unix socket permission setup logs a warning on failure and continues. The controller already advances the session epoch on lock. The parity checklist still records gaps around admitted saves, mutations, and clipboard cleanup. [IPC listener](../crates/mykeepass-browser/src/ipc.rs) · [Controller](../crates/mykeepass-app-model/src/controller.rs) · [Slint parity](SLINT_PARITY.md)
+
+- Track and cancel accepted connections on disable and quit. Bind each authorized vault operation and approval to its vault session, checking again at the point of secret delivery or mutation admission. Bound concurrent connections and pending approvals, and apply deadlines to incomplete frames while preserving normal extension reconnects.
+- Verify restrictive socket parent permissions and a Windows named-pipe access policy that matches the intended user boundary. Fail startup if the endpoint cannot be secured. Verify that stale endpoint cleanup cannot remove an active instance’s endpoint.
+- Use one lifecycle barrier for manual and idle lock, window close when configured to quit, app quit, and tray quit. Revoke disclosure promptly, order admitted writes before vault teardown, surface save errors with recovery or retry, and surface clipboard cleanup errors before exit. Check that clearing the clipboard still preserves external content.
+- **Gate** — A connected client loses access on disable, after locking and reopening, and on vault switch. Pending approvals cannot authorize a later session. Admission, save, and clipboard races have deterministic tests with injected workers. Test actual endpoint access and quit entry points on Linux, macOS, and Windows.
+
+### 2. Bound work on imported and remote data
+
+The KDBX codec accepts a memory request up to 4 GiB for Argon2 and executes the declared AES-KDF round count. Vault and legacy attachment decompression read into growing buffers. WebDAV buffers GET and PROPFIND bodies. Worker offloading protects the UI thread and still leaves process resources exposed to these inputs. [KDF](../crates/mykeepass-kdbx/src/crypto.rs) · [Vault codec](../crates/mykeepass-kdbx/src/lib.rs) · [XML codec](../crates/mykeepass-kdbx/src/xml.rs) · [WebDAV client](../crates/mykeepass-sync-webdav/src/client.rs)
+
+- Define explicit limits for file and response bytes, aggregate decompressed output and attachments, XML nesting and sizes, and KDF memory and work. Set values from KeePassXC fixtures, representative large vaults, and the supported desktop resource budget. Give oversized inputs a recoverable error and decide during implementation whether unusually expensive local vaults need an explicit opt-in.
+- Enforce limits before allocation or derivation and while reading or decompressing. Apply them consistently to local files, managed recovery, and WebDAV. Bound concurrent expensive jobs. Check write-side compatibility so the app cannot silently save a vault that its own normal reopen path will reject.
+- **Gate** — Boundary tests cover KDBX 3.1, 4.0, and 4.1, combined expansion budgets, excessive KDF declarations, and streamed responses without a declared length. Rejected inputs preserve the last usable copy. Existing fixtures and large supported vaults pass lossless round-trip and responsiveness checks.
+
+### 3. Secure WebDAV transport defaults
+
+Certificate verification is enabled by default. The client also permits HTTP, has an invalid-certificate option, and follows redirects up to five hops. The client’s debug representation includes the configured URL. [WebDAV client](../crates/mykeepass-sync-webdav/src/client.rs) · [Provider setup](../crates/mykeepass-app-model/src/provider.rs)
+
+- Require verified HTTPS for credentialed production sync and preserve custom-root support for self-hosted servers. Define an explicit policy for redirects and WebDAV writes that rejects downgrades and cross-origin destinations. Handle existing insecure profiles with a visible configuration error and a way to repair the connection while retaining offline access. Keep loopback HTTP available for isolated tests.
+- Reject URL-embedded credentials. Review diagnostics and user-visible errors for authorization headers, passwords, token-bearing URLs and response bodies. Sanitize request errors before they reach logs or UI.
+- **Gate** — Ephemeral loopback tests verify custom roots, invalid certificates, downgrade and cross-origin rejection, credential redaction, and conditional writes for both upload strategies. Exercise self-hosted compatibility with disposable accounts and vaults during manual release qualification.
+
+## P1 · Complete before the release candidate
+
+### 4. Verify passkey authorization and secret handling
+
+- Review origin canonicalization, RP ID and public-suffix rules, user verification flags, request replay handling, and approval binding against WebAuthn requirements and the supported KeePassXC-Browser protocol. The current RP ID suffix branch checks for a dot and a host suffix match. Include valid subdomains, IDNs, loopback, and imported passkeys in the compatibility matrix. [WebAuthn validation](../crates/mykeepass-passkey/src/webauthn.rs) · [Browser protocol](../crates/mykeepass-browser/src/protocol.rs)
+- Trace secret ownership through browser responses, Slint edit/reveal fields, clipboard, keychain, and tracing. Minimize plaintext copies and clear UI-held secrets when the relevant dialog or vault session ends. Preserve private-key exclusion from search, previews, clipboard and exports of individual fields, including imported fields marked plain. Document Slint and OS buffer assumptions and the behavior of encrypted vault exports. [Secret handling policy](DEPENDENCY_SECURITY.md#3-secret-memory-hygiene)
+- **Gate** — Disposable extension sessions verify registration, assertion and approval denial. Controller and view tests cover stale delivery after lock, and representative diagnostics contain no canary credentials or private keys. Any confirmed authorization or disclosure flaw becomes a P0 item.
+
+### 5. Verify storage recovery and release artifacts
+
+- Extend the existing shared storage conformance tests to cover interrupted replacement, failed sync acknowledgement, corrupt newer remote state, and restart from the last usable encrypted copy. Preserve pending local changes and document the existing advisory coordination limit for external local-file writers. [Managed storage ADR](adr/0009-private-working-copy-and-unified-storage-sync.md)
+- Run the dependency, handwritten-unsafe, renderer, tier and licensing gates. Review new advisory results against policy. Review release action pins, job permissions and signing credential scope. Verify the signing and checksum chain starting from packages produced in CI, and exercise isolated install, upgrade, and uninstall for the supported packages. Add a security disclosure contact through the project’s chosen reporting channel. [CI](../.github/workflows/ci.yml) · [Release workflow](../.github/workflows/build.yml)
+
+## Release decision
+
+Land the three P0 items as separate changes with targeted tests and review. Record the P1 findings, residual risks, and Linux, macOS, and Windows qualification results before tagging. Run the full handoff checklist, including the workspace test suite under an isolated display and D-Bus session. Use fresh app data, synthetic vaults and credentials, test-only Native Messaging manifest directories, and ephemeral loopback services in automated verification. Preserve pure-Rust Portable Core boundaries, the generated-only Slint exception, lossless KDBX 4 handling, and the UI worker model throughout. [Handoff checklist](HANDOFF.md#done-means-checklist)
