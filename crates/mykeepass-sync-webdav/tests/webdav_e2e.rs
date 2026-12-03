@@ -988,6 +988,74 @@ async fn e2e_https_custom_root_ca_pinning() -> Result<(), Box<dyn std::error::Er
     Ok(())
 }
 
+#[test]
+fn webdav_config_rejects_insecure_endpoints_and_redacts_credentials() {
+    let config = WebDavConfig::new("https://alice:canary@example.org/?token=canary");
+    assert!(!format!("{config:?}").contains("canary"));
+    assert!(matches!(
+        WebDavClient::new(config),
+        Err(SyncError::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        WebDavClient::new(WebDavConfig::new("http://example.org/dav/")),
+        Err(SyncError::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        WebDavClient::new(
+            WebDavConfig::new("https://example.org/dav/").with_accept_invalid_certs(true)
+        ),
+        Err(SyncError::InvalidConfig(_))
+    ));
+}
+
+#[tokio::test]
+async fn webdav_rejects_redirects_and_oversized_chunked_metadata()
+-> Result<(), Box<dyn std::error::Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let client = WebDavClient::new(WebDavConfig::new(format!("http://{addr}/")))?;
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await?;
+        let mut buf = [0; 4096];
+        loop {
+            let received = stream.read(&mut buf).await?;
+            if received == 0 || buf[..received].contains(&b'\n') {
+                break;
+            }
+        }
+        stream.write_all(
+            b"HTTP/1.1 307 Temporary Redirect\r\nLocation: https://other.invalid/canary\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        ).await?;
+        drop(stream);
+        let (mut stream, _) = listener.accept().await?;
+        let mut request = Vec::new();
+        while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+            let size = stream.read(&mut buf).await?;
+            if size == 0 {
+                return Ok::<_, std::io::Error>(());
+            }
+            request.extend_from_slice(&buf[..size]);
+        }
+        stream.write_all(
+            b"HTTP/1.1 207 Multi-Status\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+        ).await?;
+        let chunk = vec![b'x'; 1024 * 1024];
+        stream.write_all(b"100000\r\n").await?;
+        stream.write_all(&chunk).await?;
+        stream.write_all(b"\r\n1\r\nx\r\n0\r\n\r\n").await?;
+        Ok(())
+    });
+
+    let redirected = client.download("vault.kdbx").await;
+    assert!(matches!(redirected, Err(SyncError::InvalidConfig(_))));
+    assert!(!format!("{redirected:?}").contains("canary"));
+    assert!(
+        matches!(client.stat("vault.kdbx").await, Err(SyncError::Protocol(error)) if error.contains("exceeds"))
+    );
+    server.await??;
+    Ok(())
+}
+
 /// The exact same merge, durability, and conditional-publication cases run
 /// against ordinary local storage and the real loopback WebDAV adapter.
 #[allow(clippy::too_many_lines)]
@@ -1169,6 +1237,80 @@ async fn storage_provider_conformance(
     );
     assert_eq!(std::fs::read(private)?, bytes);
     assert_eq!(provider.download(target).await?.bytes, b"corrupt storage");
+    let mut restarted = VaultService::new();
+    restarted.open_file(private, MasterCredentials::from_password("conformance"))?;
+    assert!(restarted.database()?.find_entry(offline_id).is_some());
+    Ok(())
+}
+
+async fn acknowledgement_retry(
+    provider: &dyn RemoteStorage,
+    target: &str,
+    root: &std::path::Path,
+    binding: mykeepass_core::managed::StorageBinding,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use mykeepass_core::managed::ManagedVaultStore;
+    use mykeepass_sync::managed::ManagedSync;
+
+    let store = ManagedVaultStore::open(root.to_path_buf())?;
+    let record = store.allocate("Acknowledgement".into(), binding)?;
+    let private = store.working_path(&record.id)?;
+    let mut vault = VaultService::new();
+    vault.create_with_config(
+        "Acknowledgement",
+        DatabaseConfig::fast_test_v4_1(),
+        MasterCredentials::from_password("test"),
+    );
+    vault.save_as(private.clone())?;
+    store.save(&record)?;
+    let vault = Arc::new(Mutex::new(vault));
+    let registration = private.with_file_name("vault.json");
+    let saved_registration = private.with_file_name("vault.json.backup");
+    std::fs::rename(&registration, &saved_registration)?;
+    std::fs::create_dir(&registration)?;
+    let mut state = SyncSessionState::default();
+    let sync = ManagedSync {
+        store: store.clone(),
+        record: record.clone(),
+    };
+    assert!(
+        sync.reconcile(
+            &vault,
+            provider,
+            target,
+            &mut state,
+            None,
+            SyncCycleOptions::default()
+        )
+        .await
+        .is_err()
+    );
+    assert!(state.pending_upload);
+    assert!(
+        provider.stat(target).await?.is_some(),
+        "publication precedes acknowledgement"
+    );
+    std::fs::remove_dir(&registration)?;
+    std::fs::rename(saved_registration, registration)?;
+    assert!(store.pending(&record)?);
+
+    let mut reopened = VaultService::new();
+    reopened.open_file(&private, MasterCredentials::from_password("test"))?;
+    let vault = Arc::new(Mutex::new(reopened));
+    let mut restarted = SyncSessionState::default();
+    sync.reconcile(
+        &vault,
+        provider,
+        target,
+        &mut restarted,
+        None,
+        SyncCycleOptions::default(),
+    )
+    .await?;
+    assert!(!restarted.pending_upload);
+    let saved_record = store.list()?.pop().ok_or("missing acknowledgement")?;
+    assert!(!saved_record.initial_publication);
+    assert!(!store.pending(&saved_record)?);
     Ok(())
 }
 
@@ -1184,6 +1326,14 @@ async fn local_and_webdav_share_storage_provider_conformance()
         &directory.join("private-local.kdbx"),
     ))
     .await?;
+    let local_ack = directory.join("local-ack.kdbx");
+    acknowledgement_retry(
+        &local,
+        &local_ack.display().to_string(),
+        &directory.join("local-registry"),
+        mykeepass_core::managed::StorageBinding::LocalFile(local_ack.clone()),
+    )
+    .await?;
     let server = TestDavServer::start(ServerAuth::None).await?;
     let webdav = WebDavClient::new(WebDavConfig::new(server.base_url()))?;
     Box::pin(storage_provider_conformance(
@@ -1191,6 +1341,18 @@ async fn local_and_webdav_share_storage_provider_conformance()
         "conformance.kdbx",
         &directory.join("private-webdav.kdbx"),
     ))
+    .await?;
+    acknowledgement_retry(
+        &webdav,
+        "webdav-ack.kdbx",
+        &directory.join("webdav-registry"),
+        mykeepass_core::managed::StorageBinding::WebDav {
+            base_url: server.base_url(),
+            resource: "webdav-ack.kdbx".into(),
+            options: std::collections::BTreeMap::new(),
+            credential_key: String::new(),
+        },
+    )
     .await?;
     std::fs::remove_dir_all(directory)?;
     Ok(())

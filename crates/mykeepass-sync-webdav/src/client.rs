@@ -16,7 +16,6 @@ use rand::RngCore;
 use reqwest::{Certificate, Client};
 use secrecy::ExposeSecret;
 use tokio::sync::Mutex;
-use tracing::debug;
 use url::Url;
 
 use crate::auth::{DigestChallenge, WebDavAuth};
@@ -25,6 +24,7 @@ use crate::propfind::{PROPFIND_STAT_BODY, parse_http_date, parse_propfind_stat};
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_USER_AGENT: &str = concat!("MyKeePass/", env!("CARGO_PKG_VERSION"));
+const MAX_PROPFIND_BYTES: usize = 1024 * 1024;
 
 /// Strategy used by [`WebDavClient::upload_atomic`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -37,7 +37,7 @@ pub enum UploadStrategy {
 }
 
 /// Configuration for [`WebDavClient`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct WebDavConfig {
     /// Base URL of the WebDAV collection or target `.kdbx` resource (`https://` or `http://`).
     pub base_url: String,
@@ -58,6 +58,14 @@ pub struct WebDavConfig {
     pub request_timeout: Duration,
     /// Custom `User-Agent` header value.
     pub user_agent: String,
+}
+
+impl std::fmt::Debug for WebDavConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WebDavConfig")
+            .field("upload_strategy", &self.upload_strategy)
+            .finish_non_exhaustive()
+    }
 }
 
 impl WebDavConfig {
@@ -125,8 +133,6 @@ pub struct WebDavClient {
 impl std::fmt::Debug for WebDavClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WebDavClient")
-            .field("base_url", &self.base_url.as_str())
-            .field("auth", &self.auth)
             .field("upload_strategy", &self.upload_strategy)
             .finish_non_exhaustive()
     }
@@ -146,6 +152,36 @@ impl WebDavClient {
                 "WebDAV URL must start with https:// or http://".into(),
             ));
         }
+        if !base_url.username().is_empty()
+            || base_url.password().is_some()
+            || base_url.query().is_some()
+            || base_url.fragment().is_some()
+        {
+            return Err(SyncError::InvalidConfig(
+                "use a WebDAV endpoint URL without credentials, query or fragment. Enter credentials in the credential fields"
+                    .into(),
+            ));
+        }
+        let loopback_http = base_url.scheme() == "http";
+        if loopback_http
+            && !matches!(
+                base_url.host(),
+                Some(url::Host::Ipv4(ip)) if ip.is_loopback()
+            )
+            && !matches!(
+                base_url.host(),
+                Some(url::Host::Ipv6(ip)) if ip.is_loopback()
+            )
+        {
+            return Err(SyncError::InvalidConfig(
+                "WebDAV requires HTTPS outside loopback".into(),
+            ));
+        }
+        if config.accept_invalid_certs {
+            return Err(SyncError::InvalidConfig(
+                "WebDAV requires certificate verification. Disable the legacy insecure setting and configure a trusted certificate or custom root CA".into(),
+            ));
+        }
         if config.pin_custom_root_cas_only && config.custom_root_cas_pem.is_empty() {
             return Err(SyncError::InvalidConfig(
                 "pin_custom_root_cas_only requires at least one custom root CA certificate".into(),
@@ -156,14 +192,14 @@ impl WebDavClient {
             .connect_timeout(config.connect_timeout)
             .timeout(config.request_timeout)
             .user_agent(config.user_agent)
-            .redirect(reqwest::redirect::Policy::limited(5));
+            .redirect(reqwest::redirect::Policy::none());
+
+        if loopback_http {
+            builder = builder.no_proxy();
+        }
 
         if config.pin_custom_root_cas_only {
             builder = builder.tls_built_in_root_certs(false);
-        }
-
-        if config.accept_invalid_certs {
-            builder = builder.danger_accept_invalid_certs(true);
         }
 
         for pem in &config.custom_root_cas_pem {
@@ -180,9 +216,12 @@ impl WebDavClient {
             }
         }
 
-        let http = builder
-            .build()
-            .map_err(|e| SyncError::Transport(format!("failed to initialize HTTP client: {e}")))?;
+        let http = builder.build().map_err(|e| {
+            SyncError::Transport(format!(
+                "failed to initialize HTTP client: {}",
+                e.without_url()
+            ))
+        })?;
 
         Ok(Self {
             base_url,
@@ -330,17 +369,24 @@ impl WebDavClient {
         let mut req = self.http.request(method.clone(), url.clone());
         req = req.headers(extra_headers.clone());
         if let Some(auth) = auth_header {
-            let val = HeaderValue::from_str(auth).map_err(|_| {
+            let mut val = HeaderValue::from_str(auth).map_err(|_| {
                 SyncError::InvalidConfig("invalid Authorization header value".into())
             })?;
+            val.set_sensitive(true);
             req = req.header(AUTHORIZATION, val);
         }
         if let Some(payload) = body {
             req = req.body(payload.to_vec());
         }
-        req.send()
-            .await
-            .map_err(|e| SyncError::Transport(format!("HTTP request failed: {e}")))
+        let response = req.send().await.map_err(|e| {
+            SyncError::Transport(format!("HTTP request failed: {}", e.without_url()))
+        })?;
+        if response.status().is_redirection() {
+            return Err(SyncError::InvalidConfig(
+                "WebDAV endpoint redirected the request. Configure the final endpoint URL".into(),
+            ));
+        }
+        Ok(response)
     }
 
     async fn head_stat(&self, url: &Url) -> Result<Option<RemoteMetadata>, SyncError> {
@@ -571,11 +617,8 @@ impl RemoteStorage for WebDavClient {
         let status = resp.status();
         match status {
             StatusCode::MULTI_STATUS => {
-                let body = resp.bytes().await.map_err(|e| {
-                    SyncError::Transport(format!("failed to read PROPFIND body: {e}"))
-                })?;
+                let body = read_bounded_body(resp, MAX_PROPFIND_BYTES).await?;
                 let meta = parse_propfind_stat(&body)?;
-                debug!(path = path, etag = ?meta.etag, "PROPFIND stat succeeded");
                 Ok(Some(meta))
             }
             StatusCode::OK => Ok(Some(metadata_from_headers(resp.headers()))),
@@ -595,17 +638,13 @@ impl RemoteStorage for WebDavClient {
         match status {
             StatusCode::OK => {
                 let mut metadata = metadata_from_headers(resp.headers());
-                let bytes = resp
-                    .bytes()
-                    .await
-                    .map_err(|e| SyncError::Transport(format!("failed to read GET body: {e}")))?
-                    .to_vec();
+                let bytes = read_bounded_body(resp, mykeepass_kdbx::MAX_VAULT_BYTES).await?;
                 if metadata.content_length.is_none() {
                     metadata.content_length = u64::try_from(bytes.len()).ok();
                 }
                 Ok(RemoteBlob { bytes, metadata })
             }
-            StatusCode::NOT_FOUND => Err(SyncError::NotFound(path.to_owned())),
+            StatusCode::NOT_FOUND => Err(SyncError::NotFound("GET returned HTTP 404".into())),
             other => Err(map_error_status(other, "GET")),
         }
     }
@@ -616,6 +655,11 @@ impl RemoteStorage for WebDavClient {
         bytes: Vec<u8>,
         condition: UploadCondition,
     ) -> Result<RemoteMetadata, SyncError> {
+        if bytes.len() > mykeepass_kdbx::MAX_VAULT_BYTES {
+            return Err(SyncError::Kdbx(mykeepass_kdbx::KdbxError::ResourceLimit(
+                "vault file",
+            )));
+        }
         let url = self.resolve_url(path)?;
         match self.upload_strategy {
             UploadStrategy::DirectPut => {
@@ -627,6 +671,32 @@ impl RemoteStorage for WebDavClient {
             }
         }
     }
+}
+
+async fn read_bounded_body(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Result<Vec<u8>, SyncError> {
+    let oversized = || SyncError::Protocol(format!("WebDAV response exceeds {limit} bytes"));
+    if response
+        .content_length()
+        .is_some_and(|size| size > limit as u64)
+    {
+        return Err(oversized());
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|error| {
+        SyncError::Transport(format!(
+            "failed to read WebDAV response: {}",
+            error.without_url()
+        ))
+    })? {
+        if chunk.len() > limit - bytes.len() {
+            return Err(oversized());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
 fn apply_condition_headers(

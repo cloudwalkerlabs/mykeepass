@@ -173,7 +173,7 @@ impl std::fmt::Display for WebDavUploadMode {
 ///
 /// Passwords and bearer tokens are stored exclusively in [`mykeepass_core::SecretStore`]
 /// under `credential_key`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WebDavSyncSettings {
     /// Whether automatic background WebDAV sync is enabled.
@@ -192,12 +192,22 @@ pub struct WebDavSyncSettings {
     pub custom_ca_path: Option<PathBuf>,
     /// Trust ONLY the configured custom root CA certificate.
     pub pin_custom_ca_only: bool,
-    /// Trust self-signed or otherwise unverified HTTPS certificates.
+    /// Legacy persisted option. When set, the connection requires repair.
     pub accept_invalid_certs: bool,
     /// Periodic background polling interval in seconds (default 300s = 5m).
     pub poll_interval_secs: u64,
     /// Logical key inside [`mykeepass_core::SecretStore`] holding the WebDAV password/token.
     pub credential_key: String,
+}
+
+impl std::fmt::Debug for WebDavSyncSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WebDavSyncSettings")
+            .field("enabled", &self.enabled)
+            .field("auth_kind", &self.auth_kind)
+            .field("upload_strategy", &self.upload_strategy)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for WebDavSyncSettings {

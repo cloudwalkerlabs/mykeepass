@@ -115,10 +115,10 @@ pub fn parse_propfind_stat(xml: &[u8]) -> Result<RemoteMetadata, SyncError> {
                 }
             }
             Ok(Event::Eof) => break,
-            Err(err) => {
-                return Err(SyncError::Protocol(format!(
-                    "failed to parse WebDAV PROPFIND XML: {err}"
-                )));
+            Err(_) => {
+                return Err(SyncError::Protocol(
+                    "failed to parse WebDAV PROPFIND XML".into(),
+                ));
             }
             _ => {}
         }

@@ -29,6 +29,8 @@ The KDBX codec accepts a memory request up to 4 GiB for Argon2 and executes the 
 
 ### 3. Secure WebDAV transport defaults
 
+**Implemented.** Production endpoints require verified HTTPS. The client rejects redirects, URL credentials, queries, and fragments. Plain HTTP remains available for literal loopback addresses with proxies disabled. Existing insecure profiles require connection repair and can still unlock from their private copy. The desktop form accepts a PEM root certificate for self-hosted servers. Client diagnostics omit credentials and endpoint URLs. Nextcloud and Synology qualification requires disposable accounts on those services.
+
 Certificate verification is enabled by default. The client also permits HTTP, has an invalid-certificate option, and follows redirects up to five hops. The client’s debug representation includes the configured URL. [WebDAV client](../crates/mykeepass-sync-webdav/src/client.rs) · [Provider setup](../crates/mykeepass-app-model/src/provider.rs)
 
 - Require verified HTTPS for credentialed production sync and preserve custom-root support for self-hosted servers. Define an explicit policy for redirects and WebDAV writes that rejects downgrades and cross-origin destinations. Handle existing insecure profiles with a visible configuration error and a way to repair the connection while retaining offline access. Keep loopback HTTP available for isolated tests.
