@@ -1112,9 +1112,13 @@ async fn storage_provider_conformance(
     reopened.open_file(private, MasterCredentials::from_password("conformance"))?;
     assert!(reopened.database()?.find_entry(external_id).is_some());
     let condition = UploadCondition::IfMatch(blob.metadata.etag.ok_or("missing revision")?);
+    // The local revision hashes the file contents, so replaying the existing
+    // bytes would leave the revision valid for both writers.
+    let first_bytes = external.export_bytes()?;
+    let second_bytes = external.export_bytes()?;
     let (first, second) = tokio::join!(
-        provider.upload_atomic(target, blob.bytes.clone(), condition.clone()),
-        provider.upload_atomic(target, blob.bytes, condition)
+        provider.upload_atomic(target, first_bytes, condition.clone()),
+        provider.upload_atomic(target, second_bytes, condition)
     );
     assert_eq!(usize::from(first.is_ok()) + usize::from(second.is_ok()), 1);
     let meta = provider.stat(target).await?.ok_or("missing storage")?;

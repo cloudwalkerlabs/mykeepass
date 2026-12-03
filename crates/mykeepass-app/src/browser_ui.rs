@@ -61,24 +61,35 @@ pub fn manifest_installer_for_paths(paths: &AppPaths) -> ManifestInstaller {
     }
 }
 
-/// Resolves the local IPC socket path for `paths`.
+/// Resolves the local IPC endpoint for `paths`.
 ///
-/// In `--data-dir` isolation mode, returns a short isolated socket path so tests
-/// and disposable runs never collide with the owner's real browser socket and
-/// always stay below the 107-byte Unix domain socket path limit.
+/// In `--data-dir` isolation mode, uses a data-directory-specific endpoint:
+/// a named pipe on Windows or a short filesystem socket path on Unix.
 #[must_use]
 pub fn socket_path_for_paths(paths: &AppPaths) -> PathBuf {
-    if paths.is_isolated() {
+    if !paths.is_isolated() {
+        return default_socket_path();
+    }
+
+    #[cfg(unix)]
+    {
         let candidate = paths.config_dir.join("browser.sock");
-        #[cfg(unix)]
-        if candidate.as_os_str().len() >= 96 {
-            let mut hasher = DefaultHasher::new();
-            paths.config_dir.hash(&mut hasher);
-            return std::env::temp_dir().join(format!("mkp-b-{:016x}.sock", hasher.finish()));
+        if candidate.as_os_str().len() < 96 {
+            return candidate;
         }
-        candidate
-    } else {
-        default_socket_path()
+    }
+
+    let mut hasher = DefaultHasher::new();
+    paths.config_dir.hash(&mut hasher);
+    let id = hasher.finish();
+
+    #[cfg(unix)]
+    {
+        std::env::temp_dir().join(format!("mkp-b-{id:016x}.sock"))
+    }
+    #[cfg(windows)]
+    {
+        PathBuf::from(format!(r"\\.\pipe\mykeepass-browser-isolated-{id:016x}"))
     }
 }
 
