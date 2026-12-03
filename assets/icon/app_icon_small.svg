@@ -1,12 +1,11 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
-  <defs>
-    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#14B8A6"/>
-      <stop offset="100%" stop-color="#0B4F4A"/>
-    </linearGradient>
-  </defs>
-  <rect x="8" y="8" width="240" height="240" rx="54" fill="url(#bg)"/>
-  <circle cx="128" cy="96" r="34" fill="none" stroke="#FFFFFF" stroke-width="24"/>
-  <path d="M128 130 V196 M128 164 H158 M128 190 H152"
-        fill="none" stroke="#FFFFFF" stroke-width="24" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- app_icon.svg simplified for 32 px and below: flat shapes, thicker stem,
+       slightly larger acorn. -->
+  <rect x="8" y="8" width="240" height="240" rx="54" fill="#F3EEE6"/>
+  <rect x="9" y="9" width="238" height="238" rx="53" fill="none" stroke="#000000" stroke-opacity="0.12" stroke-width="2"/>
+  <g transform="translate(128 132) scale(1.1) translate(-128 -132)">
+    <rect x="117" y="40" width="22" height="34" rx="11" fill="#1F2430"/>
+    <path d="M75.2 128H180.8V152A52.8 67.2 0 0 1 75.2 152Z" fill="#E4572E"/>
+    <path d="M65.6 128A62.4 62.4 0 0 1 190.4 128Z" fill="#1F2430"/>
+  </g>
 </svg>

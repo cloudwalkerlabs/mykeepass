@@ -23,8 +23,8 @@ controller **and rendered/input** scenarios pass, including injected faults.
 
 ## Screenshot inventory and reproduction
 
-Iced reference captures already live under `docs/screenshots/managed-*` and
-`*-tiny-skia.png`; refresh them when taking paired native baselines. Ignored
+Only the README's current screenshots are kept in `docs/screenshots/`;
+earlier milestone captures remain in Git history. Ignored
 Iced capture scenarios are `capture_managed_storage`, `capture_ui_polish`, and
 `capture_readme_screenshots`. Always use a fresh `MYKEEPASS_SCREENSHOT_DIR`.
 
