@@ -1,4 +1,4 @@
-import { AboutSlint, Button, CheckBox, LineEdit, ListView, Palette, ScrollView, Spinner, StandardButton } from "std-widgets.slint";
+import { AboutSlint, CheckBox, LineEdit, ListView, Palette, ScrollView, Spinner, StandardButton } from "std-widgets.slint";
 
 export struct VaultRow {
     id: string,
@@ -60,13 +60,83 @@ export struct BrowserApprovalOption {
     sublabel: string,
 }
 
+// ==================== SHARED UI COMPONENTS ====================
+
+component AppButton inherits Rectangle {
+    in property <string> text;
+    in property <image> icon;
+    in property <bool> primary: false;
+    in property <bool> danger: false;
+    in property <bool> ghost: false;
+    in property <bool> compact: false;
+    in property <bool> enabled: true;
+    in property <bool> dark: false;
+
+    callback clicked();
+
+    height: root.compact ? 26px : 30px;
+    border-radius: 6px;
+    opacity: root.enabled ? 1.0 : 0.48;
+
+    property <color> fg: root.primary ? #ffffff
+        : root.danger ? (root.dark ? #f28b82 : #b3261e)
+        : root.ghost ? (root.dark ? #acb7ad : #526057)
+        : (root.dark ? #edf0e9 : #202c25);
+
+    background: root.primary ? (ta.pressed && root.enabled ? #244733 : ta.has-hover && root.enabled ? #386b4e : #305c43)
+        : root.danger ? (ta.pressed && root.enabled ? (root.dark ? #4f2828 : #f5d3d3)
+            : ta.has-hover && root.enabled ? (root.dark ? #432424 : #fbe3e3)
+            : (root.dark ? #361e1e : #fdf2f2))
+        : root.ghost ? (ta.pressed && root.enabled ? (root.dark ? #323c36 : #e3e9e4)
+            : ta.has-hover && root.enabled ? (root.dark ? #2a332d : #eef2ee)
+            : transparent)
+        : (ta.pressed && root.enabled ? (root.dark ? #343f38 : #e6ece7)
+            : ta.has-hover && root.enabled ? (root.dark ? #2d3731 : #f2f5f2)
+            : (root.dark ? #252c28 : #ffffff));
+
+    border-width: root.primary || root.ghost ? 0px : 1px;
+    border-color: root.danger ? (root.dark ? #6e3535 : #e6b8b8)
+        : (root.dark ? #3c4940 : #cfd7cf);
+
+    accessible-role: button;
+    accessible-label: root.text;
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: root.text == "" ? (root.compact ? 6px : 8px) : (root.compact ? 9px : 11px);
+        padding-right: root.text == "" ? (root.compact ? 6px : 8px) : (root.compact ? 9px : 11px);
+        spacing: root.text != "" && root.icon.width > 0 ? 5px : 0px;
+        alignment: center;
+
+        if root.icon.width > 0: Image {
+            source: root.icon;
+            width: root.compact ? 12px : 13px;
+            height: root.compact ? 12px : 13px;
+            y: (parent.height - self.height) / 2;
+            colorize: root.fg;
+        }
+        if root.text != "": Text {
+            text: root.text;
+            color: root.fg;
+            font-size: root.compact ? 12px : 12.5px;
+            font-weight: root.primary ? 600 : 500;
+            vertical-alignment: center;
+        }
+    }
+}
+
 // ==================== NATIVE OS DIALOG WINDOWS ====================
 
 export component SettingsDialog inherits Dialog {
     title: @tr("Settings — MyKeePass");
     icon: @image-url("../../../assets/window_icon.png");
     preferred-width: 640px;
-    preferred-height: 500px;
+    preferred-height: 560px;
     min-width: 540px;
     min-height: 420px;
     background: root.dark ? #191c1b : #f5f4f0;
@@ -75,10 +145,17 @@ export component SettingsDialog inherits Dialog {
 
     in-out property <bool> dark: false;
     in-out property <int> settings-tab: 0; // 0 = General, 1 = Storage & Sync, 2 = Browser
-    in-out property <bool> settings-show-advanced: false;
     in-out property <string> settings-clipboard-secs: "30";
     in-out property <string> settings-idle-mins: "15";
+    in-out property <bool> settings-storage-is-webdav: false;
+    in property <bool> settings-active-is-webdav: false;
     in-out property <string> settings-new-storage-path;
+    in-out property <string> settings-webdav-url;
+    in-out property <string> settings-webdav-path: "vault.kdbx";
+    in-out property <string> settings-webdav-user;
+    in-out property <string> settings-webdav-secret;
+    in-out property <bool> settings-webdav-show-secret: false;
+    in-out property <bool> settings-webdav-accept-invalid-certs: false;
     in property <string> vault-provider-label;
     in property <string> sync-state: "synced"; // "synced" | "pending" | "syncing" | "error"
     in property <string> sync-label: "Synced";
@@ -94,6 +171,7 @@ export component SettingsDialog inherits Dialog {
     callback cancel-settings();
     callback sync-now();
     callback switch-storage-local(string);
+    callback switch-storage-webdav(string, string, string, string, bool);
     callback toggle-biometric-enrollment();
     callback browser-manifest-action(int);
     callback dark-toggled(bool);
@@ -115,24 +193,24 @@ export component SettingsDialog inherits Dialog {
 
         HorizontalLayout {
             spacing: 8px;
-            Button {
+            AppButton {
+                dark: root.dark;
                 text: @tr("General");
                 icon: @image-url("icons/settings.svg");
-                colorize-icon: true;
                 primary: root.settings-tab == 0;
                 clicked => { root.settings-tab = 0; }
             }
-            Button {
+            AppButton {
+                dark: root.dark;
                 text: @tr("Storage & Sync");
                 icon: @image-url("icons/database.svg");
-                colorize-icon: true;
                 primary: root.settings-tab == 1;
                 clicked => { root.settings-tab = 1; }
             }
-            Button {
+            AppButton {
+                dark: root.dark;
                 text: @tr("Browser");
                 icon: @image-url("icons/globe.svg");
-                colorize-icon: true;
                 primary: root.settings-tab == 2;
                 clicked => { root.settings-tab = 2; }
             }
@@ -184,10 +262,10 @@ export component SettingsDialog inherits Dialog {
                     }
                     VerticalLayout {
                         alignment: center;
-                        Button {
+                        AppButton {
+                            dark: root.dark;
                             text: root.biometric-enrolled ? @tr("Revoke") : @tr("Enroll");
                             icon: @image-url("icons/shield.svg");
-                            colorize-icon: true;
                             enabled: root.biometric-available;
                             clicked => { root.toggle-biometric-enrollment(); }
                         }
@@ -196,77 +274,176 @@ export component SettingsDialog inherits Dialog {
             }
         }
 
-        if root.settings-tab == 1: VerticalLayout {
-            vertical-stretch: 1; spacing: 12px; alignment: start;
-            Rectangle {
-                background: root.accent-soft; border-color: root.line; border-width: 1px; border-radius: 8px;
-                HorizontalLayout {
-                    padding: 12px; spacing: 10px;
-                    VerticalLayout {
-                        horizontal-stretch: 1; spacing: 4px;
-                        Text { text: @tr("Managed Storage Binding"); color: root.ink; font-weight: 600; }
-                        Text { text: root.vault-provider-label; color: root.muted; font-size: 12px; }
-                        HorizontalLayout {
-                            spacing: 6px;
-                            if root.sync-state == "syncing": Spinner {
-                                width: 13px; height: 13px;
-                                y: (parent.height - self.height) / 2;
+        if root.settings-tab == 1: ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                spacing: 12px;
+                alignment: start;
+                padding-right: 14px;
+
+                Rectangle {
+                    background: root.accent-soft; border-color: root.line; border-width: 1px; border-radius: 8px;
+                    HorizontalLayout {
+                        padding: 12px; spacing: 10px;
+                        VerticalLayout {
+                            horizontal-stretch: 1; spacing: 4px;
+                            Text { text: @tr("Managed Storage Binding"); color: root.ink; font-weight: 600; }
+                            Text { text: root.vault-provider-label; color: root.muted; font-size: 12px; }
+                            HorizontalLayout {
+                                spacing: 6px;
+                                if root.sync-state == "syncing": Spinner {
+                                    width: 13px; height: 13px;
+                                    y: (parent.height - self.height) / 2;
+                                }
+                                if root.sync-state != "syncing": Rectangle {
+                                    width: 8px; height: 8px; border-radius: 4px;
+                                    y: (parent.height - self.height) / 2;
+                                    background: root.sync-state == "error" ? (root.dark ? #e57373 : #b3261e)
+                                        : root.sync-state == "pending" ? #d99226
+                                        : #2e9e5b;
+                                }
+                                Text {
+                                    text: root.sync-detail != "" ? root.sync-label + " · " + root.sync-detail : root.sync-label;
+                                    color: root.sync-state == "error" ? (root.dark ? #e57373 : #b3261e) : root.ink;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                    horizontal-stretch: 1;
+                                }
                             }
-                            if root.sync-state != "syncing": Rectangle {
-                                width: 8px; height: 8px; border-radius: 4px;
-                                y: (parent.height - self.height) / 2;
-                                background: root.sync-state == "error" ? (root.dark ? #e57373 : #b3261e)
-                                    : root.sync-state == "pending" ? #d99226
-                                    : #2e9e5b;
-                            }
-                            Text {
-                                text: root.sync-detail != "" ? root.sync-label + " · " + root.sync-detail : root.sync-label;
-                                color: root.sync-state == "error" ? (root.dark ? #e57373 : #b3261e) : root.ink;
-                                font-size: 12px;
-                                wrap: word-wrap;
-                                horizontal-stretch: 1;
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            AppButton {
+                                dark: root.dark;
+                                text: root.sync-state == "syncing" ? @tr("Syncing…")
+                                    : root.sync-state == "error" ? @tr("Retry Sync") : @tr("Sync Now");
+                                icon: @image-url("icons/sync.svg");
+                                primary: true;
+                                enabled: root.sync-state != "syncing";
+                                clicked => { root.sync-now(); }
                             }
                         }
                     }
+                }
+
+                VerticalLayout {
+                    spacing: 8px;
+                    Text { text: @tr("Storage Destination & Credentials"); color: root.ink; font-weight: 600; font-size: 13px; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        AppButton {
+                            dark: root.dark;
+                            compact: true;
+                            text: @tr("Local File");
+                            icon: @image-url("icons/folder.svg");
+                            primary: !root.settings-storage-is-webdav;
+                            clicked => { root.settings-storage-is-webdav = false; }
+                        }
+                        AppButton {
+                            dark: root.dark;
+                            compact: true;
+                            text: @tr("WebDAV Server");
+                            icon: @image-url("icons/globe.svg");
+                            primary: root.settings-storage-is-webdav;
+                            clicked => { root.settings-storage-is-webdav = true; }
+                        }
+                        Rectangle { horizontal-stretch: 1; background: transparent; }
+                    }
+                }
+
+                if !root.settings-storage-is-webdav: VerticalLayout {
+                    spacing: 6px;
+                    Text { text: @tr("Local .kdbx File Path (reconciles before switching)"); color: root.muted; font-size: 12px; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        LineEdit {
+                            horizontal-stretch: 1;
+                            text <=> root.settings-new-storage-path;
+                            placeholder-text: "/path/to/new-storage.kdbx";
+                        }
+                        AppButton {
+                            dark: root.dark;
+                            text: @tr("Reconcile & Switch");
+                            icon: @image-url("icons/folder.svg");
+                            enabled: root.sync-state != "syncing";
+                            clicked => { root.switch-storage-local(root.settings-new-storage-path); }
+                        }
+                    }
+                }
+
+                if root.settings-storage-is-webdav: VerticalLayout {
+                    spacing: 10px;
                     VerticalLayout {
-                        alignment: center;
-                        Button {
-                            text: root.sync-state == "syncing" ? @tr("Syncing…")
-                                : root.sync-state == "error" ? @tr("Retry Sync") : @tr("Sync Now");
+                        spacing: 4px;
+                        Text { text: @tr("WebDAV Base URL"); color: root.ink; font-weight: 600; font-size: 12.5px; }
+                        LineEdit {
+                            text <=> root.settings-webdav-url;
+                            placeholder-text: "https://cloud.example/remote.php/dav/files/user";
+                        }
+                    }
+                    VerticalLayout {
+                        spacing: 4px;
+                        Text { text: @tr("Remote Vault Path"); color: root.ink; font-weight: 600; font-size: 12.5px; }
+                        LineEdit {
+                            text <=> root.settings-webdav-path;
+                            placeholder-text: "Passwords/vault.kdbx";
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        VerticalLayout {
+                            horizontal-stretch: 1; spacing: 4px;
+                            Text { text: @tr("Username (optional)"); color: root.ink; font-weight: 600; font-size: 12.5px; }
+                            LineEdit { text <=> root.settings-webdav-user; placeholder-text: "username"; }
+                        }
+                        VerticalLayout {
+                            horizontal-stretch: 1; spacing: 4px;
+                            Text { text: @tr("Password / Token"); color: root.ink; font-weight: 600; font-size: 12.5px; }
+                            HorizontalLayout {
+                                spacing: 6px;
+                                LineEdit {
+                                    horizontal-stretch: 1;
+                                    text <=> root.settings-webdav-secret;
+                                    input-type: root.settings-webdav-show-secret ? text : password;
+                                    placeholder-text: root.settings-active-is-webdav
+                                        ? "Leave blank to keep saved"
+                                        : "WebDAV password or token";
+                                }
+                                AppButton {
+                                    dark: root.dark;
+                                    icon: root.settings-webdav-show-secret ? @image-url("icons/eye-off.svg") : @image-url("icons/eye.svg");
+                                    clicked => { root.settings-webdav-show-secret = !root.settings-webdav-show-secret; }
+                                }
+                            }
+                        }
+                    }
+                    CheckBox {
+                        text: @tr("Trust self-signed / insecure HTTPS certificates");
+                        checked <=> root.settings-webdav-accept-invalid-certs;
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Rectangle { horizontal-stretch: 1; background: transparent; }
+                        AppButton {
+                            dark: root.dark;
+                            text: @tr("Save & Sync");
                             icon: @image-url("icons/sync.svg");
-                            colorize-icon: true;
                             primary: true;
                             enabled: root.sync-state != "syncing";
-                            clicked => { root.sync-now(); }
+                            clicked => {
+                                root.switch-storage-webdav(
+                                    root.settings-webdav-url,
+                                    root.settings-webdav-path,
+                                    root.settings-webdav-user,
+                                    root.settings-webdav-secret,
+                                    root.settings-webdav-accept-invalid-certs,
+                                );
+                                root.settings-webdav-secret = "";
+                                root.settings-webdav-show-secret = false;
+                            }
                         }
                     }
                 }
-            }
-            VerticalLayout {
-                spacing: 4px;
-                Text { text: @tr("Switch Local Storage Destination (reconciles before switching)"); color: root.ink; font-weight: 600; font-size: 13px; }
-                HorizontalLayout {
-                    spacing: 8px;
-                    LineEdit {
-                        horizontal-stretch: 1;
-                        text <=> root.settings-new-storage-path;
-                        placeholder-text: "/path/to/new-storage.kdbx";
-                    }
-                    Button {
-                        text: @tr("Reconcile & Switch");
-                        icon: @image-url("icons/folder.svg");
-                        colorize-icon: true;
-                        clicked => { root.switch-storage-local(root.settings-new-storage-path); }
-                    }
-                }
-            }
-            Button {
-                text: root.settings-show-advanced ? @tr("▾ Hide Advanced WebDAV Options") : @tr("▸ Advanced WebDAV Options");
-                clicked => { root.settings-show-advanced = !root.settings-show-advanced; }
-            }
-            if root.settings-show-advanced: Text {
-                text: @tr("Upload strategy: TempPutThenMove · Custom CA pinning and digest/bearer auth configured per binding.");
-                color: root.muted; font-size: 12px; wrap: word-wrap;
             }
         }
 
@@ -299,7 +476,9 @@ export component SettingsDialog inherits Dialog {
                             }
                             VerticalLayout {
                                 alignment: center;
-                                Button {
+                                AppButton {
+                                    dark: root.dark;
+                                    compact: true;
                                     text: row.action-label;
                                     primary: !row.installed;
                                     clicked => { root.browser-manifest-action(idx); }
@@ -356,20 +535,20 @@ export component GeneratorDialog inherits Dialog {
 
         HorizontalLayout {
             spacing: 8px;
-            Button {
+            AppButton {
+                dark: root.dark;
                 text: @tr("Random Password");
                 icon: @image-url("icons/key.svg");
-                colorize-icon: true;
                 primary: !root.generator-passphrase;
                 clicked => {
                     root.generator-passphrase = false;
                     root.regenerate-secret(false);
                 }
             }
-            Button {
+            AppButton {
+                dark: root.dark;
                 text: @tr("Diceware Passphrase");
                 icon: @image-url("icons/shield.svg");
-                colorize-icon: true;
                 primary: root.generator-passphrase;
                 clicked => {
                     root.generator-passphrase = true;
@@ -377,10 +556,10 @@ export component GeneratorDialog inherits Dialog {
                 }
             }
             Rectangle { horizontal-stretch: 1; background: transparent; }
-            Button {
+            AppButton {
+                dark: root.dark;
                 text: @tr("Regenerate");
                 icon: @image-url("icons/sync.svg");
-                colorize-icon: true;
                 clicked => { root.regenerate-secret(root.generator-passphrase); }
             }
         }
@@ -604,6 +783,7 @@ export component AppWindow inherits Window {
     in-out property <string> form-webdav-path: "vault.kdbx";
     in-out property <string> form-webdav-user;
     in-out property <string> form-webdav-secret;
+    in-out property <bool> form-webdav-accept-invalid-certs: false;
     in-out property <string> form-password;
     in-out property <string> form-keyfile;
     in-out property <bool> form-show-password: false;
@@ -668,6 +848,8 @@ export component AppWindow inherits Window {
     in-out property <string> editor-tags;
     in-out property <string> editor-notes;
     in-out property <string> new-group-name;
+    in-out property <bool> show-new-group-input: false;
+    in-out property <length> entry-list-width: 300px;
 
     // S3 Clipboard & synced settings cache
     in property <bool> clipboard-owned: false;
@@ -736,6 +918,11 @@ export component AppWindow inherits Window {
                 title: @tr("New Entry");
                 enabled: root.screen == "workspace";
                 activated => { root.start-new-entry(); }
+            }
+            MenuItem {
+                title: @tr("New Group…");
+                enabled: root.screen == "workspace";
+                activated => { root.show-new-group-input = true; }
             }
             MenuItem {
                 title: @tr("Sync Now");
@@ -815,16 +1002,16 @@ export component AppWindow inherits Window {
                 alignment: center;
                 HorizontalLayout {
                     spacing: 8px;
-                    Button {
+                    AppButton {
+                        dark: root.dark;
                         text: root.dark ? @tr("Light") : @tr("Dark");
                         icon: root.dark ? @image-url("icons/sun.svg") : @image-url("icons/moon.svg");
-                        colorize-icon: true;
                         clicked => { root.dark = !root.dark; }
                     }
-                    Button {
+                    AppButton {
+                        dark: root.dark;
                         text: @tr("About");
                         icon: @image-url("icons/info.svg");
-                        colorize-icon: true;
                         clicked => { root.open-about(); }
                     }
                 }
@@ -845,10 +1032,10 @@ export component AppWindow inherits Window {
             Text { text: root.error; color: root.danger; wrap: word-wrap; horizontal-alignment: center; }
             HorizontalLayout {
                 alignment: center;
-                Button {
+                AppButton {
+                    dark: root.dark;
                     text: @tr("Retry");
                     icon: @image-url("icons/sync.svg");
-                    colorize-icon: true;
                     primary: true;
                     clicked => { root.retry(); }
                 }
@@ -879,17 +1066,17 @@ export component AppWindow inherits Window {
                     alignment: center;
                     HorizontalLayout {
                         spacing: 8px;
-                        Button {
+                        AppButton {
+                            dark: root.dark;
                             text: @tr("Create Vault");
                             icon: @image-url("icons/plus.svg");
-                            colorize-icon: true;
                             primary: true;
                             clicked => { root.start-onboarding(true); }
                         }
-                        Button {
+                        AppButton {
+                            dark: root.dark;
                             text: @tr("Open Vault");
                             icon: @image-url("icons/folder.svg");
-                            colorize-icon: true;
                             clicked => { root.start-onboarding(false); }
                         }
                     }
@@ -984,10 +1171,10 @@ export component AppWindow inherits Window {
                             }
                             VerticalLayout {
                                 alignment: center;
-                                Button {
+                                AppButton {
+                                    dark: root.dark;
                                     text: vault.offline-present ? @tr("Unlock") : @tr("Recover");
                                     icon: vault.offline-present ? @image-url("icons/lock.svg") : @image-url("icons/sync.svg");
-                                    colorize-icon: true;
                                     primary: vault.offline-present;
                                     clicked => {
                                         root.choose-vault(vault.id, vault.name, vault.provider, vault.offline-present);
@@ -1002,7 +1189,8 @@ export component AppWindow inherits Window {
 
         if !root.busy && root.error == "" && root.registry-pages > 1: HorizontalLayout {
             spacing: 16px;
-            Button {
+            AppButton {
+                dark: root.dark;
                 text: @tr("Previous"); enabled: root.registry-page > 0;
                 clicked => { root.change-page(root.registry-page - 1); }
             }
@@ -1011,7 +1199,8 @@ export component AppWindow inherits Window {
                 color: root.muted; horizontal-alignment: center; vertical-alignment: center;
                 horizontal-stretch: 1;
             }
-            Button {
+            AppButton {
+                dark: root.dark;
                 text: @tr("Next"); enabled: root.registry-page + 1 < root.registry-pages;
                 clicked => { root.change-page(root.registry-page + 1); }
             }
@@ -1034,10 +1223,10 @@ export component AppWindow inherits Window {
         HorizontalLayout {
             spacing: 12px;
             if root.macos-titlebar: Rectangle { width: 68px; background: transparent; }
-            Button {
+            AppButton {
+                dark: root.dark;
                 text: @tr("Back");
                 icon: @image-url("icons/chevron-left.svg");
-                colorize-icon: true;
                 enabled: !root.busy;
                 clicked => { root.cancel-to-startup(); }
             }
@@ -1057,10 +1246,10 @@ export component AppWindow inherits Window {
                     double-clicked => { root.toggle-window-maximize(); }
                 }
             }
-            Button {
+            AppButton {
+                dark: root.dark;
                 text: @tr("About");
                 icon: @image-url("icons/info.svg");
-                colorize-icon: true;
                 clicked => { root.open-about(); }
             }
         }
@@ -1077,18 +1266,18 @@ export component AppWindow inherits Window {
 
                     HorizontalLayout {
                         spacing: 10px;
-                        Button {
+                        AppButton {
+                            dark: root.dark;
                             text: @tr("Local File");
                             icon: @image-url("icons/folder.svg");
-                            colorize-icon: true;
                             primary: !root.onboarding-webdav;
                             enabled: !root.busy;
                             clicked => { root.onboarding-webdav = false; }
                         }
-                        Button {
+                        AppButton {
+                            dark: root.dark;
                             text: @tr("WebDAV Server");
                             icon: @image-url("icons/globe.svg");
-                            colorize-icon: true;
                             primary: root.onboarding-webdav;
                             enabled: !root.busy;
                             clicked => { root.onboarding-webdav = true; }
@@ -1147,6 +1336,11 @@ export component AppWindow inherits Window {
                                 }
                             }
                         }
+                        CheckBox {
+                            text: @tr("Trust self-signed / insecure HTTPS certificates");
+                            checked <=> root.form-webdav-accept-invalid-certs;
+                            enabled: !root.busy;
+                        }
                     }
 
                     VerticalLayout {
@@ -1157,6 +1351,11 @@ export component AppWindow inherits Window {
                             input-type: root.form-show-password ? text : password;
                             placeholder-text: "Enter master password";
                             enabled: !root.busy;
+                            init => {
+                                if (!root.onboarding-create && root.form-local-path != "" && self.enabled) {
+                                    self.focus();
+                                }
+                            }
                             accepted => { root.submit-onboarding(); }
                         }
                         CheckBox {
@@ -1185,10 +1384,10 @@ export component AppWindow inherits Window {
                         if root.busy: Spinner { width: 24px; height: 24px; }
                         if root.busy: Text { text: root.busy-message; color: root.muted; vertical-alignment: center; }
                         Rectangle { horizontal-stretch: 1; background: transparent; }
-                        Button {
+                        AppButton {
+                            dark: root.dark;
                             text: root.onboarding-create ? @tr("Create & Unlock") : @tr("Open & Unlock");
                             icon: @image-url("icons/lock.svg");
-                            colorize-icon: true;
                             primary: true;
                             enabled: !root.busy;
                             clicked => { root.submit-onboarding(); }
@@ -1210,10 +1409,10 @@ export component AppWindow inherits Window {
         HorizontalLayout {
             spacing: 12px;
             if root.macos-titlebar: Rectangle { width: 68px; background: transparent; }
-            Button {
+            AppButton {
+                dark: root.dark;
                 text: @tr("Vaults");
                 icon: @image-url("icons/chevron-left.svg");
-                colorize-icon: true;
                 enabled: !root.busy;
                 clicked => { root.cancel-to-startup(); }
             }
@@ -1234,10 +1433,10 @@ export component AppWindow inherits Window {
                     double-clicked => { root.toggle-window-maximize(); }
                 }
             }
-            Button {
+            AppButton {
+                dark: root.dark;
                 text: @tr("About");
                 icon: @image-url("icons/info.svg");
-                colorize-icon: true;
                 clicked => { root.open-about(); }
             }
         }
@@ -1276,6 +1475,16 @@ export component AppWindow inherits Window {
                         input-type: root.unlock-show-password ? text : password;
                         placeholder-text: "Enter master password";
                         enabled: !root.busy;
+                        init => {
+                            if (self.enabled) {
+                                self.focus();
+                            }
+                        }
+                        changed enabled => {
+                            if (self.enabled) {
+                                self.focus();
+                            }
+                        }
                         accepted => { root.submit-unlock(); }
                     }
                     CheckBox {
@@ -1304,10 +1513,10 @@ export component AppWindow inherits Window {
                     if root.busy: Spinner { width: 24px; height: 24px; }
                     if root.busy: Text { text: root.busy-message; color: root.muted; vertical-alignment: center; }
                     Rectangle { horizontal-stretch: 1; background: transparent; }
-                    Button {
+                    AppButton {
+                        dark: root.dark;
                         text: root.unlock-recover ? @tr("Recover & Unlock") : @tr("Unlock");
                         icon: @image-url("icons/lock.svg");
-                        colorize-icon: true;
                         primary: true;
                         enabled: !root.busy;
                         clicked => { root.submit-unlock(); }
@@ -1373,30 +1582,30 @@ export component AppWindow inherits Window {
                 alignment: center;
                 HorizontalLayout {
                     spacing: 6px;
-                    Button {
+                    AppButton {
+                        dark: root.dark;
                         text: @tr("New Entry");
                         icon: @image-url("icons/plus.svg");
-                        colorize-icon: true;
                         primary: true;
                         clicked => { root.start-new-entry(); }
                     }
-                    Button {
+                    AppButton {
+                        dark: root.dark;
                         text: root.sync-state == "syncing" ? @tr("Syncing…")
                             : root.sync-state == "error" ? @tr("Retry Sync") : @tr("Sync");
                         icon: @image-url("icons/sync.svg");
-                        colorize-icon: true;
                         enabled: root.sync-state != "syncing";
                         clicked => { root.sync-now(); }
                     }
-                    Button {
+                    AppButton {
+                        dark: root.dark;
                         icon: @image-url("icons/settings.svg");
-                        colorize-icon: true;
                         clicked => { root.open-settings(); }
                     }
-                    Button {
+                    AppButton {
+                        dark: root.dark;
                         text: @tr("Lock");
                         icon: @image-url("icons/lock.svg");
-                        colorize-icon: true;
                         clicked => { root.lock-vault(); }
                     }
                 }
@@ -1405,25 +1614,42 @@ export component AppWindow inherits Window {
 
         // Workspace error banner (sync or mutation failures remain clearly visible)
         if root.error != "" && !root.editing-entry: Rectangle {
-            background: root.warn-bg;
-            border-color: root.danger; border-width: 1px; border-radius: 8px;
+            background: root.dark ? #352020 : #fdf2f2;
+            border-color: root.dark ? #6e3535 : #e6b8b8;
+            border-width: 1px;
+            border-radius: 8px;
             HorizontalLayout {
-                padding: 8px; spacing: 10px;
+                padding-left: 12px;
+                padding-right: 8px;
+                padding-top: 7px;
+                padding-bottom: 7px;
+                spacing: 10px;
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 8px; height: 8px; border-radius: 4px;
+                        background: root.danger;
+                    }
+                }
                 Text {
                     text: root.error;
                     color: root.danger;
-                    font-size: 13px; wrap: word-wrap;
+                    font-size: 12.5px; wrap: word-wrap;
                     vertical-alignment: center; horizontal-stretch: 1;
                 }
-                if root.sync-state == "error": Button {
+                if root.sync-state == "error": AppButton {
+                    dark: root.dark;
+                    compact: true;
+                    danger: true;
                     text: @tr("Retry Sync");
                     icon: @image-url("icons/sync.svg");
-                    colorize-icon: true;
                     clicked => { root.sync-now(); }
                 }
-                Button {
+                AppButton {
+                    dark: root.dark;
+                    compact: true;
+                    ghost: true;
                     icon: @image-url("icons/close.svg");
-                    colorize-icon: true;
                     clicked => { root.error = ""; }
                 }
             }
@@ -1434,22 +1660,23 @@ export component AppWindow inherits Window {
             background: root.clipboard-error != "" ? root.warn-bg : root.accent-soft;
             border-color: root.line; border-width: 1px; border-radius: 8px;
             HorizontalLayout {
-                padding: 8px; spacing: 10px;
+                padding-left: 12px; padding-right: 8px; padding-top: 6px; padding-bottom: 6px; spacing: 10px;
                 Image {
                     source: @image-url("icons/copy.svg");
-                    width: 15px; height: 15px;
+                    width: 14px; height: 14px;
                     y: (parent.height - self.height) / 2;
                     colorize: root.clipboard-error != "" ? root.warn-fg : (root.dark ? #9cd4b3 : root.accent);
                 }
                 Text {
                     text: root.clipboard-error != "" ? root.clipboard-error : root.clipboard-banner;
                     color: root.clipboard-error != "" ? root.warn-fg : root.ink;
-                    font-size: 13px; vertical-alignment: center; horizontal-stretch: 1;
+                    font-size: 12.5px; vertical-alignment: center; horizontal-stretch: 1;
                 }
-                Button {
+                AppButton {
+                    dark: root.dark;
+                    compact: true;
                     text: root.clipboard-error != "" ? @tr("Retry Clear") : @tr("Clear Clipboard");
                     icon: @image-url("icons/close.svg");
-                    colorize-icon: true;
                     clicked => { root.clear-clipboard(); }
                 }
             }
@@ -1459,15 +1686,16 @@ export component AppWindow inherits Window {
         if root.vault-is-legacy: Rectangle {
             background: root.warn-bg; border-color: root.line; border-width: 1px; border-radius: 8px;
             HorizontalLayout {
-                padding: 10px; spacing: 12px;
+                padding-left: 12px; padding-right: 10px; padding-top: 8px; padding-bottom: 8px; spacing: 12px;
                 Text {
                     text: @tr("This vault uses legacy KDBX 3.1. Upgrade to KDBX 4.1 for Argon2id protection and lossless editing.");
-                    color: root.warn-fg; wrap: word-wrap; vertical-alignment: center; horizontal-stretch: 1;
+                    color: root.warn-fg; font-size: 12.5px; wrap: word-wrap; vertical-alignment: center; horizontal-stretch: 1;
                 }
-                Button {
+                AppButton {
+                    dark: root.dark;
+                    compact: true;
                     text: @tr("Upgrade to KDBX 4.1");
                     icon: @image-url("icons/shield.svg");
-                    colorize-icon: true;
                     primary: true;
                     clicked => { root.upgrade-vault-v4(); }
                 }
@@ -1476,7 +1704,7 @@ export component AppWindow inherits Window {
 
         // 3-pane workspace body
         HorizontalLayout {
-            spacing: 12px;
+            spacing: 0px;
             vertical-stretch: 1;
 
             // Left pane: Smart Views + Group tree
@@ -1626,8 +1854,75 @@ export component AppWindow inherits Window {
                     Rectangle { height: 1px; background: root.line; }
 
                     HorizontalLayout {
-                        padding-left: 6px; padding-top: 2px;
-                        Text { text: @tr("GROUPS"); color: root.muted; font-size: 11px; font-weight: 700; vertical-alignment: center; }
+                        padding-left: 6px; padding-right: 2px; padding-top: 2px;
+                        Text {
+                            text: @tr("GROUPS");
+                            color: root.muted; font-size: 11px; font-weight: 700;
+                            vertical-alignment: center; horizontal-stretch: 1;
+                        }
+                        Rectangle {
+                            width: 22px; height: 22px; border-radius: 5px;
+                            background: add-grp-ta.has-hover ? root.surface-hover : transparent;
+                            add-grp-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    root.show-new-group-input = !root.show-new-group-input;
+                                    if (!root.show-new-group-input) {
+                                        root.new-group-name = "";
+                                    }
+                                }
+                            }
+                            Image {
+                                source: root.show-new-group-input ? @image-url("icons/close.svg") : @image-url("icons/plus.svg");
+                                width: 12px; height: 12px;
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                                colorize: root.muted;
+                            }
+                        }
+                    }
+                    if root.show-new-group-input: Rectangle {
+                        background: root.surface-alt;
+                        border-color: root.line;
+                        border-width: 1px;
+                        border-radius: 7px;
+                        VerticalLayout {
+                            padding: 8px;
+                            spacing: 6px;
+                            LineEdit {
+                                min-width: 0px;
+                                text <=> root.new-group-name;
+                                placeholder-text: "Group name…";
+                                init => { self.focus(); }
+                                accepted => {
+                                    root.create-group(root.new-group-name);
+                                    root.show-new-group-input = false;
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 6px;
+                                Rectangle { horizontal-stretch: 1; background: transparent; }
+                                AppButton {
+                                    dark: root.dark;
+                                    compact: true;
+                                    text: @tr("Cancel");
+                                    clicked => {
+                                        root.new-group-name = "";
+                                        root.show-new-group-input = false;
+                                    }
+                                }
+                                AppButton {
+                                    dark: root.dark;
+                                    compact: true;
+                                    primary: true;
+                                    text: @tr("Add");
+                                    clicked => {
+                                        root.create-group(root.new-group-name);
+                                        root.show-new-group-input = false;
+                                    }
+                                }
+                            }
+                        }
                     }
                     ListView {
                         vertical-stretch: 1;
@@ -1675,27 +1970,15 @@ export component AppWindow inherits Window {
                             }
                         }
                     }
-                    HorizontalLayout {
-                        spacing: 6px;
-                        LineEdit {
-                            horizontal-stretch: 1;
-                            text <=> root.new-group-name;
-                            placeholder-text: "New group…";
-                            accepted => { root.create-group(root.new-group-name); }
-                        }
-                        Button {
-                            icon: @image-url("icons/plus.svg");
-                            colorize-icon: true;
-                            clicked => { root.create-group(root.new-group-name); }
-                        }
-                    }
                 }
             }
 
-            // Middle pane: Search + flat virtualized entry list
+            Rectangle { width: 12px; background: transparent; }
+
+            // Middle pane: Search + flat virtualized entry list (resizable width)
             Rectangle {
-                min-width: 280px;
-                horizontal-stretch: 1;
+                width: min(max(root.entry-list-width, 220px), max(220px, root.width - 580px));
+                horizontal-stretch: 0;
                 background: root.surface;
                 border-color: root.line;
                 border-width: 1px;
@@ -1834,9 +2117,36 @@ export component AppWindow inherits Window {
                 }
             }
 
+            // Resizable vertical splitter between Entry List and Entry Detail
+            Rectangle {
+                width: 12px;
+                background: transparent;
+                splitter-ta := TouchArea {
+                    mouse-cursor: col-resize;
+                    moved => {
+                        if (self.pressed) {
+                            root.entry-list-width = min(
+                                max(root.entry-list-width + (self.mouse-x - self.pressed-x), 220px),
+                                max(220px, root.width - 580px)
+                            );
+                        }
+                    }
+                }
+                Rectangle {
+                    width: splitter-ta.has-hover || splitter-ta.pressed ? 3px : 2px;
+                    height: splitter-ta.has-hover || splitter-ta.pressed ? 44px : 28px;
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 2px;
+                    background: splitter-ta.pressed ? root.accent
+                        : splitter-ta.has-hover ? root.muted
+                        : root.line;
+                }
+            }
+
             // Right pane: Entry detail inspector or Entry Editor
             Rectangle {
-                min-width: 320px;
+                min-width: 300px;
                 horizontal-stretch: 1;
                 background: root.surface;
                 border-color: root.line;
@@ -1845,8 +2155,8 @@ export component AppWindow inherits Window {
 
                 if root.editing-entry: ScrollView {
                     VerticalLayout {
-                        padding: 18px;
-                        spacing: 12px;
+                        padding: 24px;
+                        spacing: 16px;
                         alignment: start;
 
                         HorizontalLayout {
@@ -1856,16 +2166,16 @@ export component AppWindow inherits Window {
                                 color: root.ink; font-size: 18px; font-weight: 700;
                                 horizontal-stretch: 1; vertical-alignment: center;
                             }
-                            Button {
+                            AppButton {
+                                dark: root.dark;
                                 text: @tr("Cancel");
                                 icon: @image-url("icons/close.svg");
-                                colorize-icon: true;
                                 clicked => { root.cancel-edit-entry(); }
                             }
-                            Button {
+                            AppButton {
+                                dark: root.dark;
                                 text: @tr("Save");
                                 icon: @image-url("icons/check.svg");
-                                colorize-icon: true;
                                 primary: true;
                                 clicked => { root.save-entry-draft(); }
                             }
@@ -1876,19 +2186,19 @@ export component AppWindow inherits Window {
                         if root.error != "": Text { text: root.error; color: root.danger; wrap: word-wrap; }
 
                         VerticalLayout {
-                            spacing: 4px;
+                            spacing: 5px;
                             Text { text: @tr("Title"); color: root.muted; font-size: 12px; font-weight: 600; }
                             LineEdit { text <=> root.editor-title; placeholder-text: "Entry title"; }
                         }
 
                         VerticalLayout {
-                            spacing: 4px;
+                            spacing: 5px;
                             Text { text: @tr("Username"); color: root.muted; font-size: 12px; font-weight: 600; }
                             LineEdit { text <=> root.editor-username; placeholder-text: "username or email"; }
                         }
 
                         VerticalLayout {
-                            spacing: 4px;
+                            spacing: 5px;
                             Text { text: @tr("Password"); color: root.muted; font-size: 12px; font-weight: 600; }
                             HorizontalLayout {
                                 spacing: 6px;
@@ -1898,35 +2208,35 @@ export component AppWindow inherits Window {
                                     input-type: root.editor-show-password ? text : password;
                                     placeholder-text: "Password";
                                 }
-                                Button {
+                                AppButton {
+                                    dark: root.dark;
                                     text: root.editor-show-password ? @tr("Hide") : @tr("Show");
                                     icon: root.editor-show-password ? @image-url("icons/eye-off.svg") : @image-url("icons/eye.svg");
-                                    colorize-icon: true;
                                     clicked => { root.editor-show-password = !root.editor-show-password; }
                                 }
-                                Button {
+                                AppButton {
+                                    dark: root.dark;
                                     text: @tr("Gen");
                                     icon: @image-url("icons/key.svg");
-                                    colorize-icon: true;
                                     clicked => { root.open-generator(); }
                                 }
                             }
                         }
 
                         VerticalLayout {
-                            spacing: 4px;
+                            spacing: 5px;
                             Text { text: @tr("URL"); color: root.muted; font-size: 12px; font-weight: 600; }
                             LineEdit { text <=> root.editor-url; placeholder-text: "https://example.com"; }
                         }
 
                         VerticalLayout {
-                            spacing: 4px;
+                            spacing: 5px;
                             Text { text: @tr("Tags"); color: root.muted; font-size: 12px; font-weight: 600; }
                             LineEdit { text <=> root.editor-tags; placeholder-text: "work; finance"; }
                         }
 
                         VerticalLayout {
-                            spacing: 4px;
+                            spacing: 5px;
                             Text { text: @tr("Notes"); color: root.muted; font-size: 12px; font-weight: 600; }
                             LineEdit { text <=> root.editor-notes; placeholder-text: "Additional notes…"; }
                         }
@@ -1960,19 +2270,19 @@ export component AppWindow inherits Window {
 
                 if !root.editing-entry && root.has-selected-entry: ScrollView {
                     VerticalLayout {
-                        padding: 18px;
-                        spacing: 14px;
+                        padding: 24px;
+                        spacing: 20px;
                         alignment: start;
 
                         HorizontalLayout {
-                            spacing: 10px;
+                            spacing: 12px;
                             Rectangle {
-                                width: 38px; height: 38px; border-radius: 10px;
+                                width: 42px; height: 42px; border-radius: 11px;
                                 y: (parent.height - self.height) / 2;
                                 background: root.accent-soft;
                                 Image {
                                     source: root.detail-has-passkey ? @image-url("icons/shield.svg") : @image-url("icons/key.svg");
-                                    width: 19px; height: 19px;
+                                    width: 20px; height: 20px;
                                     x: (parent.width - self.width) / 2;
                                     y: (parent.height - self.height) / 2;
                                     colorize: root.dark ? #9cd4b3 : root.accent;
@@ -1980,13 +2290,14 @@ export component AppWindow inherits Window {
                             }
                             VerticalLayout {
                                 horizontal-stretch: 1;
-                                spacing: 3px;
+                                spacing: 4px;
+                                alignment: center;
                                 Text {
                                     text: root.detail-title != "" ? root.detail-title : "(Untitled)";
-                                    color: root.ink; font-size: 19px; font-weight: 700; wrap: word-wrap;
+                                    color: root.ink; font-size: 20px; font-weight: 700; wrap: word-wrap;
                                 }
                                 HorizontalLayout {
-                                    spacing: 4px;
+                                    spacing: 5px;
                                     Image {
                                         source: @image-url("icons/folder.svg");
                                         width: 12px; height: 12px;
@@ -2000,88 +2311,106 @@ export component AppWindow inherits Window {
                                 alignment: center;
                                 HorizontalLayout {
                                     spacing: 6px;
-                                    Button {
+                                    AppButton {
+                                        dark: root.dark;
+                                        compact: true;
                                         text: @tr("Edit");
                                         icon: @image-url("icons/edit.svg");
-                                        colorize-icon: true;
                                         clicked => { root.start-edit-entry(); }
                                     }
-                                    Button {
+                                    AppButton {
+                                        dark: root.dark;
+                                        compact: true;
+                                        danger: true;
                                         text: @tr("Delete");
                                         icon: @image-url("icons/trash.svg");
-                                        colorize-icon: true;
                                         clicked => { root.delete-selected-entry(); }
                                     }
                                 }
                             }
                         }
 
-                        Rectangle { height: 1px; background: root.line; }
+                        // Primary credentials card (Username + Password)
+                        Rectangle {
+                            background: root.surface-alt;
+                            border-color: root.line;
+                            border-width: 1px;
+                            border-radius: 9px;
+                            VerticalLayout {
+                                padding: 14px;
+                                spacing: 14px;
 
-                        if root.detail-username != "": VerticalLayout {
-                            spacing: 4px;
-                            HorizontalLayout {
-                                spacing: 5px;
-                                Image {
-                                    source: @image-url("icons/user.svg");
-                                    width: 13px; height: 13px;
-                                    y: (parent.height - self.height) / 2;
-                                    colorize: root.muted;
+                                if root.detail-username != "": VerticalLayout {
+                                    spacing: 6px;
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        Image {
+                                            source: @image-url("icons/user.svg");
+                                            width: 13px; height: 13px;
+                                            y: (parent.height - self.height) / 2;
+                                            colorize: root.muted;
+                                        }
+                                        Text { text: @tr("Username"); color: root.muted; font-size: 12px; font-weight: 600; }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Text { text: root.detail-username; color: root.ink; wrap: word-wrap; horizontal-stretch: 1; vertical-alignment: center; }
+                                        AppButton {
+                                            dark: root.dark;
+                                            compact: true;
+                                            text: @tr("Copy");
+                                            icon: @image-url("icons/copy.svg");
+                                            clicked => { root.copy-username(); }
+                                        }
+                                    }
                                 }
-                                Text { text: @tr("Username"); color: root.muted; font-size: 12px; font-weight: 600; }
-                            }
-                            HorizontalLayout {
-                                spacing: 8px;
-                                Text { text: root.detail-username; color: root.ink; wrap: word-wrap; horizontal-stretch: 1; vertical-alignment: center; }
-                                Button {
-                                    text: @tr("Copy");
-                                    icon: @image-url("icons/copy.svg");
-                                    colorize-icon: true;
-                                    clicked => { root.copy-username(); }
-                                }
-                            }
-                        }
 
-                        VerticalLayout {
-                            spacing: 4px;
-                            HorizontalLayout {
-                                spacing: 5px;
-                                Image {
-                                    source: @image-url("icons/key.svg");
-                                    width: 13px; height: 13px;
-                                    y: (parent.height - self.height) / 2;
-                                    colorize: root.muted;
-                                }
-                                Text { text: @tr("Password"); color: root.muted; font-size: 12px; font-weight: 600; }
-                            }
-                            HorizontalLayout {
-                                spacing: 6px;
-                                Text {
-                                    text: root.detail-password-revealed ? root.detail-password : "••••••••••••";
-                                    color: root.ink;
-                                    vertical-alignment: center;
-                                    horizontal-stretch: 1;
-                                    wrap: word-wrap;
-                                }
-                                Button {
-                                    text: @tr("Copy");
-                                    icon: @image-url("icons/copy.svg");
-                                    colorize-icon: true;
-                                    clicked => { root.copy-password(); }
-                                }
-                                Button {
-                                    text: root.detail-password-revealed ? @tr("Hide") : @tr("Reveal");
-                                    icon: root.detail-password-revealed ? @image-url("icons/eye-off.svg") : @image-url("icons/eye.svg");
-                                    colorize-icon: true;
-                                    clicked => { root.detail-password-revealed = !root.detail-password-revealed; }
+                                if root.detail-username != "": Rectangle { height: 1px; background: root.line; }
+
+                                VerticalLayout {
+                                    spacing: 6px;
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        Image {
+                                            source: @image-url("icons/key.svg");
+                                            width: 13px; height: 13px;
+                                            y: (parent.height - self.height) / 2;
+                                            colorize: root.muted;
+                                        }
+                                        Text { text: @tr("Password"); color: root.muted; font-size: 12px; font-weight: 600; }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        Text {
+                                            text: root.detail-password-revealed ? root.detail-password : "••••••••••••";
+                                            color: root.ink;
+                                            vertical-alignment: center;
+                                            horizontal-stretch: 1;
+                                            wrap: word-wrap;
+                                        }
+                                        AppButton {
+                                            dark: root.dark;
+                                            compact: true;
+                                            text: @tr("Copy");
+                                            icon: @image-url("icons/copy.svg");
+                                            clicked => { root.copy-password(); }
+                                        }
+                                        AppButton {
+                                            dark: root.dark;
+                                            compact: true;
+                                            text: root.detail-password-revealed ? @tr("Hide") : @tr("Reveal");
+                                            icon: root.detail-password-revealed ? @image-url("icons/eye-off.svg") : @image-url("icons/eye.svg");
+                                            clicked => { root.detail-password-revealed = !root.detail-password-revealed; }
+                                        }
+                                    }
                                 }
                             }
                         }
 
                         if root.detail-url != "": VerticalLayout {
-                            spacing: 4px;
+                            spacing: 6px;
                             HorizontalLayout {
-                                spacing: 5px;
+                                spacing: 6px;
                                 Image {
                                     source: @image-url("icons/globe.svg");
                                     width: 13px; height: 13px;
@@ -2094,15 +2423,15 @@ export component AppWindow inherits Window {
                         }
 
                         if root.detail-tags != "": VerticalLayout {
-                            spacing: 3px;
+                            spacing: 6px;
                             Text { text: @tr("Tags"); color: root.muted; font-size: 12px; font-weight: 600; }
                             Text { text: root.detail-tags; color: root.ink; wrap: word-wrap; }
                         }
 
                         if root.detail-has-passkey: Rectangle {
-                            background: root.accent-soft; border-color: root.line; border-width: 1px; border-radius: 8px;
+                            background: root.accent-soft; border-color: root.line; border-width: 1px; border-radius: 9px;
                             VerticalLayout {
-                                padding: 12px; spacing: 4px;
+                                padding: 14px; spacing: 6px;
                                 HorizontalLayout {
                                     spacing: 6px;
                                     Image {
@@ -2113,17 +2442,17 @@ export component AppWindow inherits Window {
                                     }
                                     Text { text: @tr("WebAuthn Passkey"); color: root.ink; font-weight: 700; font-size: 13px; }
                                 }
-                                Text { text: "Relying Party: " + root.detail-passkey-rp; color: root.ink; font-size: 12px; wrap: word-wrap; }
+                                Text { text: "Relying Party: " + root.detail-passkey-rp; color: root.ink; font-size: 12.5px; wrap: word-wrap; }
                                 Text { text: "User: " + root.detail-passkey-user; color: root.muted; font-size: 12px; wrap: word-wrap; }
                                 Text { text: "Credential: " + root.detail-passkey-cred; color: root.muted; font-size: 12px; wrap: char-wrap; }
                             }
                         }
 
                         if root.detail-custom-fields.length > 0: VerticalLayout {
-                            spacing: 6px;
+                            spacing: 10px;
                             Text { text: @tr("Custom Fields"); color: root.muted; font-size: 12px; font-weight: 600; }
                             for cf in root.detail-custom-fields: VerticalLayout {
-                                spacing: 2px;
+                                spacing: 4px;
                                 Text { text: cf.key; color: root.muted; font-size: 12px; }
                                 Text {
                                     text: cf.is-protected ? "••••••••" : cf.value;
@@ -2133,9 +2462,9 @@ export component AppWindow inherits Window {
                         }
 
                         if root.detail-attachments.length > 0: VerticalLayout {
-                            spacing: 6px;
+                            spacing: 8px;
                             HorizontalLayout {
-                                spacing: 5px;
+                                spacing: 6px;
                                 Image {
                                     source: @image-url("icons/paperclip.svg");
                                     width: 13px; height: 13px;
@@ -2144,29 +2473,41 @@ export component AppWindow inherits Window {
                                 }
                                 Text { text: @tr("Attachments"); color: root.muted; font-size: 12px; font-weight: 600; }
                             }
-                            for att in root.detail-attachments: HorizontalLayout {
-                                spacing: 8px;
-                                Text { text: att.name; color: root.ink; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
-                                Text { text: att.size-label; color: root.muted; font-size: 12px; vertical-alignment: center; }
-                                Button {
-                                    text: @tr("Remove");
-                                    icon: @image-url("icons/trash.svg");
-                                    colorize-icon: true;
-                                    clicked => { root.remove-attachment(att.name); }
+                            for att in root.detail-attachments: Rectangle {
+                                background: root.surface-alt; border-color: root.line; border-width: 1px; border-radius: 7px;
+                                HorizontalLayout {
+                                    padding-left: 10px; padding-right: 8px; padding-top: 7px; padding-bottom: 7px;
+                                    spacing: 8px;
+                                    Text { text: att.name; color: root.ink; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
+                                    Text { text: att.size-label; color: root.muted; font-size: 12px; vertical-alignment: center; }
+                                    AppButton {
+                                        dark: root.dark;
+                                        compact: true;
+                                        danger: true;
+                                        text: @tr("Remove");
+                                        icon: @image-url("icons/trash.svg");
+                                        clicked => { root.remove-attachment(att.name); }
+                                    }
                                 }
                             }
                         }
 
                         if root.detail-notes != "": VerticalLayout {
-                            spacing: 3px;
+                            spacing: 6px;
                             Text { text: @tr("Notes"); color: root.muted; font-size: 12px; font-weight: 600; }
-                            Text { text: root.detail-notes; color: root.ink; wrap: word-wrap; }
+                            Rectangle {
+                                background: root.surface-alt; border-color: root.line; border-width: 1px; border-radius: 8px;
+                                VerticalLayout {
+                                    padding: 12px;
+                                    Text { text: root.detail-notes; color: root.ink; wrap: word-wrap; }
+                                }
+                            }
                         }
 
                         if root.detail-history.length > 0: VerticalLayout {
-                            spacing: 6px;
+                            spacing: 8px;
                             HorizontalLayout {
-                                spacing: 5px;
+                                spacing: 6px;
                                 Image {
                                     source: @image-url("icons/clock.svg");
                                     width: 13px; height: 13px;
@@ -2179,22 +2520,26 @@ export component AppWindow inherits Window {
                                 }
                             }
                             for snap in root.detail-history: Rectangle {
-                                background: root.surface-alt; border-color: root.line; border-width: 1px; border-radius: 7px;
+                                background: root.surface-alt; border-color: root.line; border-width: 1px; border-radius: 8px;
                                 HorizontalLayout {
-                                    padding: 9px; spacing: 8px;
+                                    padding: 11px; spacing: 10px;
                                     VerticalLayout {
-                                        horizontal-stretch: 1; spacing: 2px;
+                                        horizontal-stretch: 1; spacing: 3px;
                                         Text { text: snap.title != "" ? snap.title : "(Untitled)"; color: root.ink; font-weight: 600; font-size: 13px; }
                                         Text {
                                             text: snap.modified + (snap.password-differs ? " · password changed" : "");
-                                            color: root.muted; font-size: 11px;
+                                            color: root.muted; font-size: 11.5px;
                                         }
                                     }
-                                    Button {
-                                        text: @tr("Restore");
-                                        icon: @image-url("icons/sync.svg");
-                                        colorize-icon: true;
-                                        clicked => { root.restore-history(snap.index); }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        AppButton {
+                                            dark: root.dark;
+                                            compact: true;
+                                            text: @tr("Restore");
+                                            icon: @image-url("icons/sync.svg");
+                                            clicked => { root.restore-history(snap.index); }
+                                        }
                                     }
                                 }
                             }

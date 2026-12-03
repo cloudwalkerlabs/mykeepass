@@ -22,6 +22,7 @@ mykeepass-app-model.workspace = true
 mykeepass-browser.workspace = true
 mykeepass-core.workspace = true
 mykeepass-desktop-config.workspace = true
+mykeepass-platform-desktop = { path = "../mykeepass-platform-desktop" }
 mykeepass-slint-view = { path = "../mykeepass-slint-view" }
 secrecy.workspace = true
 slint.workspace = true

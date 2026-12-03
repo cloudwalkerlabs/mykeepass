@@ -48,6 +48,8 @@ pub struct WebDavConfig {
     /// When `true` (and `custom_root_cas_pem` is non-empty), disable built-in root CAs and
     /// trust ONLY the pinned custom root CA(s).
     pub pin_custom_root_cas_only: bool,
+    /// When `true`, accept self-signed or otherwise invalid HTTPS certificates.
+    pub accept_invalid_certs: bool,
     /// Upload strategy (`DirectPut` or `TempPutThenMove`).
     pub upload_strategy: UploadStrategy,
     /// TCP/TLS connection timeout (default: 15s).
@@ -67,6 +69,7 @@ impl WebDavConfig {
             auth: WebDavAuth::None,
             custom_root_cas_pem: Vec::new(),
             pin_custom_root_cas_only: false,
+            accept_invalid_certs: false,
             upload_strategy: UploadStrategy::DirectPut,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
@@ -92,6 +95,13 @@ impl WebDavConfig {
     #[must_use]
     pub const fn pin_custom_root_cas_only(mut self, pin_only: bool) -> Self {
         self.pin_custom_root_cas_only = pin_only;
+        self
+    }
+
+    /// Configures whether to accept self-signed or otherwise unverified HTTPS certificates.
+    #[must_use]
+    pub const fn with_accept_invalid_certs(mut self, accept: bool) -> Self {
+        self.accept_invalid_certs = accept;
         self
     }
 
@@ -150,6 +160,10 @@ impl WebDavClient {
 
         if config.pin_custom_root_cas_only {
             builder = builder.tls_built_in_root_certs(false);
+        }
+
+        if config.accept_invalid_certs {
+            builder = builder.danger_accept_invalid_certs(true);
         }
 
         for pem in &config.custom_root_cas_pem {

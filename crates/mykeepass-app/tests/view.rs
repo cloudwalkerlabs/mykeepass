@@ -371,7 +371,12 @@ fn software_layouts_about_and_s1_workspace() -> Result<(), Box<dyn std::error::E
     settings_dlg.set_dark(false);
 
     settings_dlg.set_settings_tab(1);
-    settings_dlg.set_settings_show_advanced(false);
+    settings_dlg.set_settings_storage_is_webdav(true);
+    settings_dlg.set_settings_active_is_webdav(true);
+    settings_dlg.set_settings_webdav_url("https://dav.example.internal/files".into());
+    settings_dlg.set_settings_webdav_path("vault.kdbx".into());
+    settings_dlg.set_settings_webdav_user("alice".into());
+    settings_dlg.set_settings_webdav_accept_invalid_certs(true);
     settings_dlg.set_settings_new_storage_path("/tmp/disposable/cloud-sync/personal.kdbx".into());
     let settings_storage = render(&settings_win, 640, 500);
     assert_ne!(settings_gen.as_bytes(), settings_storage.as_bytes());

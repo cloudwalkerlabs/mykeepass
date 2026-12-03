@@ -144,7 +144,8 @@ pub fn build_webdav_client(
     let mut cfg = WebDavConfig::new(webdav.base_url.trim())
         .with_auth(auth)
         .with_upload_strategy(strategy)
-        .pin_custom_root_cas_only(webdav.pin_custom_ca_only);
+        .pin_custom_root_cas_only(webdav.pin_custom_ca_only)
+        .with_accept_invalid_certs(webdav.accept_invalid_certs);
     if let Some(path) = &webdav.custom_ca_path {
         cfg = cfg.with_custom_root_ca_pem(
             std::fs::read(path).map_err(|e| format!("Failed to read custom root CA PEM: {e}"))?,
