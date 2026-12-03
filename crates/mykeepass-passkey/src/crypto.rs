@@ -12,6 +12,7 @@ use p256::ecdsa::{
     signature::{Signer as _, Verifier as _},
 };
 use p256::pkcs8::LineEnding;
+use rand::RngCore as _;
 use rand::rngs::OsRng;
 use zeroize::Zeroizing;
 
@@ -76,8 +77,20 @@ impl PasskeyKeyPair {
     /// Generates a fresh cryptographic keypair using OS randomness.
     pub(crate) fn generate(alg: PasskeyAlgorithm) -> Self {
         match alg {
-            PasskeyAlgorithm::Es256 => Self::Es256(P256SigningKey::random(&mut OsRng)),
-            PasskeyAlgorithm::EdDsa => Self::EdDsa(Ed25519SigningKey::generate(&mut OsRng)),
+            PasskeyAlgorithm::Es256 => {
+                let mut bytes = Zeroizing::new([0u8; 32]);
+                loop {
+                    OsRng.fill_bytes(&mut *bytes);
+                    if let Ok(key) = P256SigningKey::from_slice(&*bytes) {
+                        return Self::Es256(key);
+                    }
+                }
+            }
+            PasskeyAlgorithm::EdDsa => {
+                let mut bytes = Zeroizing::new([0u8; 32]);
+                OsRng.fill_bytes(&mut *bytes);
+                Self::EdDsa(Ed25519SigningKey::from_bytes(&bytes))
+            }
         }
     }
 
@@ -132,19 +145,13 @@ impl PasskeyKeyPair {
     pub(crate) fn public_key_cose_cbor(&self) -> Result<Vec<u8>, PasskeyError> {
         let map = match self {
             Self::Es256(key) => {
-                let point = key.verifying_key().to_encoded_point(false);
+                let point = key.verifying_key().to_sec1_point(false);
                 let x = point
                     .x()
                     .ok_or_else(|| PasskeyError::Crypto("missing P-256 X coordinate".into()))?;
                 let y = point
                     .y()
                     .ok_or_else(|| PasskeyError::Crypto("missing P-256 Y coordinate".into()))?;
-                // COSE_Key for EC2 P-256 ES256:
-                // 1 (kty): 2 (EC2)
-                // 3 (alg): -7 (ES256)
-                // -1 (crv): 1 (P-256)
-                // -2 (x): bstr(32)
-                // -3 (y): bstr(32)
                 CborValue::Map(vec![
                     (CborValue::Integer(1.into()), CborValue::Integer(2.into())),
                     (
@@ -167,11 +174,6 @@ impl PasskeyKeyPair {
             }
             Self::EdDsa(key) => {
                 let pub_bytes = key.verifying_key().to_bytes();
-                // COSE_Key for OKP Ed25519 EdDSA:
-                // 1 (kty): 1 (OKP)
-                // 3 (alg): -8 (EdDSA)
-                // -1 (crv): 6 (Ed25519)
-                // -2 (x): bstr(32)
                 CborValue::Map(vec![
                     (CborValue::Integer(1.into()), CborValue::Integer(1.into())),
                     (

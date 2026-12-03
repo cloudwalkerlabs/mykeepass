@@ -1,13 +1,34 @@
-//! Pure-Rust `NaCl` `crypto_box` (Curve25519 + `XSalsa20` + Poly1305) session encryption
-//! wire-compatible with `tweetnacl-js` in `keepassxc-browser`.
+//! Pure-Rust `NaCl` `crypto_box` (Curve25519 + `HSalsa20` + `XSalsa20Poly1305`) session
+//! encryption wire-compatible with `tweetnacl-js` in `keepassxc-browser`.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use crypto_box::aead::{Aead as _, OsRng};
-use crypto_box::{Nonce, PublicKey, SalsaBox, SecretKey};
+use crypto_secretbox::aead::{Aead as _, KeyInit as _};
+use crypto_secretbox::{Key, Nonce, XSalsa20Poly1305};
+use rand::RngCore as _;
+use rand::rngs::OsRng;
+use salsa20::hsalsa;
+use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
 
 use crate::BrowserError;
+
+/// Derives the 32-byte `NaCl` `crypto_box_beforenm` shared key via X25519 + `HSalsa20(shared, 0)`.
+fn derive_nacl_box_cipher(their_public: &PublicKey, our_secret: &StaticSecret) -> XSalsa20Poly1305 {
+    let shared = our_secret.diffie_hellman(their_public);
+    let zero_nonce = [0u8; 16];
+    let subkey = Zeroizing::new(hsalsa::<crypto_secretbox::cipher::typenum::U10>(
+        Key::from_slice(shared.as_bytes()),
+        (&zero_nonce).into(),
+    ));
+    XSalsa20Poly1305::new(Key::from_slice(subkey.as_slice()))
+}
+
+fn generate_x25519_secret() -> StaticSecret {
+    let mut bytes = Zeroizing::new([0u8; 32]);
+    OsRng.fill_bytes(&mut *bytes);
+    StaticSecret::from(*bytes)
+}
 
 /// Increment a 24-byte `NaCl` nonce in little-endian unsigned order (matching `libsodium`'s
 /// `sodium_increment`, which `keepassxc-browser` expects on every response).
@@ -63,7 +84,7 @@ pub fn encode_nonce(nonce: &[u8; 24]) -> String {
 
 /// Per-connection `NaCl` `crypto_box` session state on the `mykeepass` host side.
 pub struct BrowserSession {
-    server_secret: SecretKey,
+    server_secret: StaticSecret,
     server_public: PublicKey,
     client_public: Option<PublicKey>,
     client_id: Option<String>,
@@ -90,8 +111,8 @@ impl BrowserSession {
     /// Creates a new session with a fresh ephemeral Curve25519 keypair.
     #[must_use]
     pub fn new() -> Self {
-        let server_secret = SecretKey::generate(&mut OsRng);
-        let server_public = server_secret.public_key();
+        let server_secret = generate_x25519_secret();
+        let server_public = PublicKey::from(&server_secret);
         Self {
             server_secret,
             server_public,
@@ -148,10 +169,10 @@ impl BrowserSession {
         let ciphertext = STANDARD
             .decode(ciphertext_b64.trim())
             .map_err(|e| BrowserError::Crypto(format!("invalid ciphertext base64: {e}")))?;
-        let salsa_box = SalsaBox::new(client_pk, &self.server_secret);
-        let nonce = Nonce::from(nonce_bytes);
-        let plaintext = salsa_box
-            .decrypt(&nonce, ciphertext.as_slice())
+        let cipher = derive_nacl_box_cipher(client_pk, &self.server_secret);
+        let nonce = Nonce::from_slice(&nonce_bytes);
+        let plaintext = cipher
+            .decrypt(nonce, ciphertext.as_slice())
             .map_err(|_| BrowserError::Crypto("crypto_box decryption failed".into()))?;
         let text = String::from_utf8(plaintext)
             .map_err(|e| BrowserError::Crypto(format!("decrypted payload is not UTF-8: {e}")))?;
@@ -172,10 +193,10 @@ impl BrowserSession {
             .client_public
             .as_ref()
             .ok_or(BrowserError::SessionNotEstablished)?;
-        let salsa_box = SalsaBox::new(client_pk, &self.server_secret);
-        let nonce = Nonce::from(*response_nonce);
-        let ciphertext = salsa_box
-            .encrypt(&nonce, plaintext.as_bytes())
+        let cipher = derive_nacl_box_cipher(client_pk, &self.server_secret);
+        let nonce = Nonce::from_slice(response_nonce);
+        let ciphertext = cipher
+            .encrypt(nonce, plaintext.as_bytes())
             .map_err(|_| BrowserError::Crypto("crypto_box encryption failed".into()))?;
         Ok((STANDARD.encode(ciphertext), encode_nonce(response_nonce)))
     }
@@ -183,7 +204,7 @@ impl BrowserSession {
 
 /// Client-side `NaCl` `crypto_box` helper (mirrors `keepassxc-browser` for integration tests).
 pub struct BrowserClientCrypto {
-    client_secret: SecretKey,
+    client_secret: StaticSecret,
     client_public: PublicKey,
     server_public: Option<PublicKey>,
 }
@@ -198,8 +219,8 @@ impl BrowserClientCrypto {
     /// Generates a fresh client ephemeral keypair.
     #[must_use]
     pub fn new() -> Self {
-        let client_secret = SecretKey::generate(&mut OsRng);
-        let client_public = client_secret.public_key();
+        let client_secret = generate_x25519_secret();
+        let client_public = PublicKey::from(&client_secret);
         Self {
             client_secret,
             client_public,
@@ -227,7 +248,7 @@ impl BrowserClientCrypto {
     #[must_use]
     pub fn random_nonce() -> [u8; 24] {
         let mut out = [0u8; 24];
-        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut out);
+        OsRng.fill_bytes(&mut out);
         out
     }
 
@@ -241,9 +262,9 @@ impl BrowserClientCrypto {
             .server_public
             .as_ref()
             .ok_or(BrowserError::SessionNotEstablished)?;
-        let salsa_box = SalsaBox::new(server_pk, &self.client_secret);
-        let ct = salsa_box
-            .encrypt(&Nonce::from(*nonce), plaintext.as_bytes())
+        let cipher = derive_nacl_box_cipher(server_pk, &self.client_secret);
+        let ct = cipher
+            .encrypt(Nonce::from_slice(nonce), plaintext.as_bytes())
             .map_err(|_| BrowserError::Crypto("client encrypt failed".into()))?;
         Ok(STANDARD.encode(ct))
     }
@@ -262,9 +283,9 @@ impl BrowserClientCrypto {
         let ct = STANDARD
             .decode(ciphertext_b64.trim())
             .map_err(|e| BrowserError::Crypto(format!("invalid ciphertext base64: {e}")))?;
-        let salsa_box = SalsaBox::new(server_pk, &self.client_secret);
-        let pt = salsa_box
-            .decrypt(&Nonce::from(nonce), ct.as_slice())
+        let cipher = derive_nacl_box_cipher(server_pk, &self.client_secret);
+        let pt = cipher
+            .decrypt(Nonce::from_slice(&nonce), ct.as_slice())
             .map_err(|_| BrowserError::Crypto("client decrypt failed".into()))?;
         String::from_utf8(pt).map_err(|e| BrowserError::Crypto(format!("invalid utf8: {e}")))
     }

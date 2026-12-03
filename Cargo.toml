@@ -57,11 +57,12 @@ argon2 = "0.5"
 cbc = { version = "0.1", features = ["alloc", "block-padding"] }
 chacha20 = "0.9"
 ciborium = "0.2"
-crypto_box = { version = "0.9", features = ["salsa20", "std"] }
-ed25519-dalek = { version = "2", features = ["pkcs8", "pem", "rand_core", "zeroize"] }
-p256 = { version = "0.13", features = ["ecdsa", "pkcs8", "pem"] }
+crypto_secretbox = "0.1"
+ed25519-dalek = { version = "3", features = ["pkcs8", "pem", "zeroize"] }
+p256 = { version = "0.14", features = ["ecdsa", "pkcs8", "pem"] }
 salsa20 = "0.10"
 twofish = "0.7"
+x25519-dalek = { version = "3", features = ["static_secrets", "zeroize"] }
 sha2 = "0.10"
 hmac = "0.12"
 subtle = "2"
