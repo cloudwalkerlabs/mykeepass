@@ -1435,7 +1435,7 @@ pub fn wire_callbacks(
         });
     }
 
-    // Explicit quit from MenuBar (always exits even when close-to-tray is active)
+    // Explicit quit from the More menu or macOS menu bar bypasses close-to-tray.
     ui.on_quit_app(|| {
         let _ = slint::quit_event_loop();
     });

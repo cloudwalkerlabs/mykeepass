@@ -1061,6 +1061,68 @@ component WorkspaceSidebar inherits Rectangle {
     }
 }
 
+struct MoreActionsPalette {
+    surface: color,
+    line: color,
+    ink: color,
+    hover: color,
+}
+
+component MoreActionRow inherits Rectangle {
+    in property <string> label;
+    in property <MoreActionsPalette> colors;
+    in property <bool> enabled: true;
+    callback selected();
+
+    height: 32px;
+    border-radius: 5px;
+    background: root.enabled && (pointer.has-hover || keys.has-focus)
+        ? root.colors.hover : transparent;
+    forward-focus: keys;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.selected(); } }
+
+    Text {
+        x: 10px;
+        width: parent.width - 20px;
+        height: parent.height;
+        text: root.label;
+        color: root.colors.ink;
+        opacity: root.enabled ? 1 : 0.5;
+        vertical-alignment: center;
+        font-size: 13px;
+        accessible-role: none;
+    }
+
+    pointer := TouchArea {
+        enabled: root.enabled;
+        clicked => { root.selected(); }
+    }
+
+    keys := FocusScope {
+        width: 0px;
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " {
+                root.selected();
+                return accept;
+            }
+            return reject;
+        }
+    }
+}
+
+component MoreButton inherits Button {
+    callback open(length, length);
+
+    text: @tr("More");
+    clicked => {
+        root.open(root.absolute-position.x + root.width, root.absolute-position.y + root.height);
+    }
+}
+
 // ==================== MAIN APPLICATION WINDOW ====================
 
 export component AppWindow inherits Window {
@@ -1242,18 +1304,108 @@ export component AppWindow inherits Window {
     property <color> warn-bg: root.dark ? #382e1e : #fdf4e3;
     property <color> warn-fg: root.dark ? #f2c97d : #7a4f01;
 
-    MenuBar {
+    property <MoreActionsPalette> more-colors: {
+        surface: root.surface, line: root.line, ink: root.ink, hover: root.surface-hover
+    };
+
+    property <length> more-right;
+    property <length> more-bottom;
+
+    function open-more(right: length, bottom: length) {
+        root.more-right = right;
+        root.more-bottom = bottom;
+        more-actions.show();
+    }
+
+    changed screen => { more-actions.close(); }
+
+    more-anchor := Rectangle {
+        x: 0px;
+        y: 0px;
+        width: 0px;
+        height: 0px;
+
+        more-actions := PopupWindow {
+            width: 224px;
+            height: items.min-height;
+            x: root.more-right - more-anchor.absolute-position.x - self.width;
+            y: root.more-bottom - more-anchor.absolute-position.y + 6px;
+            close-policy: close-on-click-outside;
+
+            Rectangle {
+                background: root.more-colors.surface;
+                border-color: root.more-colors.line;
+                border-width: 1px;
+                border-radius: 8px;
+
+                items := VerticalLayout {
+                    padding: 5px;
+                    if root.screen == "workspace": MoreActionRow {
+                        label: @tr("New Group…");
+                        colors: root.more-colors;
+                        enabled: !root.mutating;
+                        selected => { root.show-new-group(); }
+                    }
+                    if root.screen == "workspace": MoreActionRow {
+                        label: @tr("Password Generator…");
+                        colors: root.more-colors;
+                        selected => { root.show-generator(); }
+                    }
+                    if root.screen == "workspace": Rectangle { height: 1px; background: root.more-colors.line; }
+                    MoreActionRow {
+                        label: root.dark ? @tr("Switch to Light Theme") : @tr("Switch to Dark Theme");
+                        colors: root.more-colors;
+                        selected => { more-actions.close(); root.dark = !root.dark; }
+                    }
+                    MoreActionRow {
+                        label: @tr("About MyKeePass");
+                        colors: root.more-colors;
+                        selected => { more-actions.close(); root.open-about(); }
+                    }
+                    Rectangle { height: 1px; background: root.more-colors.line; }
+                    MoreActionRow {
+                        label: @tr("Quit MyKeePass");
+                        colors: root.more-colors;
+                        selected => { more-actions.close(); root.quit-app(); }
+                    }
+                }
+            }
+        }
+    }
+
+    function show-new-group() {
+        more-actions.close();
+        root.show-new-group-input = true;
+        if !root.layout-wide {
+            root.sidebar-drawer-open = true;
+        }
+    }
+
+    function show-generator() {
+        more-actions.close();
+        root.open-generator();
+    }
+
+    function show-entry-creator() {
+        root.sidebar-drawer-open = false;
+        if root.layout-compact {
+            root.compact-show-detail = true;
+        }
+        root.start-new-entry();
+    }
+
+    if Platform.os == OperatingSystemType.macos: MenuBar {
         Menu {
             title: @tr("Vault");
             MenuItem {
                 title: @tr("New Entry");
-                enabled: root.screen == "workspace";
-                activated => { root.start-new-entry(); }
+                enabled: root.screen == "workspace" && !root.mutating;
+                activated => { root.show-entry-creator(); }
             }
             MenuItem {
                 title: @tr("New Group…");
-                enabled: root.screen == "workspace";
-                activated => { root.show-new-group-input = true; }
+                enabled: root.screen == "workspace" && !root.mutating;
+                activated => { root.show-new-group(); }
             }
             MenuItem {
                 title: @tr("Sync Now");
@@ -1263,7 +1415,7 @@ export component AppWindow inherits Window {
             MenuItem {
                 title: @tr("Password Generator…");
                 enabled: root.screen == "workspace";
-                activated => { root.open-generator(); }
+                activated => { root.show-generator(); }
             }
             MenuItem {
                 title: @tr("Settings…");
@@ -1341,23 +1493,7 @@ export component AppWindow inherits Window {
             }
             VerticalLayout {
                 alignment: center;
-                HorizontalLayout {
-                    spacing: 8px;
-                    Button {
-                        text: root.dark ? @tr("Light") : @tr("Dark");
-                        icon: root.dark ? @image-url("icons/sun.svg") : @image-url("icons/moon.svg");
-                        icon-size: 15px;
-                        colorize-icon: true;
-                        clicked => { root.dark = !root.dark; }
-                    }
-                    Button {
-                        text: @tr("About");
-                        icon: @image-url("icons/info.svg");
-                        icon-size: 15px;
-                        colorize-icon: true;
-                        clicked => { root.open-about(); }
-                    }
-                }
+                MoreButton { open(right, bottom) => { root.open-more(right, bottom); } }
             }
         }
 
@@ -1597,13 +1733,7 @@ export component AppWindow inherits Window {
                     double-clicked => { root.toggle-window-maximize(); }
                 }
             }
-            Button {
-                text: @tr("About");
-                icon: @image-url("icons/info.svg");
-                icon-size: 15px;
-                colorize-icon: true;
-                clicked => { root.open-about(); }
-            }
+            MoreButton { open(right, bottom) => { root.open-more(right, bottom); } }
         }
 
         Rectangle { height: 1px; background: root.line; }
@@ -1788,13 +1918,7 @@ export component AppWindow inherits Window {
                     double-clicked => { root.toggle-window-maximize(); }
                 }
             }
-            Button {
-                text: root.dark ? @tr("Light") : @tr("Dark");
-                icon: root.dark ? @image-url("icons/sun.svg") : @image-url("icons/moon.svg");
-                icon-size: 15px;
-                colorize-icon: true;
-                clicked => { root.dark = !root.dark; }
-            }
+            MoreButton { open(right, bottom) => { root.open-more(right, bottom); } }
         }
 
         // Centered focused unlock card
@@ -2097,13 +2221,7 @@ export component AppWindow inherits Window {
                         colorize-icon: true;
                         primary: true;
                         enabled: !root.mutating;
-                        clicked => {
-                            root.sidebar-drawer-open = false;
-                            if (root.layout-compact) {
-                                root.compact-show-detail = true;
-                            }
-                            root.start-new-entry();
-                        }
+                        clicked => { root.show-entry-creator(); }
                     }
                     Button {
                         text: root.layout-compact ? ""
@@ -2128,6 +2246,7 @@ export component AppWindow inherits Window {
                         colorize-icon: true;
                         clicked => { root.lock-vault(); }
                     }
+                    MoreButton { open(right, bottom) => { root.open-more(right, bottom); } }
                 }
             }
         }
