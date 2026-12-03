@@ -127,14 +127,14 @@ async fn live_browser_ipc_handles_locked_unlocked_and_relocked_vault_transitions
         keyfile: None,
         webdav_secret: SecretString::from(String::new()),
     });
-    let root_uuid = match tokio::time::timeout(Duration::from_secs(10), rx.recv())
+    let (vault_id, root_uuid) = match tokio::time::timeout(Duration::from_secs(10), rx.recv())
         .await?
         .ok_or("channel closed")?
     {
         AppEvent::VaultOpened {
             result: Ok(summary),
             ..
-        } => summary.workspace.groups[0].uuid,
+        } => (summary.vault_id, summary.workspace.groups[0].uuid),
         other => return Err(format!("unexpected event: {other:?}").into()),
     };
 
@@ -234,6 +234,46 @@ async fn live_browser_ipc_handles_locked_unlocked_and_relocked_vault_transitions
     )
     .await?;
     assert_eq!(relocked_resp["errorCode"], "1");
+
+    controller.submit(AppCommand::UnlockRegisteredVault {
+        vault_id,
+        password: SecretString::from("browser-pw"),
+        keyfile: None,
+        webdav_secret: SecretString::from(""),
+        recover: false,
+    });
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(10), rx.recv()).await?,
+        Some(AppEvent::VaultOpened { result: Ok(_), .. })
+    ));
+    let stale = send_encrypted(
+        &mut stream,
+        &client,
+        "test-associate",
+        &json!({"action": "test-associate", "id": assoc_id, "key": id_key}),
+    )
+    .await?;
+    assert_eq!(stale["errorCode"], "1");
+
+    let hs = ipc_round_trip(
+        &mut stream,
+        &json!({
+            "action": "change-public-keys",
+            "publicKey": client.public_key_b64(),
+            "nonce": STANDARD.encode(BrowserClientCrypto::random_nonce()),
+            "clientID": "firefox-test-client"
+        }),
+    )
+    .await?;
+    client.set_server_public_key(hs["publicKey"].as_str().ok_or("missing publicKey")?)?;
+    let fresh = send_encrypted(
+        &mut stream,
+        &client,
+        "test-associate",
+        &json!({"action": "test-associate", "id": assoc_id, "key": id_key}),
+    )
+    .await?;
+    assert_eq!(fresh["success"], "true");
 
     server.shutdown().await;
     Ok(())

@@ -466,6 +466,7 @@ async fn debounced_local_edits_coalesce_and_offline_queue_recovers_via_backoff()
     // Wait for initial sync to finish.
     let _ = handle.sync_now().await?;
     let uploads_after_init = remote.uploads();
+    let mut rx = handle.subscribe();
 
     // Perform 3 rapid edits within the 60ms debounce window -> should coalesce into 1 upload!
     for i in 0..3 {
@@ -475,11 +476,17 @@ async fn debounced_local_edits_coalesce_and_offline_queue_recovers_via_backoff()
         guard.add_entry(root_uuid, e)?;
         drop(guard);
         handle.notify_local_change().await;
-        tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
-    // Wait for debounced upload to complete.
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        rx.wait_for(|snapshot| {
+            snapshot.status == SyncStatus::Idle
+                && !snapshot.pending_local_changes
+                && remote.uploads() > uploads_after_init
+        }),
+    )
+    .await??;
     assert_eq!(remote.uploads(), uploads_after_init + 1);
 
     // Now simulate going offline and making a local edit -> queues edit + enters OfflineBackoff.
@@ -492,7 +499,6 @@ async fn debounced_local_edits_coalesce_and_offline_queue_recovers_via_backoff()
     };
     handle.notify_local_change().await;
 
-    let mut rx = handle.subscribe();
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             let snap = rx.borrow().clone();
