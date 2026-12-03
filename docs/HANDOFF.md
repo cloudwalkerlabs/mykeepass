@@ -29,8 +29,7 @@ hard invariants.
     backup/restore status), live `BrowserIpcServer` lifecycle wired to
     `browser_integration_enabled` across locked/unlocked transitions via
     `ControllerBrowserVaultPort`, and explicit Browser/Passkey Approval modal
-    dialog with automatic denial on vault lock (`docs/screenshots/slint-p4-browser-settings.png`,
-    `docs/screenshots/slint-p4-passkey-approval.png`).
+    dialog with automatic denial on vault lock.
   - **Sync responsiveness**: `VaultCryptoContext` moves remote KDF/decryption
     and merged KDF/encryption off the authoritative `VaultService` mutex; `sync_once`
     restores the `stat` ETag fast-path seeded from persisted `storage_revision`;
@@ -54,8 +53,7 @@ hard invariants.
   adds bounded registry paging, shared native window/startup bindings, isolated
   native smoke captures and corrected/reproducible Iced diagnostics. Actual
   macOS and Linux winit/software startup captures and 20-process Iced startup
-  diagnostic reports are retained under `docs/screenshots/slint-s0-*` and
-  `docs/benchmarks/slint-s0/`. Local workspace tests (152 passed), strict Clippy,
+  diagnostic reports are retained under `docs/benchmarks/slint-s0/`. Local workspace tests (152 passed), strict Clippy,
   audit, license generation and 13 policy/tool tests pass. The final Linux
   Slint release suite passes in a private display/service-disabled D-Bus session.
   PR #16 Linux/Windows CI passed; #17's new native CI results are tracked in the
@@ -64,8 +62,7 @@ hard invariants.
   `feat/slint-s1-managed-vault` (merged #18), `feat/slint-s2-editing-tools` (PR #19),
   `feat/slint-s3-storage-native` (PR #21), `feat/slint-s4-qualification` (PR #22),
   and `feat/slint-s5-cutover` (`mykeepass-app` cut over to Slint, Iced removed,
-  zero `iced`/`wgpu`/`lru` in workspace, `cutover_compat` verified,
-  `docs/screenshots/slint-s5-shipped-desktop.png`). Use [SLINT_PARITY.md](SLINT_PARITY.md) for the exact
+  zero `iced`/`wgpu`/`lru` in workspace, `cutover_compat` verified). Use [SLINT_PARITY.md](SLINT_PARITY.md) for the exact
   retained oracle tests, reproduction commands and missing replacement coverage.
 
 - **KMP/Compose retired:** the `kmp/` tree, dedicated Rust JSON-RPC service and
@@ -167,7 +164,7 @@ audit (eight permitted warnings), license generation, Protocol v1, and the
 desktop regression suite. Historical JVM/Compose checks were retired with KMP.
 The Iced suite passes 54 GUI regressions (three opt-in captures ignored). Capture actual tiny-skia
 previews with the ignored `capture_managed_storage` test and an isolated
-`MYKEEPASS_SCREENSHOT_DIR`; reviewed images live under `docs/screenshots/managed-*`.
+`MYKEEPASS_SCREENSHOT_DIR`.
 
 ## Desktop UI polish
 

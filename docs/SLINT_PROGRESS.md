@@ -25,8 +25,8 @@ S0–S4's acceptance evidence exists; do not infer completion from a screenshot.
     create/lock/offline reopen, loopback WebDAV open + offline return,
     KeePassXC KDBX 3.1 fixture, plain passkey private-key exclusion,
     lock-during-unlock late-delivery revocation, and 10,000-entry search.
-  - Software-rendered screenshots retained under `docs/screenshots/slint-s1-*.png`
-    (`onboarding-create`, `unlock`, `workspace-light`, `workspace-dark`, `workspace-minimum`).
+  - Software-rendered screenshots (`onboarding-create`, `unlock`, `workspace-light`,
+    `workspace-dark`, `workspace-minimum`) were reviewed; see Git history.
 - **S2 implemented** on stacked branch `feat/slint-s2-editing-tools` (based on `feat/slint-s1-managed-vault`):
   - Added `mykeepass-app-model::editing` and serialized `VaultWorker` mutation
     commands for group CRUD, entry CRUD/move/delete/recycle, lossless custom
@@ -37,8 +37,7 @@ S0–S4's acceptance evidence exists; do not infer completion from a screenshot.
     Attachments remove & History restore controls, and Password/Passphrase
     Generator modal overlay.
   - Controller tests (`controller_s2.rs`) and rendered screenshots
-    (`docs/screenshots/slint-s2-*.png`: `entry-editor`, `generator`,
-    `history-attachments`, `legacy-upgrade`) pass.
+    (`entry-editor`, `generator`, `history-attachments`, `legacy-upgrade`) pass.
 - **S3 implemented** on stacked branch `feat/slint-s3-storage-native` (based on `feat/slint-s2-editing-tools`):
   - Added `mykeepass-app-model::services` (`ClipboardPort`, SHA-256
     ownership-aware `ClipboardTracker`, `MemoryClipboardPort`,
@@ -51,8 +50,7 @@ S0–S4's acceptance evidence exists; do not infer completion from a screenshot.
     advanced WebDAV options), Copy buttons, and metadata-only clipboard banner.
   - Controller tests (`controller_s3.rs`, 3 tests including fault-injected
     clipboard clear failure/retry) and rendered screenshots
-    (`docs/screenshots/slint-s3-*.png`: `settings-general`, `settings-storage`,
-    `clipboard-status`) pass.
+    (`settings-general`, `settings-storage`, `clipboard-status`) pass.
 - **S4 qualification implemented** on stacked branch `feat/slint-s4-qualification` (based on `feat/slint-s3-storage-native`):
   - Added release qualification harness `crates/mykeepass-slint-app/examples/slint_bench.rs`
     and recorded Linux x86_64 release measurements in `docs/benchmarks/slint-s4/linux-qualification.json`:
@@ -63,7 +61,7 @@ S0–S4's acceptance evidence exists; do not infer completion from a screenshot.
     - Unstripped release binary size (`mykeepass-slint`): **39 MiB** (budget ≤ 250 MiB)
   - Fixed X11 softbuffer `alpha = 0` normalization in `native_smoke.rs` and
     captured real Linux release winit/software window evidence under
-    `tools/run_isolated_desktop.sh` (`docs/screenshots/slint-s4-native-linux-release.png`).
+    `tools/run_isolated_desktop.sh`.
   - Wired `mykeepass-app-model` into CI's all-target UI/native-free boundary
     check and Windows Slint CI test job.
 - **S5 cutover implemented** on stacked branch `feat/slint-s5-cutover` (based on `feat/slint-s4-qualification`):
@@ -77,7 +75,6 @@ S0–S4's acceptance evidence exists; do not infer completion from a screenshot.
   - Removed the temporary `crates/mykeepass-slint-app` crate and all `iced` /
     `iced_fonts` / `iced_test` dependencies from the workspace.
   - CI now enforces `ZERO iced/wgpu/lru` across the workspace dependency tree.
-  - Final shipped desktop screenshot retained at `docs/screenshots/slint-s5-shipped-desktop.png`.
 - Continuation PR: [#16 — Slint S0 foundation and screenshots](https://github.com/cloudwalkerlabs/mykeepass/pull/16)
   (merged into `bf5fe07`). Previous branch: `feat/slint-desktop`.
   Continue from `feat/slint-native-baselines`; finish the S0 exit list.
@@ -189,12 +186,10 @@ generation passes and contains the notice. The global license list is unchanged.
   [macOS](benchmarks/slint-s0/macos-startup.json), 20 fresh processes at
   `f545150`, M3 Max / 36 GiB / AC: median **351.2395 ms**, p95 **370.677 ms**.
   This is unpackaged frame-acknowledged startup, **not** the packaged gate.
-- Reviewed [native macOS](screenshots/slint-s0-native-macos.png),
-  [paged registry](screenshots/slint-s0-registry-pages.png) and
-  [minimum pager](screenshots/slint-s0-registry-pages-minimum.png). Native
-  snapshot excludes OS title/menu chrome; the app contents are actual winit
-  software output. [Native Linux](screenshots/slint-s0-native-linux.png) also
-  passes on the isolated X11/software backend; Windows native CI is pending.
+- Reviewed native macOS, paged registry and minimum pager captures (now in Git
+  history). Native snapshot excludes OS title/menu chrome; the app contents are
+  actual winit software output. Native Linux also passes on the isolated
+  X11/software backend; Windows native CI is pending.
 - The headless production-KDF diagnostic now takes 20 unlock samples to match
   the minimum distribution protocol; it remains explicitly headless.
 - Screenshot harness now advances a fake platform clock after rendering so
@@ -250,12 +245,9 @@ offscreen `MinimalSoftwareWindow`, never native clipboard/keychain/display.
 | Linux/Windows compilation/tests | CI configured; results pending at this checkpoint |
 | Native three-OS baseline, accessibility and installed attribution | Pending; offscreen screenshots do not satisfy these gates |
 
-Reviewed [welcome](screenshots/slint-s0-welcome.png),
-[returning registry](screenshots/slint-s0-registry.png),
-[AboutSlint](screenshots/slint-s0-about.png),
-[dark minimum window](screenshots/slint-s0-minimum-dark.png) and remaining
-`slint-s0-*` PNGs are from the real software rasterizer at 1×, 1100×740 or
-920×620. These show S0 startup only. No resource budget has been measured or
+The reviewed S0 captures (welcome, returning registry, AboutSlint, dark minimum
+window and others, now in Git history) were from the real software rasterizer
+at 1×, 1100×740 or 920×620. These show S0 startup only. No resource budget has been measured or
 declared passed. Capture reproduction and scenario mapping are in
 [SLINT_PARITY.md](SLINT_PARITY.md).
 
