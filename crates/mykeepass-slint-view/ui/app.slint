@@ -722,6 +722,334 @@ export component AboutDialog inherits Dialog {
     }
 }
 
+// ==================== REUSABLE WORKSPACE SIDEBAR ====================
+
+component WorkspaceSidebar inherits Rectangle {
+    in property <bool> dark: false;
+    in property <color> ink;
+    in property <color> muted;
+    in property <color> surface;
+    in property <color> surface-alt;
+    in property <color> surface-hover;
+    in property <color> line;
+    in property <color> accent;
+    in property <color> accent-soft;
+    in property <int> active-filter: 0;
+    in property <int> total-entry-count: 0;
+    in property <int> passkey-count: 0;
+    in property <int> attachment-count: 0;
+    in property <int> recycle-bin-count: 0;
+    in property <[GroupRow]> groups;
+    in property <bool> mutating: false;
+    in-out property <bool> show-new-group-input: false;
+    in-out property <string> new-group-name;
+    in property <bool> show-close: false;
+
+    callback select-filter(int);
+    callback select-group(string);
+    callback create-group(string);
+    callback cancel-new-group();
+    callback close-drawer();
+
+    background: root.surface;
+    border-color: root.line;
+    border-width: 1px;
+    border-radius: 10px;
+
+    VerticalLayout {
+        padding: 10px;
+        spacing: 6px;
+
+        if root.show-close: HorizontalLayout {
+            padding-left: 6px;
+            padding-right: 2px;
+            padding-bottom: 2px;
+            Text {
+                text: @tr("LIBRARY");
+                color: root.muted;
+                font-size: 11px;
+                font-weight: 700;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+            }
+            Rectangle {
+                width: 24px; height: 24px; border-radius: 6px;
+                background: close-drawer-ta.has-hover ? root.surface-hover : transparent;
+                close-drawer-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.close-drawer(); }
+                }
+                Image {
+                    source: @image-url("icons/close.svg");
+                    width: 13px; height: 13px;
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    colorize: root.muted;
+                }
+            }
+        }
+
+        // Smart filter views
+        VerticalLayout {
+            spacing: 2px;
+
+            // All Entries
+            Rectangle {
+                height: 32px;
+                border-radius: 7px;
+                background: root.active-filter == 0 ? root.accent-soft
+                    : f0-ta.has-hover ? root.surface-hover : transparent;
+                f0-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.select-filter(0); }
+                }
+                HorizontalLayout {
+                    padding-left: 8px; padding-right: 8px; spacing: 8px;
+                    VerticalLayout {
+                        alignment: center;
+                        Image {
+                            source: @image-url("icons/database.svg");
+                            width: 14px; height: 14px;
+                            colorize: root.active-filter == 0 ? (root.dark ? #9cd4b3 : root.accent) : root.muted;
+                        }
+                    }
+                    Text {
+                        text: @tr("All Entries");
+                        color: root.active-filter == 0 ? (root.dark ? #edf0e9 : root.accent) : root.ink;
+                        font-weight: root.active-filter == 0 ? 600 : 500;
+                        font-size: 13px;
+                        vertical-alignment: center; horizontal-stretch: 1;
+                    }
+                    Text {
+                        text: root.total-entry-count;
+                        color: root.muted; font-size: 12px; vertical-alignment: center;
+                    }
+                }
+            }
+
+            // Passkeys
+            Rectangle {
+                height: 32px;
+                border-radius: 7px;
+                background: root.active-filter == 1 ? root.accent-soft
+                    : f1-ta.has-hover ? root.surface-hover : transparent;
+                f1-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.select-filter(1); }
+                }
+                HorizontalLayout {
+                    padding-left: 8px; padding-right: 8px; spacing: 8px;
+                    VerticalLayout {
+                        alignment: center;
+                        Image {
+                            source: @image-url("icons/shield.svg");
+                            width: 14px; height: 14px;
+                            colorize: root.active-filter == 1 ? (root.dark ? #9cd4b3 : root.accent) : root.muted;
+                        }
+                    }
+                    Text {
+                        text: @tr("Passkeys");
+                        color: root.active-filter == 1 ? (root.dark ? #edf0e9 : root.accent) : root.ink;
+                        font-weight: root.active-filter == 1 ? 600 : 500;
+                        font-size: 13px;
+                        vertical-alignment: center; horizontal-stretch: 1;
+                    }
+                    Text {
+                        text: root.passkey-count;
+                        color: root.muted; font-size: 12px; vertical-alignment: center;
+                    }
+                }
+            }
+
+            // Files / Attachments
+            Rectangle {
+                height: 32px;
+                border-radius: 7px;
+                background: root.active-filter == 2 ? root.accent-soft
+                    : f2-ta.has-hover ? root.surface-hover : transparent;
+                f2-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.select-filter(2); }
+                }
+                HorizontalLayout {
+                    padding-left: 8px; padding-right: 8px; spacing: 8px;
+                    VerticalLayout {
+                        alignment: center;
+                        Image {
+                            source: @image-url("icons/paperclip.svg");
+                            width: 14px; height: 14px;
+                            colorize: root.active-filter == 2 ? (root.dark ? #9cd4b3 : root.accent) : root.muted;
+                        }
+                    }
+                    Text {
+                        text: @tr("Files");
+                        color: root.active-filter == 2 ? (root.dark ? #edf0e9 : root.accent) : root.ink;
+                        font-weight: root.active-filter == 2 ? 600 : 500;
+                        font-size: 13px;
+                        vertical-alignment: center; horizontal-stretch: 1;
+                    }
+                    Text {
+                        text: root.attachment-count;
+                        color: root.muted; font-size: 12px; vertical-alignment: center;
+                    }
+                }
+            }
+
+            // Trash
+            Rectangle {
+                height: 32px;
+                border-radius: 7px;
+                background: root.active-filter == 3 ? root.accent-soft
+                    : f3-ta.has-hover ? root.surface-hover : transparent;
+                f3-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.select-filter(3); }
+                }
+                HorizontalLayout {
+                    padding-left: 8px; padding-right: 8px; spacing: 8px;
+                    VerticalLayout {
+                        alignment: center;
+                        Image {
+                            source: @image-url("icons/trash.svg");
+                            width: 14px; height: 14px;
+                            colorize: root.active-filter == 3 ? (root.dark ? #9cd4b3 : root.accent) : root.muted;
+                        }
+                    }
+                    Text {
+                        text: @tr("Trash");
+                        color: root.active-filter == 3 ? (root.dark ? #edf0e9 : root.accent) : root.ink;
+                        font-weight: root.active-filter == 3 ? 600 : 500;
+                        font-size: 13px;
+                        vertical-alignment: center; horizontal-stretch: 1;
+                    }
+                    Text {
+                        text: root.recycle-bin-count;
+                        color: root.muted; font-size: 12px; vertical-alignment: center;
+                    }
+                }
+            }
+        }
+
+        Rectangle { height: 1px; background: root.line; }
+
+        HorizontalLayout {
+            padding-left: 6px; padding-right: 2px; padding-top: 2px;
+            Text {
+                text: @tr("GROUPS");
+                color: root.muted; font-size: 11px; font-weight: 700;
+                vertical-alignment: center; horizontal-stretch: 1;
+            }
+            Rectangle {
+                width: 22px; height: 22px; border-radius: 5px;
+                background: add-grp-ta.has-hover ? root.surface-hover : transparent;
+                add-grp-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => {
+                        if (root.show-new-group-input) {
+                            root.cancel-new-group();
+                        } else {
+                            root.show-new-group-input = true;
+                        }
+                    }
+                }
+                Image {
+                    source: root.show-new-group-input ? @image-url("icons/close.svg") : @image-url("icons/plus.svg");
+                    width: 12px; height: 12px;
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    colorize: root.muted;
+                }
+            }
+        }
+        if root.show-new-group-input: Rectangle {
+            background: root.surface-alt;
+            border-color: root.line;
+            border-width: 1px;
+            border-radius: 7px;
+            VerticalLayout {
+                padding: 8px;
+                spacing: 6px;
+                LineEdit {
+                    min-width: 0px;
+                    text <=> root.new-group-name;
+                    placeholder-text: "Group name…";
+                    enabled: !root.mutating;
+                    accepted => {
+                        root.create-group(root.new-group-name);
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 6px;
+                    Rectangle { horizontal-stretch: 1; background: transparent; }
+                    Button {
+                        text: @tr("Cancel");
+                        enabled: !root.mutating;
+                        clicked => {
+                            root.cancel-new-group();
+                        }
+                    }
+                    Button {
+                        primary: true;
+                        text: @tr("Add");
+                        enabled: !root.mutating && root.new-group-name != "";
+                        clicked => {
+                            root.create-group(root.new-group-name);
+                        }
+                    }
+                }
+            }
+        }
+        ListView {
+            vertical-stretch: 1;
+            for grp in root.groups: Rectangle {
+                height: 34px;
+                background: transparent;
+                Rectangle {
+                    x: 0px;
+                    y: 1px;
+                    width: parent.width - 4px;
+                    height: parent.height - 2px;
+                    background: grp.selected ? root.accent-soft
+                        : grp-ta.has-hover ? root.surface-hover : transparent;
+                    border-radius: 7px;
+                    grp-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.select-group(grp.uuid); }
+                    }
+                    HorizontalLayout {
+                        padding-left: 8px + grp.depth * 14px;
+                        padding-right: 8px;
+                        spacing: 7px;
+                        VerticalLayout {
+                            alignment: center;
+                            Image {
+                                source: grp.is-recycle-bin ? @image-url("icons/trash.svg") : @image-url("icons/folder.svg");
+                                width: 14px; height: 14px;
+                                colorize: grp.selected ? (root.dark ? #9cd4b3 : root.accent) : root.muted;
+                            }
+                        }
+                        Text {
+                            text: grp.name;
+                            color: grp.selected ? (root.dark ? #edf0e9 : root.accent) : root.ink;
+                            font-weight: grp.selected ? 600 : 500;
+                            font-size: 13px;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                            overflow: elide;
+                        }
+                        Text {
+                            text: grp.count;
+                            color: root.muted;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 // ==================== MAIN APPLICATION WINDOW ====================
 
 export component AppWindow inherits Window {
@@ -729,14 +1057,21 @@ export component AppWindow inherits Window {
     icon: @image-url("../../../assets/window_icon.png");
     preferred-width: 1160px;
     preferred-height: 760px;
-    min-width: 920px;
-    min-height: 620px;
+    min-width: 540px;
+    min-height: 520px;
     background: root.dark ? #191c1b : #f5f4f0;
     default-font-family: "sans-serif";
     default-font-size: 14px;
 
     // Platform window integration
     in-out property <bool> macos-titlebar: false;
+
+    // Responsive desktop layout breakpoints
+    out property <bool> layout-compact: root.width < 740px;
+    out property <bool> layout-medium: root.width >= 740px && root.width < 1040px;
+    out property <bool> layout-wide: root.width >= 1040px;
+    in-out property <bool> sidebar-drawer-open: false;
+    in-out property <bool> compact-show-detail: false;
 
     // Navigation & global state
     in-out property <string> screen: "startup"; // "startup" | "onboarding" | "unlock" | "workspace"
@@ -879,6 +1214,7 @@ export component AppWindow inherits Window {
     callback copy-password();
     callback clear-clipboard();
     callback open-settings();
+    callback quit-app();
 
     init => { Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
     changed dark => { Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
@@ -928,9 +1264,19 @@ export component AppWindow inherits Window {
                 enabled: root.screen == "workspace";
                 activated => { root.lock-vault(); }
             }
+            MenuSeparator {}
+            MenuItem {
+                title: @tr("Quit MyKeePass");
+                activated => { root.quit-app(); }
+            }
         }
         Menu {
             title: @tr("View");
+            MenuItem {
+                title: root.sidebar-drawer-open ? @tr("Hide Sidebar") : @tr("Show Sidebar");
+                enabled: root.screen == "workspace" && !root.layout-wide;
+                activated => { root.sidebar-drawer-open = !root.sidebar-drawer-open; }
+            }
             MenuItem {
                 title: root.dark ? @tr("Switch to Light Theme") : @tr("Switch to Dark Theme");
                 activated => { root.dark = !root.dark; }
@@ -1650,8 +1996,17 @@ export component AppWindow inherits Window {
 
         // Top workspace header / unified titlebar (focused, calm toolbar)
         HorizontalLayout {
-            spacing: 10px;
+            spacing: root.layout-compact ? 8px : 10px;
             if root.macos-titlebar: Rectangle { width: 68px; background: transparent; }
+            if !root.layout-wide: VerticalLayout {
+                alignment: center;
+                Button {
+                    icon: @image-url("icons/panel-left.svg");
+                    colorize-icon: true;
+                    primary: root.sidebar-drawer-open;
+                    clicked => { root.sidebar-drawer-open = !root.sidebar-drawer-open; }
+                }
+            }
             VerticalLayout {
                 alignment: center;
                 Rectangle {
@@ -1665,8 +2020,15 @@ export component AppWindow inherits Window {
             }
             HorizontalLayout {
                 spacing: 8px;
-                Text { text: root.vault-name; color: root.ink; font-size: 16px; font-weight: 700; vertical-alignment: center; }
-                if root.vault-is-legacy: VerticalLayout {
+                Text {
+                    text: root.vault-name;
+                    color: root.ink;
+                    font-size: 16px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                if root.vault-is-legacy && !root.layout-compact: VerticalLayout {
                     alignment: center;
                     Rectangle {
                         height: 20px;
@@ -1686,6 +2048,7 @@ export component AppWindow inherits Window {
             }
             Rectangle {
                 horizontal-stretch: 1;
+                min-width: 12px;
                 background: transparent;
                 TouchArea {
                     pointer-event(event) => {
@@ -1701,15 +2064,22 @@ export component AppWindow inherits Window {
                 HorizontalLayout {
                     spacing: 6px;
                     Button {
-                        text: @tr("New Entry");
+                        text: root.layout-compact ? @tr("New") : @tr("New Entry");
                         icon: @image-url("icons/plus.svg");
                         colorize-icon: true;
                         primary: true;
                         enabled: !root.mutating;
-                        clicked => { root.start-new-entry(); }
+                        clicked => {
+                            root.sidebar-drawer-open = false;
+                            if (root.layout-compact) {
+                                root.compact-show-detail = true;
+                            }
+                            root.start-new-entry();
+                        }
                     }
                     Button {
-                        text: root.sync-state == "syncing" ? @tr("Syncing…")
+                        text: root.layout-compact ? ""
+                            : root.sync-state == "syncing" ? @tr("Syncing…")
                             : root.sync-state == "error" ? @tr("Retry Sync") : @tr("Sync");
                         icon: @image-url("icons/sync.svg");
                         colorize-icon: true;
@@ -1722,7 +2092,7 @@ export component AppWindow inherits Window {
                         clicked => { root.open-settings(); }
                     }
                     Button {
-                        text: @tr("Lock");
+                        text: root.layout-compact ? "" : @tr("Lock");
                         icon: @image-url("icons/lock.svg");
                         colorize-icon: true;
                         clicked => { root.lock-vault(); }
@@ -1882,425 +2252,192 @@ export component AppWindow inherits Window {
             }
         }
 
-        // 3-pane workspace body
-        HorizontalLayout {
-            spacing: 0px;
+        // Responsive workspace body (3-pane wide, 2-pane medium + drawer, single-pane compact + drawer)
+        Rectangle {
             vertical-stretch: 1;
+            background: transparent;
 
-            // Left pane: Smart Views + Group tree
-            Rectangle {
-                width: 216px;
-                background: root.surface;
-                border-color: root.line;
-                border-width: 1px;
-                border-radius: 10px;
-                VerticalLayout {
-                    padding: 10px;
-                    spacing: 6px;
+            HorizontalLayout {
+                spacing: 0px;
 
-                    // Smart filter views (replaces heavy toolbar filter buttons)
-                    VerticalLayout {
-                        spacing: 2px;
-
-                        // All Entries
-                        Rectangle {
-                            height: 32px;
-                            border-radius: 7px;
-                            background: root.active-filter == 0 ? root.accent-soft
-                                : f0-ta.has-hover ? root.surface-hover : transparent;
-                            f0-ta := TouchArea {
-                                mouse-cursor: pointer;
-                                clicked => { root.select-filter(0); }
-                            }
-                            HorizontalLayout {
-                                padding-left: 8px; padding-right: 8px; spacing: 8px;
-                                VerticalLayout {
-                                    alignment: center;
-                                    Image {
-                                        source: @image-url("icons/database.svg");
-                                        width: 14px; height: 14px;
-                                        colorize: root.active-filter == 0 ? (root.dark ? #9cd4b3 : root.accent) : root.muted;
-                                    }
-                                }
-                                Text {
-                                    text: @tr("All Entries");
-                                    color: root.active-filter == 0 ? (root.dark ? #edf0e9 : root.accent) : root.ink;
-                                    font-weight: root.active-filter == 0 ? 600 : 500;
-                                    font-size: 13px;
-                                    vertical-alignment: center; horizontal-stretch: 1;
-                                }
-                                Text {
-                                    text: root.total-entry-count;
-                                    color: root.muted; font-size: 12px; vertical-alignment: center;
-                                }
-                            }
-                        }
-
-                        // Passkeys
-                        Rectangle {
-                            height: 32px;
-                            border-radius: 7px;
-                            background: root.active-filter == 1 ? root.accent-soft
-                                : f1-ta.has-hover ? root.surface-hover : transparent;
-                            f1-ta := TouchArea {
-                                mouse-cursor: pointer;
-                                clicked => { root.select-filter(1); }
-                            }
-                            HorizontalLayout {
-                                padding-left: 8px; padding-right: 8px; spacing: 8px;
-                                VerticalLayout {
-                                    alignment: center;
-                                    Image {
-                                        source: @image-url("icons/shield.svg");
-                                        width: 14px; height: 14px;
-                                        colorize: root.active-filter == 1 ? (root.dark ? #9cd4b3 : root.accent) : root.muted;
-                                    }
-                                }
-                                Text {
-                                    text: @tr("Passkeys");
-                                    color: root.active-filter == 1 ? (root.dark ? #edf0e9 : root.accent) : root.ink;
-                                    font-weight: root.active-filter == 1 ? 600 : 500;
-                                    font-size: 13px;
-                                    vertical-alignment: center; horizontal-stretch: 1;
-                                }
-                                Text {
-                                    text: root.passkey-count;
-                                    color: root.muted; font-size: 12px; vertical-alignment: center;
-                                }
-                            }
-                        }
-
-                        // Files / Attachments
-                        Rectangle {
-                            height: 32px;
-                            border-radius: 7px;
-                            background: root.active-filter == 2 ? root.accent-soft
-                                : f2-ta.has-hover ? root.surface-hover : transparent;
-                            f2-ta := TouchArea {
-                                mouse-cursor: pointer;
-                                clicked => { root.select-filter(2); }
-                            }
-                            HorizontalLayout {
-                                padding-left: 8px; padding-right: 8px; spacing: 8px;
-                                VerticalLayout {
-                                    alignment: center;
-                                    Image {
-                                        source: @image-url("icons/paperclip.svg");
-                                        width: 14px; height: 14px;
-                                        colorize: root.active-filter == 2 ? (root.dark ? #9cd4b3 : root.accent) : root.muted;
-                                    }
-                                }
-                                Text {
-                                    text: @tr("Files");
-                                    color: root.active-filter == 2 ? (root.dark ? #edf0e9 : root.accent) : root.ink;
-                                    font-weight: root.active-filter == 2 ? 600 : 500;
-                                    font-size: 13px;
-                                    vertical-alignment: center; horizontal-stretch: 1;
-                                }
-                                Text {
-                                    text: root.attachment-count;
-                                    color: root.muted; font-size: 12px; vertical-alignment: center;
-                                }
-                            }
-                        }
-
-                        // Trash
-                        Rectangle {
-                            height: 32px;
-                            border-radius: 7px;
-                            background: root.active-filter == 3 ? root.accent-soft
-                                : f3-ta.has-hover ? root.surface-hover : transparent;
-                            f3-ta := TouchArea {
-                                mouse-cursor: pointer;
-                                clicked => { root.select-filter(3); }
-                            }
-                            HorizontalLayout {
-                                padding-left: 8px; padding-right: 8px; spacing: 8px;
-                                VerticalLayout {
-                                    alignment: center;
-                                    Image {
-                                        source: @image-url("icons/trash.svg");
-                                        width: 14px; height: 14px;
-                                        colorize: root.active-filter == 3 ? (root.dark ? #9cd4b3 : root.accent) : root.muted;
-                                    }
-                                }
-                                Text {
-                                    text: @tr("Trash");
-                                    color: root.active-filter == 3 ? (root.dark ? #edf0e9 : root.accent) : root.ink;
-                                    font-weight: root.active-filter == 3 ? 600 : 500;
-                                    font-size: 13px;
-                                    vertical-alignment: center; horizontal-stretch: 1;
-                                }
-                                Text {
-                                    text: root.recycle-bin-count;
-                                    color: root.muted; font-size: 12px; vertical-alignment: center;
-                                }
-                            }
-                        }
-                    }
-
-                    Rectangle { height: 1px; background: root.line; }
-
-                    HorizontalLayout {
-                        padding-left: 6px; padding-right: 2px; padding-top: 2px;
-                        Text {
-                            text: @tr("GROUPS");
-                            color: root.muted; font-size: 11px; font-weight: 700;
-                            vertical-alignment: center; horizontal-stretch: 1;
-                        }
-                        Rectangle {
-                            width: 22px; height: 22px; border-radius: 5px;
-                            background: add-grp-ta.has-hover ? root.surface-hover : transparent;
-                            add-grp-ta := TouchArea {
-                                mouse-cursor: pointer;
-                                clicked => {
-                                    if (root.show-new-group-input) {
-                                        root.cancel-new-group();
-                                    } else {
-                                        root.show-new-group-input = true;
-                                    }
-                                }
-                            }
-                            Image {
-                                source: root.show-new-group-input ? @image-url("icons/close.svg") : @image-url("icons/plus.svg");
-                                width: 12px; height: 12px;
-                                x: (parent.width - self.width) / 2;
-                                y: (parent.height - self.height) / 2;
-                                colorize: root.muted;
-                            }
-                        }
-                    }
-                    if root.show-new-group-input: Rectangle {
-                        background: root.surface-alt;
-                        border-color: root.line;
-                        border-width: 1px;
-                        border-radius: 7px;
-                        VerticalLayout {
-                            padding: 8px;
-                            spacing: 6px;
-                            LineEdit {
-                                min-width: 0px;
-                                text <=> root.new-group-name;
-                                placeholder-text: "Group name…";
-                                enabled: !root.mutating;
-                                accepted => {
-                                    root.create-group(root.new-group-name);
-                                }
-                            }
-                            HorizontalLayout {
-                                spacing: 6px;
-                                Rectangle { horizontal-stretch: 1; background: transparent; }
-                                Button {
-                                    text: @tr("Cancel");
-                                    enabled: !root.mutating;
-                                    clicked => {
-                                        root.cancel-new-group();
-                                    }
-                                }
-                                Button {
-                                    primary: true;
-                                    text: @tr("Add");
-                                    enabled: !root.mutating && root.new-group-name != "";
-                                    clicked => {
-                                        root.create-group(root.new-group-name);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    ListView {
-                        vertical-stretch: 1;
-                        for grp in root.groups: Rectangle {
-                            height: 34px;
-                            background: transparent;
-                            Rectangle {
-                                x: 0px;
-                                y: 1px;
-                                width: parent.width - 4px;
-                                height: parent.height - 2px;
-                                background: grp.selected ? root.accent-soft
-                                    : grp-ta.has-hover ? root.surface-hover : transparent;
-                                border-radius: 7px;
-                                grp-ta := TouchArea {
-                                    mouse-cursor: pointer;
-                                    clicked => { root.select-group(grp.uuid); }
-                                }
-                                HorizontalLayout {
-                                    padding-left: 8px + grp.depth * 14px;
-                                    padding-right: 8px;
-                                    spacing: 7px;
-                                    VerticalLayout {
-                                        alignment: center;
-                                        Image {
-                                            source: grp.is-recycle-bin ? @image-url("icons/trash.svg") : @image-url("icons/folder.svg");
-                                            width: 14px; height: 14px;
-                                            colorize: grp.selected ? (root.dark ? #9cd4b3 : root.accent) : root.muted;
-                                        }
-                                    }
-                                    Text {
-                                        text: grp.name;
-                                        color: grp.selected ? (root.dark ? #edf0e9 : root.accent) : root.ink;
-                                        font-weight: grp.selected ? 600 : 500;
-                                        font-size: 13px;
-                                        vertical-alignment: center;
-                                        horizontal-stretch: 1;
-                                        overflow: elide;
-                                    }
-                                    Text {
-                                        text: grp.count;
-                                        color: root.muted;
-                                        font-size: 12px;
-                                        vertical-alignment: center;
-                                    }
-                                }
-                            }
-                        }
-                    }
+                // Left pane: docked in wide desktop mode (>= 1040px)
+                if root.layout-wide: WorkspaceSidebar {
+                    width: 216px;
+                    dark: root.dark;
+                    ink: root.ink;
+                    muted: root.muted;
+                    surface: root.surface;
+                    surface-alt: root.surface-alt;
+                    surface-hover: root.surface-hover;
+                    line: root.line;
+                    accent: root.accent;
+                    accent-soft: root.accent-soft;
+                    active-filter: root.active-filter;
+                    total-entry-count: root.total-entry-count;
+                    passkey-count: root.passkey-count;
+                    attachment-count: root.attachment-count;
+                    recycle-bin-count: root.recycle-bin-count;
+                    groups: root.groups;
+                    mutating: root.mutating;
+                    show-new-group-input <=> root.show-new-group-input;
+                    new-group-name <=> root.new-group-name;
+                    select-filter(idx) => { root.select-filter(idx); }
+                    select-group(id) => { root.select-group(id); }
+                    create-group(name) => { root.create-group(name); }
+                    cancel-new-group => { root.cancel-new-group(); }
                 }
-            }
 
-            Rectangle { width: 12px; background: transparent; }
+                if root.layout-wide: Rectangle { width: 12px; background: transparent; }
 
-            // Middle pane: Search + flat virtualized entry list (resizable width)
-            Rectangle {
-                width: min(max(root.entry-list-width, 220px), max(220px, root.width - 580px));
-                horizontal-stretch: 0;
-                background: root.surface;
-                border-color: root.line;
-                border-width: 1px;
-                border-radius: 10px;
-                VerticalLayout {
-                    padding: 10px;
-                    spacing: 8px;
+                // Middle pane: Search + flat virtualized entry list (resizable in wide/medium, full-width in compact list view)
+                if !root.layout-compact || (!root.compact-show-detail && !root.editing-entry): Rectangle {
+                    width: root.layout-compact ? parent.width
+                        : root.layout-wide
+                            ? min(max(root.entry-list-width, 220px), max(220px, root.width - 580px))
+                            : min(max(root.entry-list-width, 220px), max(220px, root.width - 360px));
+                    horizontal-stretch: root.layout-compact ? 1 : 0;
+                    background: root.surface;
+                    border-color: root.line;
+                    border-width: 1px;
+                    border-radius: 10px;
+                    VerticalLayout {
+                        padding: 10px;
+                        spacing: 8px;
 
-                    LineEdit {
-                        text <=> root.search-query;
-                        placeholder-text: "Search entries…";
-                        edited(val) => { root.search-changed(val); }
-                    }
-
-                    HorizontalLayout {
-                        padding-left: 4px;
-                        Text {
-                            text: root.matching-count == 1 ? "1 entry" : root.matching-count + " entries";
-                            color: root.muted; font-size: 12px; font-weight: 500;
-                            horizontal-stretch: 1;
-                            vertical-alignment: center;
+                        LineEdit {
+                            text <=> root.search-query;
+                            placeholder-text: "Search entries…";
+                            edited(val) => { root.search-changed(val); }
                         }
-                    }
 
-                    if root.entries.length == 0: VerticalLayout {
-                        vertical-stretch: 1;
-                        alignment: center;
-                        spacing: 10px;
                         HorizontalLayout {
-                            alignment: center;
-                            Image {
-                                source: @image-url("icons/search.svg");
-                                width: 24px; height: 24px;
-                                colorize: root.muted;
+                            padding-left: 4px;
+                            Text {
+                                text: root.matching-count == 1 ? "1 entry" : root.matching-count + " entries";
+                                color: root.muted; font-size: 12px; font-weight: 500;
+                                horizontal-stretch: 1;
+                                vertical-alignment: center;
                             }
                         }
-                        Text {
-                            text: @tr("No matching entries");
-                            color: root.muted;
-                            horizontal-alignment: center;
-                        }
-                    }
 
-                    if root.entries.length > 0: ListView {
-                        vertical-stretch: 1;
-                        for item in root.entries: Rectangle {
-                            height: 60px;
-                            background: transparent;
-                            Rectangle {
-                                x: 0px;
-                                y: 2px;
-                                width: parent.width - 6px;
-                                height: parent.height - 4px;
-                                background: item.selected ? root.accent-soft
-                                    : row-ta.has-hover ? root.surface-hover : transparent;
-                                border-radius: 8px;
-                                row-ta := TouchArea {
-                                    mouse-cursor: pointer;
-                                    clicked => { root.select-entry(item.uuid); }
+                        if root.entries.length == 0: VerticalLayout {
+                            vertical-stretch: 1;
+                            alignment: center;
+                            spacing: 10px;
+                            HorizontalLayout {
+                                alignment: center;
+                                Image {
+                                    source: @image-url("icons/search.svg");
+                                    width: 24px; height: 24px;
+                                    colorize: root.muted;
                                 }
-                                HorizontalLayout {
-                                    padding-left: 10px;
-                                    padding-right: 10px;
-                                    spacing: 10px;
+                            }
+                            Text {
+                                text: @tr("No matching entries");
+                                color: root.muted;
+                                horizontal-alignment: center;
+                            }
+                        }
 
-                                    VerticalLayout {
-                                        alignment: center;
-                                        Rectangle {
-                                            width: 32px; height: 32px;
-                                            border-radius: 8px;
-                                            background: item.selected
-                                                ? (root.dark ? #305c43 : #cfe3d7)
-                                                : (root.dark ? #2a332d : #eef2ee);
-                                            Image {
-                                                source: item.has-passkey ? @image-url("icons/shield.svg") : @image-url("icons/key.svg");
-                                                width: 15px; height: 15px;
-                                                x: (parent.width - self.width) / 2;
-                                                y: (parent.height - self.height) / 2;
-                                                colorize: item.has-passkey || item.selected
-                                                    ? (root.dark ? #9cd4b3 : root.accent)
-                                                    : root.muted;
+                        if root.entries.length > 0: ListView {
+                            vertical-stretch: 1;
+                            for item in root.entries: Rectangle {
+                                height: 60px;
+                                background: transparent;
+                                Rectangle {
+                                    x: 0px;
+                                    y: 2px;
+                                    width: parent.width - 6px;
+                                    height: parent.height - 4px;
+                                    background: item.selected ? root.accent-soft
+                                        : row-ta.has-hover ? root.surface-hover : transparent;
+                                    border-radius: 8px;
+                                    row-ta := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => {
+                                            root.select-entry(item.uuid);
+                                            if (root.layout-compact) {
+                                                root.compact-show-detail = true;
                                             }
                                         }
                                     }
+                                    HorizontalLayout {
+                                        padding-left: 10px;
+                                        padding-right: 10px;
+                                        spacing: 10px;
 
-                                    VerticalLayout {
-                                        horizontal-stretch: 1;
-                                        spacing: 2px;
-                                        alignment: center;
-                                        HorizontalLayout {
-                                            spacing: 6px;
-                                            Text {
-                                                text: item.title != "" ? item.title : "(Untitled)";
-                                                color: root.ink; font-weight: 600; font-size: 14px;
-                                                horizontal-stretch: 1;
-                                                overflow: elide;
-                                                vertical-alignment: center;
+                                        VerticalLayout {
+                                            alignment: center;
+                                            Rectangle {
+                                                width: 32px; height: 32px;
+                                                border-radius: 8px;
+                                                background: item.selected
+                                                    ? (root.dark ? #305c43 : #cfe3d7)
+                                                    : (root.dark ? #2a332d : #eef2ee);
+                                                Image {
+                                                    source: item.has-passkey ? @image-url("icons/shield.svg") : @image-url("icons/key.svg");
+                                                    width: 15px; height: 15px;
+                                                    x: (parent.width - self.width) / 2;
+                                                    y: (parent.height - self.height) / 2;
+                                                    colorize: item.has-passkey || item.selected
+                                                        ? (root.dark ? #9cd4b3 : root.accent)
+                                                        : root.muted;
+                                                }
                                             }
-                                            if item.has-passkey: VerticalLayout {
-                                                alignment: center;
-                                                Rectangle {
-                                                    height: 18px;
-                                                    border-radius: 5px;
-                                                    background: root.dark ? #2d4c3b : #dceee3;
-                                                    HorizontalLayout {
-                                                        padding-left: 6px; padding-right: 6px;
-                                                        Text {
-                                                            text: "Passkey";
-                                                            color: root.dark ? #9cd4b3 : root.accent;
-                                                            font-size: 10px; font-weight: 700;
-                                                            vertical-alignment: center;
+                                        }
+
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            spacing: 2px;
+                                            alignment: center;
+                                            HorizontalLayout {
+                                                spacing: 6px;
+                                                Text {
+                                                    text: item.title != "" ? item.title : "(Untitled)";
+                                                    color: root.ink; font-weight: 600; font-size: 14px;
+                                                    horizontal-stretch: 1;
+                                                    overflow: elide;
+                                                    vertical-alignment: center;
+                                                }
+                                                if item.has-passkey: VerticalLayout {
+                                                    alignment: center;
+                                                    Rectangle {
+                                                        height: 18px;
+                                                        border-radius: 5px;
+                                                        background: root.dark ? #2d4c3b : #dceee3;
+                                                        HorizontalLayout {
+                                                            padding-left: 6px; padding-right: 6px;
+                                                            Text {
+                                                                text: "Passkey";
+                                                                color: root.dark ? #9cd4b3 : root.accent;
+                                                                font-size: 10px; font-weight: 700;
+                                                                vertical-alignment: center;
+                                                            }
                                                         }
                                                     }
                                                 }
-                                            }
-                                            if item.attachment-count > 0: HorizontalLayout {
-                                                spacing: 3px;
-                                                VerticalLayout {
-                                                    alignment: center;
-                                                    Image {
-                                                        source: @image-url("icons/paperclip.svg");
-                                                        width: 11px; height: 11px;
-                                                        colorize: root.muted;
+                                                if item.attachment-count > 0: HorizontalLayout {
+                                                    spacing: 3px;
+                                                    VerticalLayout {
+                                                        alignment: center;
+                                                        Image {
+                                                            source: @image-url("icons/paperclip.svg");
+                                                            width: 11px; height: 11px;
+                                                            colorize: root.muted;
+                                                        }
+                                                    }
+                                                    Text {
+                                                        text: item.attachment-count;
+                                                        color: root.muted; font-size: 11px;
+                                                        vertical-alignment: center;
                                                     }
                                                 }
-                                                Text {
-                                                    text: item.attachment-count;
-                                                    color: root.muted; font-size: 11px;
-                                                    vertical-alignment: center;
-                                                }
                                             }
-                                        }
-                                        Text {
-                                            text: item.username != "" ? item.username : item.url;
-                                            color: root.muted; font-size: 12px;
-                                            overflow: elide;
+                                            Text {
+                                                text: item.username != "" ? item.username : item.url;
+                                                color: root.muted; font-size: 12px;
+                                                overflow: elide;
+                                            }
                                         }
                                     }
                                 }
@@ -2308,43 +2445,42 @@ export component AppWindow inherits Window {
                         }
                     }
                 }
-            }
 
-            // Resizable vertical splitter between Entry List and Entry Detail
-            Rectangle {
-                width: 12px;
-                background: transparent;
-                splitter-ta := TouchArea {
-                    mouse-cursor: col-resize;
-                    moved => {
-                        if (self.pressed) {
-                            root.entry-list-width = min(
-                                max(root.entry-list-width + (self.mouse-x - self.pressed-x), 220px),
-                                max(220px, root.width - 580px)
-                            );
+                // Resizable vertical splitter between Entry List and Entry Detail (wide & medium modes)
+                if !root.layout-compact: Rectangle {
+                    width: 12px;
+                    background: transparent;
+                    splitter-ta := TouchArea {
+                        mouse-cursor: col-resize;
+                        moved => {
+                            if (self.pressed) {
+                                root.entry-list-width = min(
+                                    max(root.entry-list-width + (self.mouse-x - self.pressed-x), 220px),
+                                    max(220px, root.width - (root.layout-wide ? 580px : 360px))
+                                );
+                            }
                         }
                     }
+                    Rectangle {
+                        width: splitter-ta.has-hover || splitter-ta.pressed ? 3px : 2px;
+                        height: splitter-ta.has-hover || splitter-ta.pressed ? 44px : 28px;
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 2px;
+                        background: splitter-ta.pressed ? root.accent
+                            : splitter-ta.has-hover ? root.muted
+                            : root.line;
+                    }
                 }
-                Rectangle {
-                    width: splitter-ta.has-hover || splitter-ta.pressed ? 3px : 2px;
-                    height: splitter-ta.has-hover || splitter-ta.pressed ? 44px : 28px;
-                    x: (parent.width - self.width) / 2;
-                    y: (parent.height - self.height) / 2;
-                    border-radius: 2px;
-                    background: splitter-ta.pressed ? root.accent
-                        : splitter-ta.has-hover ? root.muted
-                        : root.line;
-                }
-            }
 
-            // Right pane: Entry detail inspector or Entry Editor
-            Rectangle {
-                min-width: 300px;
-                horizontal-stretch: 1;
-                background: root.surface;
-                border-color: root.line;
-                border-width: 1px;
-                border-radius: 10px;
+                // Right pane: Entry detail inspector or Entry Editor
+                if !root.layout-compact || root.compact-show-detail || root.editing-entry: Rectangle {
+                    min-width: root.layout-compact ? 0px : 280px;
+                    horizontal-stretch: 1;
+                    background: root.surface;
+                    border-color: root.line;
+                    border-width: 1px;
+                    border-radius: 10px;
 
                 if root.editing-entry: ScrollView {
                     VerticalLayout {
@@ -2465,9 +2601,20 @@ export component AppWindow inherits Window {
 
                 if !root.editing-entry && root.has-selected-entry: ScrollView {
                     VerticalLayout {
-                        padding: 24px;
-                        spacing: 20px;
+                        padding: root.layout-compact ? 16px : 24px;
+                        spacing: root.layout-compact ? 16px : 20px;
                         alignment: start;
+
+                        if root.layout-compact: HorizontalLayout {
+                            spacing: 8px;
+                            Button {
+                                text: @tr("Entries");
+                                icon: @image-url("icons/chevron-left.svg");
+                                colorize-icon: true;
+                                clicked => { root.compact-show-detail = false; }
+                            }
+                            Rectangle { horizontal-stretch: 1; background: transparent; }
+                        }
 
                         HorizontalLayout {
                             spacing: 12px;
@@ -2752,6 +2899,60 @@ export component AppWindow inherits Window {
                             }
                         }
                     }
+                }
+            }
+            }
+
+            // Collapsible sidebar drawer overlay (medium & compact widths)
+            if !root.layout-wide && root.sidebar-drawer-open: Rectangle {
+                width: 100%;
+                height: 100%;
+                background: root.dark ? #00000088 : #141c1755;
+                border-radius: 10px;
+                TouchArea {
+                    clicked => { root.sidebar-drawer-open = false; }
+                }
+                WorkspaceSidebar {
+                    x: 0px;
+                    y: 0px;
+                    width: min(244px, parent.width - 32px);
+                    height: 100%;
+                    dark: root.dark;
+                    ink: root.ink;
+                    muted: root.muted;
+                    surface: root.surface;
+                    surface-alt: root.surface-alt;
+                    surface-hover: root.surface-hover;
+                    line: root.line;
+                    accent: root.accent;
+                    accent-soft: root.accent-soft;
+                    active-filter: root.active-filter;
+                    total-entry-count: root.total-entry-count;
+                    passkey-count: root.passkey-count;
+                    attachment-count: root.attachment-count;
+                    recycle-bin-count: root.recycle-bin-count;
+                    groups: root.groups;
+                    mutating: root.mutating;
+                    show-new-group-input <=> root.show-new-group-input;
+                    new-group-name <=> root.new-group-name;
+                    show-close: true;
+                    close-drawer => { root.sidebar-drawer-open = false; }
+                    select-filter(idx) => {
+                        root.sidebar-drawer-open = false;
+                        if (root.layout-compact) {
+                            root.compact-show-detail = false;
+                        }
+                        root.select-filter(idx);
+                    }
+                    select-group(id) => {
+                        root.sidebar-drawer-open = false;
+                        if (root.layout-compact) {
+                            root.compact-show-detail = false;
+                        }
+                        root.select-group(id);
+                    }
+                    create-group(name) => { root.create-group(name); }
+                    cancel-new-group => { root.cancel-new-group(); }
                 }
             }
         }

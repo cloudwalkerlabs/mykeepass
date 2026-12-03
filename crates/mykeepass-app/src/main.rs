@@ -1,21 +1,28 @@
 //! MyKeePass desktop application entry point (Slint).
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::process::ExitCode;
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use mykeepass_app::cli::{CliCommand, VERSION, help_text, parse_args};
-use mykeepass_app::{DialogWindows, handle_event, native_window, wire_callbacks};
+use mykeepass_app::{
+    DialogWindows, handle_event, handle_tray_action, native_window, show_and_focus_window,
+    tray_status_from_ui, wire_callbacks,
+};
 use mykeepass_app_model::{AppCommand, AppController, ControllerConfig};
 use mykeepass_desktop_config::AppPaths;
-use mykeepass_platform_desktop::build_secret_store;
-use slint::ComponentHandle;
+use mykeepass_platform_desktop::{
+    TRAY_ICON_PNG, TRAY_ICON_TEMPLATE_PNG, TrayController, TrayStatus, build_secret_store,
+    decode_png_rgba,
+};
+use slint::{CloseRequestResponse, ComponentHandle, Timer, TimerMode};
 
 thread_local! {
     static ACTIVE_DIALOGS: RefCell<Option<Rc<DialogWindows>>> = const { RefCell::new(None) };
+    static ACTIVE_TRAY: RefCell<Option<TrayController>> = const { RefCell::new(None) };
 }
 
 fn main() -> ExitCode {
@@ -45,6 +52,86 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
+}
+
+fn spawn_tray_async(
+    ui: &mykeepass_slint_view::AppWindow,
+    tray_active: &Rc<Cell<bool>>,
+    start_hidden: bool,
+) {
+    let weak = ui.as_weak();
+    let tray_active_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let tray_active_flag_worker = Arc::clone(&tray_active_flag);
+    let tray_active_ui = Rc::clone(tray_active);
+
+    // Sync the AtomicBool -> Rc<Cell<bool>> inside the event loop callback below.
+    let _ = std::thread::Builder::new()
+        .name("mykeepass-tray-init".to_owned())
+        .spawn(move || {
+            let png = if cfg!(target_os = "macos") {
+                TRAY_ICON_TEMPLATE_PNG
+            } else {
+                TRAY_ICON_PNG
+            };
+            let decoded = match decode_png_rgba(png) {
+                Ok(icon) => icon,
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to decode tray icon PNG");
+                    return;
+                }
+            };
+
+            #[cfg(target_os = "linux")]
+            let linux_tray = match TrayController::spawn_with_icon(&TrayStatus::default(), decoded)
+            {
+                Ok(ctrl) => ctrl,
+                Err(err) => {
+                    tracing::debug!(error = %err, "Linux tray init failed");
+                    None
+                }
+            };
+
+            let _ = slint::invoke_from_event_loop(move || {
+                let Some(ui) = weak.upgrade() else { return };
+                let initial_status = tray_status_from_ui(&ui);
+
+                #[cfg(target_os = "linux")]
+                let controller = linux_tray.inspect(|ctrl| ctrl.update_status(&initial_status));
+
+                #[cfg(not(target_os = "linux"))]
+                let controller = match TrayController::spawn_with_icon(&initial_status, decoded) {
+                    Ok(ctrl) => ctrl,
+                    Err(err) => {
+                        tracing::debug!(error = %err, "Desktop tray init failed");
+                        None
+                    }
+                };
+
+                let has_tray = controller.is_some();
+                tray_active_flag_worker.store(has_tray, std::sync::atomic::Ordering::Release);
+                ACTIVE_TRAY.with(|slot| {
+                    *slot.borrow_mut() = controller;
+                });
+                if !has_tray && start_hidden {
+                    show_and_focus_window(&ui);
+                }
+            });
+        });
+
+    // Keep the Rc<Cell<bool>> synchronized with the tray init flag on window close.
+    let tray_active_for_close = tray_active_ui;
+    let tray_flag_for_close = tray_active_flag;
+    ui.window().on_close_requested(move || {
+        let active = tray_active_for_close.get()
+            || tray_flag_for_close.load(std::sync::atomic::Ordering::Acquire);
+        if active {
+            tray_active_for_close.set(true);
+            CloseRequestResponse::HideWindow
+        } else {
+            let _ = slint::quit_event_loop();
+            CloseRequestResponse::HideWindow
+        }
+    });
 }
 
 fn run_gui(launch: mykeepass_app::cli::LaunchOptions) -> Result<(), Box<dyn std::error::Error>> {
@@ -87,9 +174,49 @@ fn run_gui(launch: mykeepass_app::cli::LaunchOptions) -> Result<(), Box<dyn std:
     }
 
     wire_callbacks(&ui, &controller, &dialogs, &paths_for_ui);
+
+    let tray_active = Rc::new(Cell::new(false));
+    spawn_tray_async(&ui, &tray_active, launch.start_minimized);
+
+    // Poll system tray actions and mirror live lock/sync state to the tray tooltip/menu.
+    let tray_timer = Timer::default();
+    {
+        let weak = ui.as_weak();
+        let ctrl = Arc::clone(&controller);
+        let last_status = RefCell::new(TrayStatus::default());
+        tray_timer.start(TimerMode::Repeated, Duration::from_millis(150), move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let mut actions = Vec::new();
+            let current_status = tray_status_from_ui(&ui);
+            ACTIVE_TRAY.with(|slot| {
+                if let Some(tray) = slot.borrow().as_ref() {
+                    while let Some(action) = tray.try_recv() {
+                        actions.push(action);
+                    }
+                    let mut prev = last_status.borrow_mut();
+                    if *prev != current_status {
+                        tray.update_status(&current_status);
+                        *prev = current_status;
+                    }
+                }
+            });
+            for action in actions {
+                handle_tray_action(&ui, &ctrl, action);
+            }
+        });
+    }
+
     controller.submit(AppCommand::LoadStartup { page: 0 });
 
-    let result = ui.run();
+    if !launch.start_minimized {
+        ui.show()?;
+    }
+
+    let result = slint::run_event_loop_until_quit();
+    tray_timer.stop();
+    ACTIVE_TRAY.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
     dialogs.hide_all();
     ACTIVE_DIALOGS.with(|slot| {
         *slot.borrow_mut() = None;
