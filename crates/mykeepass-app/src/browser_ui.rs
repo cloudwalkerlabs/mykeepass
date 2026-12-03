@@ -71,6 +71,14 @@ pub fn socket_path_for_paths(paths: &AppPaths) -> PathBuf {
         return default_socket_path();
     }
 
+    #[cfg(unix)]
+    {
+        let candidate = paths.config_dir.join("ipc").join("browser.sock");
+        if candidate.as_os_str().len() < 96 {
+            return candidate;
+        }
+    }
+
     let mut hasher = DefaultHasher::new();
     paths.config_dir.hash(&mut hasher);
     let id = hasher.finish();
@@ -296,14 +304,13 @@ impl BrowserBridge {
                 if bridge.enabled.get()
                     && let Some(ui) = weak_ui.upgrade()
                 {
-                    match bind_result {
-                        Ok(Ok(server)) => bridge.install(server, &ui, &handle, rx),
-                        _ => {
-                            if let Ok(Err(error)) = bind_result {
-                                tracing::warn!(%error, "failed to start browser integration IPC server");
-                            }
-                            ui.set_notice("Browser integration could not start".into());
+                    if let Ok(Ok(server)) = bind_result {
+                        bridge.install(server, &ui, &handle, rx);
+                    } else {
+                        if let Ok(Err(error)) = bind_result {
+                            tracing::warn!(%error, "failed to start browser integration IPC server");
                         }
+                        ui.set_notice("Browser integration could not start".into());
                     }
                 }
             }

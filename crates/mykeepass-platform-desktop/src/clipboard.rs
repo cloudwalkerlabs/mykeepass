@@ -108,7 +108,28 @@ impl ClipboardBackend for ArboardClipboard {
     }
 
     fn set_text(&self, text: &str) -> Result<(), PlatformError> {
-        self.with_clipboard(|cb| cb.set_text(text.to_owned()))
+        self.with_clipboard(|cb| {
+            let write = cb.set();
+            #[cfg(target_os = "linux")]
+            let write = {
+                use arboard::SetExtLinux as _;
+                write.exclude_from_history()
+            };
+            #[cfg(target_os = "macos")]
+            let write = {
+                use arboard::SetExtApple as _;
+                write.exclude_from_history()
+            };
+            #[cfg(target_os = "windows")]
+            let write = {
+                use arboard::SetExtWindows as _;
+                write
+                    .exclude_from_monitoring()
+                    .exclude_from_cloud()
+                    .exclude_from_history()
+            };
+            write.text(text.to_owned())
+        })
     }
 
     fn clear(&self) -> Result<(), PlatformError> {

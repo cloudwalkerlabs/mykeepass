@@ -84,7 +84,7 @@ export component SettingsDialog inherits Dialog {
     in-out property <string> settings-webdav-user;
     in-out property <string> settings-webdav-secret;
     in-out property <bool> settings-webdav-show-secret: false;
-    in-out property <bool> settings-webdav-accept-invalid-certs: false;
+    in-out property <string> settings-webdav-ca-path;
     in property <string> vault-provider-label;
     in property <string> sync-state: "synced"; // "synced" | "pending" | "syncing" | "error"
     in property <string> sync-label: "Synced";
@@ -100,7 +100,7 @@ export component SettingsDialog inherits Dialog {
     callback cancel-settings();
     callback sync-now();
     callback switch-storage-local(string);
-    callback switch-storage-webdav(string, string, string, string, bool);
+    callback switch-storage-webdav(string, string, string, string, string);
     callback toggle-biometric-enrollment();
     callback browser-manifest-action(int);
     callback dark-toggled(bool);
@@ -392,10 +392,8 @@ export component SettingsDialog inherits Dialog {
                             }
                         }
 
-                        CheckBox {
-                            text: @tr("Trust self-signed / insecure HTTPS certificates");
-                            checked <=> root.settings-webdav-accept-invalid-certs;
-                        }
+                        Text { text: @tr("Custom root CA (optional PEM file)"); color: root.ink; }
+                        LineEdit { text <=> root.settings-webdav-ca-path; }
 
                         HorizontalLayout {
                             Rectangle { horizontal-stretch: 1; background: transparent; }
@@ -412,7 +410,7 @@ export component SettingsDialog inherits Dialog {
                                         root.settings-webdav-path,
                                         root.settings-webdav-user,
                                         root.settings-webdav-secret,
-                                        root.settings-webdav-accept-invalid-certs,
+                                        root.settings-webdav-ca-path,
                                     );
                                     root.settings-webdav-secret = "";
                                     root.settings-webdav-show-secret = false;
@@ -1147,6 +1145,7 @@ export component AppWindow inherits Window {
     in-out property <string> screen: "startup"; // "startup" | "onboarding" | "unlock" | "workspace"
     in-out property <bool> dark: false;
     in property <bool> busy: true;
+    in property <bool> lock-cleanup-failed: false;
     in property <string> busy-message: "Loading your vault registry…";
     in-out property <string> error;
     in property <string> notice;
@@ -1165,7 +1164,7 @@ export component AppWindow inherits Window {
     in-out property <string> form-webdav-path: "vault.kdbx";
     in-out property <string> form-webdav-user;
     in-out property <string> form-webdav-secret;
-    in-out property <bool> form-webdav-accept-invalid-certs: false;
+    in-out property <string> form-webdav-ca-path;
     in-out property <string> form-password;
     in-out property <string> form-keyfile;
     in-out property <bool> form-show-password: false;
@@ -1282,6 +1281,7 @@ export component AppWindow inherits Window {
     callback sync-now();
     callback copy-username();
     callback copy-password();
+    callback toggle-password-reveal();
     callback clear-clipboard();
     callback open-settings();
     callback quit-app();
@@ -1507,7 +1507,7 @@ export component AppWindow inherits Window {
 
         if !root.busy && root.error != "": VerticalLayout {
             alignment: center; spacing: 16px; vertical-stretch: 1;
-            Text { text: @tr("Unable to load vaults"); color: root.ink; font-size: 22px; horizontal-alignment: center; }
+            Text { text: root.lock-cleanup-failed ? @tr("Unable to finish locking") : @tr("Unable to load vaults"); color: root.ink; font-size: 22px; horizontal-alignment: center; }
             Text { text: root.error; color: root.danger; wrap: word-wrap; horizontal-alignment: center; }
             HorizontalLayout {
                 alignment: center;
@@ -1817,11 +1817,8 @@ export component AppWindow inherits Window {
                                 }
                             }
                         }
-                        CheckBox {
-                            text: @tr("Trust self-signed / insecure HTTPS certificates");
-                            checked <=> root.form-webdav-accept-invalid-certs;
-                            enabled: !root.busy;
-                        }
+                        Text { text: @tr("Custom root CA (optional PEM file)"); color: root.ink; }
+                        LineEdit { text <=> root.form-webdav-ca-path; enabled: !root.busy; }
                     }
 
                     VerticalLayout {
@@ -2882,7 +2879,7 @@ export component AppWindow inherits Window {
                                             icon: root.detail-password-revealed ? @image-url("icons/eye-off.svg") : @image-url("icons/eye.svg");
                                             icon-size: 15px;
                                             colorize-icon: true;
-                                            clicked => { root.detail-password-revealed = !root.detail-password-revealed; }
+                                            clicked => { root.toggle-password-reveal(); }
                                         }
                                     }
                                 }

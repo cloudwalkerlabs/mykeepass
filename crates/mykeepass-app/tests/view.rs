@@ -301,6 +301,7 @@ fn software_layouts_about_and_s1_workspace() -> Result<(), Box<dyn std::error::E
         "Auto-selected entry must populate detail-entry-uuid so Delete works immediately"
     );
     assert!(!ui.get_detail_password_revealed());
+    assert!(ui.get_detail_password().is_empty());
 
     let ws_light = render(&window, 1160, 760);
     assert!(ui.get_layout_wide());
@@ -503,7 +504,7 @@ fn software_layouts_about_and_s1_workspace() -> Result<(), Box<dyn std::error::E
     settings_dlg.set_settings_webdav_url("https://dav.example.internal/files".into());
     settings_dlg.set_settings_webdav_path("vault.kdbx".into());
     settings_dlg.set_settings_webdav_user("alice".into());
-    settings_dlg.set_settings_webdav_accept_invalid_certs(true);
+    settings_dlg.set_settings_webdav_ca_path("/tmp/dav-test-root.pem".into());
     let settings_storage = render(&settings_win, 640, 640);
     assert_ne!(settings_gen.as_bytes(), settings_storage.as_bytes());
     capture("s3-settings-storage", &settings_storage)?;

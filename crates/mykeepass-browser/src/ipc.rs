@@ -246,7 +246,11 @@ fn reserve_socket_path(path: &Path) -> Result<std::fs::File, BrowserError> {
     let parent = path
         .parent()
         .ok_or_else(|| BrowserError::Ipc("browser socket has no parent directory".into()))?;
-    match std::fs::DirBuilder::new().mode(0o700).create(parent) {
+    match std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(parent)
+    {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(error) => {

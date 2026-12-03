@@ -67,7 +67,8 @@ fn protected(value: impl Into<String>) -> EntryValue {
 }
 
 async fn recv_timeout(rx: &mut UnboundedReceiver<AppEvent>) -> Result<AppEvent, String> {
-    tokio::time::timeout(Duration::from_secs(15), rx.recv())
+    // Debug builds serialize the real fixture and production KDFs across these tests.
+    tokio::time::timeout(Duration::from_secs(45), rx.recv())
         .await
         .map_err(|_| "Timed out waiting for AppEvent".to_owned())?
         .ok_or_else(|| "AppEvent channel closed".to_owned())

@@ -58,6 +58,8 @@ pub struct StartupSnapshot {
     pub dark: bool,
     /// Whether browser Native Messaging IPC integration is enabled in config.
     pub browser_integration_enabled: bool,
+    /// Configured idle lock timeout in minutes, or zero to disable it.
+    pub auto_lock_minutes: u64,
     /// Zero-based registry page, clamped after removals.
     pub page: i32,
     /// Total registry pages (at least 1).
@@ -412,6 +414,8 @@ pub enum AppEvent {
     },
     /// A password or passphrase was generated off the UI thread.
     SecretGenerated {
+        /// Session epoch at admission.
+        epoch: u64,
         /// Operation ID.
         op_id: u64,
         /// Generated secret + entropy metadata, or error.
@@ -628,6 +632,9 @@ pub struct AppController {
     latest_query_id: Arc<AtomicU64>,
     unlock_in_flight: Arc<AtomicBool>,
     unlock_cancelled: Arc<AtomicBool>,
+    lock_in_flight: Arc<AtomicBool>,
+    pending_lock_save: Arc<StdMutex<Option<VaultWorker>>>,
+    file_writes: Arc<AsyncMutex<()>>,
     active_session: Arc<StdMutex<Option<ActiveSession>>>,
     sink: EventCallback,
 }
@@ -674,6 +681,9 @@ impl AppController {
             latest_query_id: Arc::new(AtomicU64::new(0)),
             unlock_in_flight: Arc::new(AtomicBool::new(false)),
             unlock_cancelled: Arc::new(AtomicBool::new(false)),
+            lock_in_flight: Arc::new(AtomicBool::new(false)),
+            pending_lock_save: Arc::new(StdMutex::new(None)),
+            file_writes: Arc::new(AsyncMutex::new(())),
             active_session: Arc::new(StdMutex::new(None)),
             sink,
         })
@@ -1011,6 +1021,7 @@ impl AppController {
         });
     }
 
+    #[allow(clippy::too_many_lines)]
     fn spawn_open_managed(
         &self,
         op_id: u64,
@@ -1019,6 +1030,19 @@ impl AppController {
         keyfile: Option<PathBuf>,
         webdav_secret: SecretString,
     ) {
+        if self.lock_in_flight.load(Ordering::Acquire)
+            || self
+                .pending_lock_save
+                .lock()
+                .map_or(true, |pending| pending.is_some())
+        {
+            (self.sink)(AppEvent::VaultOpened {
+                epoch: self.session_epoch(),
+                op_id,
+                result: Err("Finish the pending lock operation before opening a vault".into()),
+            });
+            return;
+        }
         // Reject duplicate concurrent unlock/create submissions.
         if self
             .unlock_in_flight
@@ -1102,10 +1126,17 @@ impl AppController {
                         sink: Arc::clone(&sink),
                         config: auto_sync,
                     });
-                    if let Ok(mut guard) = active_session.lock()
-                        && let Some(prev) = guard.replace(session)
                     {
-                        let _ = prev.shutdown_tx.send(true);
+                        let Ok(mut guard) = active_session.lock() else {
+                            return;
+                        };
+                        if session_epoch.load(Ordering::Acquire) != epoch {
+                            let _ = session.shutdown_tx.send(true);
+                            return;
+                        }
+                        if let Some(prev) = guard.replace(session) {
+                            let _ = prev.shutdown_tx.send(true);
+                        }
                     }
                     sink(AppEvent::VaultOpened {
                         epoch,
@@ -1186,6 +1217,9 @@ impl AppController {
     }
 
     fn spawn_lock(&self) {
+        if self.lock_in_flight.swap(true, Ordering::AcqRel) {
+            return;
+        }
         let new_epoch = self.session_epoch.fetch_add(1, Ordering::AcqRel) + 1;
         self.unlock_cancelled.store(true, Ordering::Release);
 
@@ -1194,49 +1228,67 @@ impl AppController {
             .lock()
             .ok()
             .and_then(|mut guard| guard.take());
-        if let Some(session) = &previous {
+        let worker = if let Some(session) = previous {
             let _ = session.shutdown_tx.send(true);
-        }
+            Some(VaultWorker::new(session.vault))
+        } else {
+            self.pending_lock_save
+                .lock()
+                .ok()
+                .and_then(|mut pending| pending.take())
+        };
         let clipboard = Arc::clone(&self.clipboard);
+        let pending_lock_save = Arc::clone(&self.pending_lock_save);
+        let file_writes = Arc::clone(&self.file_writes);
+        let lock_in_flight = Arc::clone(&self.lock_in_flight);
         let sink = Arc::clone(&self.sink);
 
         self.spawn_task(async move {
-            let result = if let Some(session) = previous {
-                VaultWorker::new(session.vault)
+            let mut result = Ok("Vault locked".to_owned());
+            if let Some(worker) = worker {
+                let saved = worker
                     .run(|vault| {
-                        let save_res = if vault.is_dirty() {
-                            vault.save().map_err(|e| e.to_string())
-                        } else {
-                            Ok(())
-                        };
+                        if vault.is_dirty() {
+                            vault.save()?;
+                        }
                         vault.lock();
-                        Ok(save_res)
+                        Ok(())
                     })
-                    .await
-                    .map_err(|e| e.to_string())
-                    .and_then(std::convert::identity)
-                    .map(|()| "Vault locked".to_owned())
-            } else {
-                Ok("Vault locked".to_owned())
-            };
-
-            // Clipboard cleanup runs independently after the decrypted vault is dropped.
-            let clip_status = tokio::task::spawn_blocking(move || {
-                clipboard
-                    .lock()
-                    .ok()
-                    .and_then(|mut tracker| tracker.has_owned().then(|| tracker.clear_if_owned()))
-            })
-            .await
-            .ok()
-            .flatten();
-            if let Some(status) = clip_status {
-                sink(AppEvent::ClipboardUpdated { status });
+                    .await;
+                if let Err(error) = saved {
+                    if let Ok(mut pending) = pending_lock_save.lock() {
+                        *pending = Some(worker);
+                    }
+                    result = Err(format!(
+                        "Saving before lock failed. Retry lock to save pending changes. {error}"
+                    ));
+                }
             }
 
+            let clipboard_result = tokio::task::spawn_blocking(move || {
+                clipboard
+                    .lock()
+                    .map(|mut tracker| tracker.has_owned().then(|| tracker.clear_if_owned()))
+                    .map_err(|_| "Clipboard worker could not complete cleanup".to_owned())
+            })
+            .await
+            .map_err(|_| "Clipboard worker could not complete cleanup".to_owned())
+            .and_then(std::convert::identity);
+            let cleanup = match clipboard_result {
+                Ok(None) => Ok(()),
+                Ok(Some(status)) => {
+                    let error = status.error.clone();
+                    sink(AppEvent::ClipboardUpdated { status });
+                    error.map_or(Ok(()), Err)
+                }
+                Err(error) => Err(error),
+            };
+            // File exports admitted before lock finish before the lock receipt.
+            drop(file_writes.lock().await);
+            lock_in_flight.store(false, Ordering::Release);
             sink(AppEvent::VaultLocked {
                 epoch: new_epoch,
-                result,
+                result: result.and_then(|message| cleanup.map(|()| message)),
             });
         });
     }
@@ -1266,11 +1318,15 @@ impl AppController {
             )
         };
         let session_epoch = Arc::clone(&self.session_epoch);
+        let worker_epoch = Arc::clone(&session_epoch);
         let sink = Arc::clone(&self.sink);
 
         self.spawn_task(async move {
             let res = VaultWorker::new(vault)
                 .run(move |service| {
+                    if worker_epoch.load(Ordering::Acquire) != epoch {
+                        return Err(mykeepass_core::VaultError::Locked);
+                    }
                     let (notice, selected) = match op(service) {
                         Ok(val) => val,
                         Err(err) => return Ok(Err(err)),
@@ -1333,6 +1389,7 @@ impl AppController {
     }
 
     fn spawn_generate_password(&self, op_id: u64, cfg: PasswordConfig) {
+        let epoch = self.session_epoch();
         let sink = Arc::clone(&self.sink);
         self.spawn_task(async move {
             let result = tokio::task::spawn_blocking(move || {
@@ -1341,11 +1398,16 @@ impl AppController {
             .await
             .map_err(|e| format!("Generator worker failed: {e}"))
             .and_then(std::convert::identity);
-            sink(AppEvent::SecretGenerated { op_id, result });
+            sink(AppEvent::SecretGenerated {
+                epoch,
+                op_id,
+                result,
+            });
         });
     }
 
     fn spawn_generate_passphrase(&self, op_id: u64, cfg: PassphraseConfig) {
+        let epoch = self.session_epoch();
         let sink = Arc::clone(&self.sink);
         self.spawn_task(async move {
             let result = tokio::task::spawn_blocking(move || {
@@ -1354,14 +1416,27 @@ impl AppController {
             .await
             .map_err(|e| format!("Generator worker failed: {e}"))
             .and_then(std::convert::identity);
-            sink(AppEvent::SecretGenerated { op_id, result });
+            sink(AppEvent::SecretGenerated {
+                epoch,
+                op_id,
+                result,
+            });
         });
     }
 
     fn spawn_generate_keyfile(&self, op_id: u64, output_path: PathBuf) {
+        let epoch = self.session_epoch();
+        let session_epoch = Arc::clone(&self.session_epoch);
+        let file_writes = Arc::clone(&self.file_writes);
         let sink = Arc::clone(&self.sink);
         self.spawn_task(async move {
+            let file_write = file_writes.lock_owned().await;
+            let worker_epoch = Arc::clone(&session_epoch);
             let result = tokio::task::spawn_blocking(move || {
+                let _file_write = file_write;
+                if worker_epoch.load(Ordering::Acquire) != epoch {
+                    return Err("Keyfile request was cancelled".into());
+                }
                 let (_kf, xml) = KeyFile::generate_v2();
                 mykeepass_kdbx::atomic_write(&output_path, xml.as_bytes())
                     .map_err(|e| format!("Failed to write keyfile: {e}"))?;
@@ -1370,7 +1445,9 @@ impl AppController {
             .await
             .map_err(|e| format!("Keyfile worker failed: {e}"))
             .and_then(std::convert::identity);
-            sink(AppEvent::KeyFileGenerated { op_id, result });
+            if session_epoch.load(Ordering::Acquire) == epoch {
+                sink(AppEvent::KeyFileGenerated { op_id, result });
+            }
         });
     }
 
@@ -1408,7 +1485,7 @@ impl AppController {
         self.spawn_task(async move {
             // Read file into a Zeroizing buffer on the blocking pool before acquiring the vault lock.
             let read_res = tokio::task::spawn_blocking(move || {
-                std::fs::read(&source_path)
+                mykeepass_kdbx::read_vault_file(&source_path)
                     .map(Zeroizing::new)
                     .map_err(|e| format!("Failed to read attachment file: {e}"))
             })
@@ -1435,8 +1512,12 @@ impl AppController {
                 return;
             }
 
+            let worker_epoch = Arc::clone(&session_epoch);
             let commit_res = VaultWorker::new(vault)
                 .run(move |service| {
+                    if worker_epoch.load(Ordering::Acquire) != epoch {
+                        return Err(mykeepass_core::VaultError::Locked);
+                    }
                     let attach_res = service
                         .attach_file(entry_uuid, name.clone(), bytes.to_vec(), protected)
                         .and_then(|_| service.save())
@@ -1505,6 +1586,7 @@ impl AppController {
             Arc::clone(&session.vault)
         };
         let session_epoch = Arc::clone(&self.session_epoch);
+        let file_writes = Arc::clone(&self.file_writes);
         let sink = Arc::clone(&self.sink);
 
         self.spawn_task(async move {
@@ -1533,7 +1615,13 @@ impl AppController {
                 }
             };
 
+            let file_write = file_writes.lock_owned().await;
+            let worker_epoch = Arc::clone(&session_epoch);
             let write_res = tokio::task::spawn_blocking(move || {
+                let _file_write = file_write;
+                if worker_epoch.load(Ordering::Acquire) != epoch {
+                    return Err("Attachment export was cancelled".into());
+                }
                 mykeepass_kdbx::atomic_write(&output_path, &bytes)
                     .map_err(|e| format!("Failed to export attachment: {e}"))?;
                 Ok::<_, String>(output_path)
@@ -1827,17 +1915,23 @@ impl AppController {
     }
 
     fn spawn_copy_clipboard(&self, label: String, secret: SecretString, ttl_secs: u64) {
+        let epoch = self.session_epoch();
+        if self.lock_in_flight.load(Ordering::Acquire) {
+            return;
+        }
         let clipboard = Arc::clone(&self.clipboard);
         let sink = Arc::clone(&self.sink);
+        let session_epoch = Arc::clone(&self.session_epoch);
         let ttl = std::time::Duration::from_secs(ttl_secs.max(1));
 
         self.spawn_task(async move {
             let clip_for_copy = Arc::clone(&clipboard);
+            let worker_epoch = Arc::clone(&session_epoch);
             let copy_res = tokio::task::spawn_blocking(move || {
-                clip_for_copy
-                    .lock()
-                    .ok()
-                    .map(|mut tracker| tracker.copy(label, &secret, ttl))
+                clip_for_copy.lock().ok().and_then(|mut tracker| {
+                    (worker_epoch.load(Ordering::Acquire) == epoch)
+                        .then(|| tracker.copy(label, &secret, ttl))
+                })
             })
             .await
             .ok()
@@ -1847,7 +1941,9 @@ impl AppController {
                 return;
             };
             let should_expire = status.owned && status.error.is_none();
-            sink(AppEvent::ClipboardUpdated { status });
+            if session_epoch.load(Ordering::Acquire) == epoch {
+                sink(AppEvent::ClipboardUpdated { status });
+            }
 
             if should_expire {
                 tokio::time::sleep(ttl).await;
@@ -2140,6 +2236,7 @@ pub fn load_startup_page(paths: &AppPaths, page: i32) -> Result<StartupSnapshot,
     Ok(StartupSnapshot {
         dark: config.theme == ThemePreference::Dark,
         browser_integration_enabled: config.browser_integration_enabled,
+        auto_lock_minutes: config.auto_lock_minutes,
         page: page_number,
         pages: page_count,
         vaults,

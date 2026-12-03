@@ -327,7 +327,7 @@ async fn clipboard_ownership_expiry_external_overwrite_and_clear_retry()
     });
     let _ = recv_timeout(&mut rx2).await?;
 
-    ctrl2.submit(AppCommand::ClearClipboard);
+    ctrl2.submit(AppCommand::LockVault);
     match recv_timeout(&mut rx2).await? {
         AppEvent::ClipboardUpdated { status } => {
             assert!(status.owned, "Ownership must survive clear failure");
@@ -336,8 +336,12 @@ async fn clipboard_ownership_expiry_external_overwrite_and_clear_retry()
         other => return Err(format!("Expected clear failure status: {other:?}").into()),
     }
 
+    assert!(matches!(
+        recv_timeout(&mut rx2).await?,
+        AppEvent::VaultLocked { result: Err(_), .. }
+    ));
     faulty.fail_clear.store(false, Ordering::Release);
-    ctrl2.submit(AppCommand::ClearClipboard);
+    ctrl2.submit(AppCommand::LockVault);
     match recv_timeout(&mut rx2).await? {
         AppEvent::ClipboardUpdated { status } => {
             assert!(!status.owned);
@@ -346,7 +350,70 @@ async fn clipboard_ownership_expiry_external_overwrite_and_clear_retry()
         }
         other => return Err(format!("Expected retry clear success: {other:?}").into()),
     }
+    assert!(matches!(
+        recv_timeout(&mut rx2).await?,
+        AppEvent::VaultLocked { result: Ok(_), .. }
+    ));
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn lock_revokes_access_and_retries_a_failed_save() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let paths = AppPaths::resolve(Some(dir.path().join("data")));
+    let mut cfg = ControllerConfig::new(paths, Arc::new(MemorySecretStore::default()));
+    cfg.use_fast_test_kdf = true;
+    cfg.auto_sync.enabled = false;
+    let (controller, mut rx) = AppController::with_channel(cfg)?;
+    controller.submit(AppCommand::CreateManagedVault {
+        name: "Lock retry".into(),
+        destination: StorageDestination::LocalFile(dir.path().join("external.kdbx")),
+        password: SecretString::from("disposable"),
+        keyfile: None,
+        webdav_secret: SecretString::from(""),
+    });
+    assert!(matches!(
+        recv_timeout(&mut rx).await?,
+        AppEvent::VaultOpened { result: Ok(_), .. }
+    ));
+    let active = controller.active_vault().ok_or("missing active vault")?;
+    let mut vault = active.lock().await;
+    let private = vault.path().ok_or("missing working copy")?.to_path_buf();
+    let backup = private.with_file_name("pre-failure.kdbx");
+    let root = vault.database()?.root.uuid;
+    let mut entry = mykeepass_kdbx::Entry::new();
+    entry.set_plain_field(mykeepass_kdbx::FIELD_TITLE, "Must survive retry");
+    let id = vault.add_entry(root, entry)?;
+    std::fs::rename(&private, &backup)?;
+    std::fs::create_dir(&private)?;
+
+    controller.submit(AppCommand::LockVault);
+    assert!(controller.active_vault().is_none());
+    assert!(
+        rx.try_recv().is_err(),
+        "lock must wait for the admitted vault worker"
+    );
+    drop(vault);
+    assert!(matches!(
+        recv_timeout(&mut rx).await?,
+        AppEvent::VaultLocked { result: Err(_), .. }
+    ));
+
+    std::fs::remove_dir(&private)?;
+    std::fs::rename(backup, &private)?;
+    controller.submit(AppCommand::LockVault);
+    assert!(matches!(
+        recv_timeout(&mut rx).await?,
+        AppEvent::VaultLocked { result: Ok(_), .. }
+    ));
+    assert!(!active.lock().await.is_unlocked());
+    let mut reopened = mykeepass_core::VaultService::new();
+    reopened.open_file(
+        private,
+        mykeepass_core::MasterCredentials::from_password("disposable"),
+    )?;
+    assert!(reopened.database()?.find_entry(id).is_some());
     Ok(())
 }
 
