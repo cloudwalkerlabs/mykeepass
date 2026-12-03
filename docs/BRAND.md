@@ -24,13 +24,15 @@ them and commit the rendered output.
 | Ink | `#1F2430` charcoal | `#EEEAE3` |
 | Muted text | `#5D6370` | `#A3A8B4` |
 | Line | `#E3DCD1` | `#343A48` |
-| Accent (text, icons, borders) | `#B33D1B` vermilion | `#FF9471` |
-| Accent tint (selection) | `#F7ECE4` | `#3A2620` |
+| Accent (text, icons, borders) | `#405A84` slate | `#A9BCE0` |
+| Accent tint (selection) | `#E9EDF4` | `#283247` |
 | Danger | `#B3264A` crimson | `#F2899E` |
 
-The logo's vermilion is `#E4572E`; the UI uses the deeper `#B33D1B` so text
-and icons keep at least 4.5:1 contrast on light surfaces. Danger is crimson
-rather than red so it stays distinct from the accent.
+The UI accent is slate, a lighter blue drawn from the logo's charcoal cap. It
+is calm, never reads as a warning, and sits well beside the OS-accent primary
+buttons. Vermilion (`#E4572E`) is kept for the logo itself; reddish tints
+in the UI read as errors, so only danger states use red (crimson). Accent text
+and icons keep at least 5:1 contrast on every surface.
 
 Official Slint buttons marked `primary` keep the operating system's accent
 colour (Fluent blue where the OS provides none); Slint does not let the app
