@@ -1,23 +1,21 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <!-- MyKeePass "geometric acorn": a stash you keep yourself, in a hard shell
+       with a lid. Paper tile, charcoal cap, vermilion nut. -->
   <defs>
-    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#14B8A6"/>
-      <stop offset="55%" stop-color="#0F766E"/>
-      <stop offset="100%" stop-color="#0B4F4A"/>
-    </linearGradient>
-    <linearGradient id="shield" x1="0%" y1="0%" x2="0%" y2="100%">
-      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.22"/>
-      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.06"/>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#F7F3EC"/>
+      <stop offset="1" stop-color="#ECE5DA"/>
     </linearGradient>
   </defs>
   <!-- 240x240 rounded tile centered in 256x256 -->
   <rect x="8" y="8" width="240" height="240" rx="54" fill="url(#bg)"/>
-  <rect x="11" y="11" width="234" height="234" rx="51" fill="none" stroke="#FFFFFF" stroke-opacity="0.18" stroke-width="2"/>
-  <!-- Shield emblem -->
-  <path d="M128 38 L194 64 V124 C194 166 165 198 128 214 C91 198 62 166 62 124 V64 Z"
-        fill="url(#shield)" stroke="#CCFBF1" stroke-opacity="0.7" stroke-width="6" stroke-linejoin="round"/>
-  <!-- Key emblem -->
-  <circle cx="128" cy="104" r="24" fill="none" stroke="#FFFFFF" stroke-width="14"/>
-  <path d="M128 128 V178 M128 156 H148 M128 172 H144"
-        fill="none" stroke="#FFFFFF" stroke-width="14" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="9" y="9" width="238" height="238" rx="53" fill="none" stroke="#000000" stroke-opacity="0.08" stroke-width="2"/>
+  <!-- Stem -->
+  <rect x="120.8" y="44" width="14.4" height="28.8" rx="7.2" fill="#1F2430"/>
+  <!-- Nut, with the cap's shadow and a soft highlight on its left half -->
+  <path d="M75.2 128H180.8V152A52.8 67.2 0 0 1 75.2 152Z" fill="#E4572E"/>
+  <rect x="75.2" y="128" width="105.6" height="14.4" fill="#000000" fill-opacity="0.16"/>
+  <path d="M75.2 152A52.8 67.2 0 0 0 128 219.2V128H75.2Z" fill="#FFFFFF" fill-opacity="0.12"/>
+  <!-- Cap -->
+  <path d="M65.6 128A62.4 62.4 0 0 1 190.4 128Z" fill="#1F2430"/>
 </svg>

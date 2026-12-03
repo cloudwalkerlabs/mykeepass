@@ -13,6 +13,7 @@ ground rules, the "done means" checklist, and what to build next.
 | [`docs/PLAN.md`](docs/PLAN.md) | Phased implementation roadmap (Phase 0 through Phase 6+) and acceptance criteria |
 | [`docs/DEPENDENCY_SECURITY.md`](docs/DEPENDENCY_SECURITY.md) | Zero-`unsafe` policy, dependency audit rules (`cargo-audit`, `cargo-about`), and renderer/TLS guardrails |
 | [`docs/adr/README.md`](docs/adr/README.md) | Architecture Decision Records explaining why foundational choices were made |
+| [`docs/BRAND.md`](docs/BRAND.md) | Logo meaning, icon sources and the light/dark colour palette |
 
 Keep these documents up to date when architecture, milestones, or security
 exceptions change. Do not create untracked scratch plans in the repo root; put

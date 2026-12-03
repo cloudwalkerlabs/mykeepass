@@ -69,7 +69,7 @@ export component SettingsDialog inherits Dialog {
     preferred-height: 640px;
     min-width: 540px;
     min-height: 460px;
-    background: root.dark ? #191c1b : #f5f4f0;
+    background: root.dark ? #16181E : #F5F1EA;
     default-font-family: "sans-serif";
     default-font-size: 12px;
 
@@ -108,13 +108,13 @@ export component SettingsDialog inherits Dialog {
     init => { Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
     changed dark => { Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
 
-    property <color> ink: root.dark ? #edf0e9 : #202c25;
-    property <color> muted: root.dark ? #acb7ad : #617066;
-    property <color> surface: root.dark ? #232925 : #ffffff;
-    property <color> surface-alt: root.dark ? #1e2420 : #faf9f6;
-    property <color> line: root.dark ? #39453c : #dce2da;
-    property <color> accent: #305c43;
-    property <color> accent-soft: root.dark ? #263d30 : #e7f1eb;
+    property <color> ink: root.dark ? #EEEAE3 : #1F2430;
+    property <color> muted: root.dark ? #A3A8B4 : #5D6370;
+    property <color> surface: root.dark ? #1F2430 : #ffffff;
+    property <color> surface-alt: root.dark ? #1B1F28 : #FBF9F5;
+    property <color> line: root.dark ? #343A48 : #E3DCD1;
+    property <color> accent: #B33D1B;
+    property <color> accent-soft: root.dark ? #3A2620 : #F7ECE4;
 
     VerticalLayout {
         padding: 20px;
@@ -185,7 +185,7 @@ export component SettingsDialog inherits Dialog {
                                 width: 17px; height: 17px;
                                 x: (parent.width - self.width) / 2;
                                 y: (parent.height - self.height) / 2;
-                                colorize: root.dark ? #9cd4b3 : root.accent;
+                                colorize: root.dark ? #FF9471 : root.accent;
                             }
                         }
                     }
@@ -239,7 +239,7 @@ export component SettingsDialog inherits Dialog {
                                         width: 18px; height: 18px;
                                         x: (parent.width - self.width) / 2;
                                         y: (parent.height - self.height) / 2;
-                                        colorize: root.dark ? #9cd4b3 : root.accent;
+                                        colorize: root.dark ? #FF9471 : root.accent;
                                     }
                                 }
                             }
@@ -257,7 +257,7 @@ export component SettingsDialog inherits Dialog {
                                         alignment: center;
                                         Rectangle {
                                             width: 8px; height: 8px; border-radius: 4px;
-                                            background: root.sync-state == "error" ? (root.dark ? #e57373 : #b3261e)
+                                            background: root.sync-state == "error" ? (root.dark ? #F2899E : #B3264A)
                                                 : root.sync-state == "syncing" ? root.accent
                                                 : root.sync-state == "pending" ? #d99226
                                                 : #2e9e5b;
@@ -265,7 +265,7 @@ export component SettingsDialog inherits Dialog {
                                     }
                                     Text {
                                         text: root.sync-detail != "" ? root.sync-label + " · " + root.sync-detail : root.sync-label;
-                                        color: root.sync-state == "error" ? (root.dark ? #e57373 : #b3261e) : root.ink;
+                                        color: root.sync-state == "error" ? (root.dark ? #F2899E : #B3264A) : root.ink;
                                         font-size: 12.5px;
                                         wrap: word-wrap;
                                         horizontal-stretch: 1;
@@ -439,7 +439,7 @@ export component SettingsDialog inherits Dialog {
             }
             if root.browser-settings-status != "": Text {
                 text: root.browser-settings-status;
-                color: root.dark ? #9cd4b3 : root.accent; font-size: 12px; wrap: word-wrap;
+                color: root.dark ? #FF9471 : root.accent; font-size: 12px; wrap: word-wrap;
             }
             Text {
                 text: @tr("Native Messaging Manifests (backs up existing KeePassXC manifests automatically)");
@@ -490,7 +490,7 @@ export component GeneratorDialog inherits Dialog {
     preferred-height: 300px;
     min-width: 580px;
     min-height: 260px;
-    background: root.dark ? #191c1b : #f5f4f0;
+    background: root.dark ? #16181E : #F5F1EA;
     default-font-family: "sans-serif";
     default-font-size: 12px;
 
@@ -506,10 +506,10 @@ export component GeneratorDialog inherits Dialog {
     init => { Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
     changed dark => { Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
 
-    property <color> ink: root.dark ? #edf0e9 : #202c25;
-    property <color> surface: root.dark ? #232925 : #ffffff;
-    property <color> line: root.dark ? #39453c : #dce2da;
-    property <color> accent: #305c43;
+    property <color> ink: root.dark ? #EEEAE3 : #1F2430;
+    property <color> surface: root.dark ? #1F2430 : #ffffff;
+    property <color> line: root.dark ? #343A48 : #E3DCD1;
+    property <color> accent: #B33D1B;
 
     VerticalLayout {
         padding: 20px;
@@ -558,7 +558,7 @@ export component GeneratorDialog inherits Dialog {
                     text: root.generator-output != "" ? root.generator-output : "Generating…";
                     color: root.ink; font-size: 16px; font-weight: 600; wrap: char-wrap;
                 }
-                Text { text: root.generator-entropy; color: root.dark ? #9cd4b3 : root.accent; font-size: 12px; font-weight: 600; }
+                Text { text: root.generator-entropy; color: root.dark ? #FF9471 : root.accent; font-size: 12px; font-weight: 600; }
             }
         }
     }
@@ -580,7 +580,7 @@ export component BrowserApprovalDialog inherits Dialog {
     preferred-height: 380px;
     min-width: 480px;
     min-height: 300px;
-    background: root.dark ? #191c1b : #f5f4f0;
+    background: root.dark ? #16181E : #F5F1EA;
     default-font-family: "sans-serif";
     default-font-size: 12px;
 
@@ -598,12 +598,12 @@ export component BrowserApprovalDialog inherits Dialog {
     init => { Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
     changed dark => { Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
 
-    property <color> ink: root.dark ? #edf0e9 : #202c25;
-    property <color> muted: root.dark ? #acb7ad : #617066;
-    property <color> surface: root.dark ? #232925 : #ffffff;
-    property <color> line: root.dark ? #39453c : #dce2da;
-    property <color> accent: #305c43;
-    property <color> accent-soft: root.dark ? #263d30 : #e7f1eb;
+    property <color> ink: root.dark ? #EEEAE3 : #1F2430;
+    property <color> muted: root.dark ? #A3A8B4 : #5D6370;
+    property <color> surface: root.dark ? #1F2430 : #ffffff;
+    property <color> line: root.dark ? #343A48 : #E3DCD1;
+    property <color> accent: #B33D1B;
+    property <color> accent-soft: root.dark ? #3A2620 : #F7ECE4;
 
     VerticalLayout {
         padding: 20px;
@@ -619,7 +619,7 @@ export component BrowserApprovalDialog inherits Dialog {
                     width: 18px; height: 18px;
                     x: (parent.width - self.width) / 2;
                     y: (parent.height - self.height) / 2;
-                    colorize: root.dark ? #9cd4b3 : root.accent;
+                    colorize: root.dark ? #FF9471 : root.accent;
                 }
             }
             Text {
@@ -684,7 +684,7 @@ export component AboutDialog inherits Dialog {
     preferred-height: 340px;
     min-width: 440px;
     min-height: 300px;
-    background: root.dark ? #191c1b : #f5f4f0;
+    background: root.dark ? #16181E : #F5F1EA;
     default-font-family: "sans-serif";
     default-font-size: 12px;
 
@@ -694,9 +694,9 @@ export component AboutDialog inherits Dialog {
     init => { Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
     changed dark => { Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
 
-    property <color> ink: root.dark ? #edf0e9 : #202c25;
-    property <color> muted: root.dark ? #acb7ad : #617066;
-    property <color> accent: #305c43;
+    property <color> ink: root.dark ? #EEEAE3 : #1F2430;
+    property <color> muted: root.dark ? #A3A8B4 : #5D6370;
+    property <color> accent: #B33D1B;
 
     VerticalLayout {
         padding: 22px;
@@ -706,7 +706,7 @@ export component AboutDialog inherits Dialog {
             spacing: 14px;
             Rectangle {
                 width: 48px; height: 48px; border-radius: 12px; clip: true;
-                background: root.accent;
+                background: transparent;
                 Image {
                     source: @image-url("../../../assets/window_icon.png");
                     width: 48px; height: 48px;
@@ -818,12 +818,12 @@ component WorkspaceSidebar inherits Rectangle {
                         Image {
                             source: @image-url("icons/database.svg");
                             width: 14px; height: 14px;
-                            colorize: root.active-filter == 0 ? (root.dark ? #9cd4b3 : root.accent) : root.muted;
+                            colorize: root.active-filter == 0 ? (root.dark ? #FF9471 : root.accent) : root.muted;
                         }
                     }
                     Text {
                         text: @tr("All Entries");
-                        color: root.active-filter == 0 ? (root.dark ? #edf0e9 : root.accent) : root.ink;
+                        color: root.active-filter == 0 ? (root.dark ? #EEEAE3 : root.accent) : root.ink;
                         font-weight: root.active-filter == 0 ? 600 : 500;
                         font-size: 13px;
                         vertical-alignment: center; horizontal-stretch: 1;
@@ -852,12 +852,12 @@ component WorkspaceSidebar inherits Rectangle {
                         Image {
                             source: @image-url("icons/shield.svg");
                             width: 14px; height: 14px;
-                            colorize: root.active-filter == 1 ? (root.dark ? #9cd4b3 : root.accent) : root.muted;
+                            colorize: root.active-filter == 1 ? (root.dark ? #FF9471 : root.accent) : root.muted;
                         }
                     }
                     Text {
                         text: @tr("Passkeys");
-                        color: root.active-filter == 1 ? (root.dark ? #edf0e9 : root.accent) : root.ink;
+                        color: root.active-filter == 1 ? (root.dark ? #EEEAE3 : root.accent) : root.ink;
                         font-weight: root.active-filter == 1 ? 600 : 500;
                         font-size: 13px;
                         vertical-alignment: center; horizontal-stretch: 1;
@@ -886,12 +886,12 @@ component WorkspaceSidebar inherits Rectangle {
                         Image {
                             source: @image-url("icons/paperclip.svg");
                             width: 14px; height: 14px;
-                            colorize: root.active-filter == 2 ? (root.dark ? #9cd4b3 : root.accent) : root.muted;
+                            colorize: root.active-filter == 2 ? (root.dark ? #FF9471 : root.accent) : root.muted;
                         }
                     }
                     Text {
                         text: @tr("Files");
-                        color: root.active-filter == 2 ? (root.dark ? #edf0e9 : root.accent) : root.ink;
+                        color: root.active-filter == 2 ? (root.dark ? #EEEAE3 : root.accent) : root.ink;
                         font-weight: root.active-filter == 2 ? 600 : 500;
                         font-size: 13px;
                         vertical-alignment: center; horizontal-stretch: 1;
@@ -920,12 +920,12 @@ component WorkspaceSidebar inherits Rectangle {
                         Image {
                             source: @image-url("icons/trash.svg");
                             width: 14px; height: 14px;
-                            colorize: root.active-filter == 3 ? (root.dark ? #9cd4b3 : root.accent) : root.muted;
+                            colorize: root.active-filter == 3 ? (root.dark ? #FF9471 : root.accent) : root.muted;
                         }
                     }
                     Text {
                         text: @tr("Trash");
-                        color: root.active-filter == 3 ? (root.dark ? #edf0e9 : root.accent) : root.ink;
+                        color: root.active-filter == 3 ? (root.dark ? #EEEAE3 : root.accent) : root.ink;
                         font-weight: root.active-filter == 3 ? 600 : 500;
                         font-size: 13px;
                         vertical-alignment: center; horizontal-stretch: 1;
@@ -1033,12 +1033,12 @@ component WorkspaceSidebar inherits Rectangle {
                             Image {
                                 source: grp.is-recycle-bin ? @image-url("icons/trash.svg") : @image-url("icons/folder.svg");
                                 width: 14px; height: 14px;
-                                colorize: grp.selected ? (root.dark ? #9cd4b3 : root.accent) : root.muted;
+                                colorize: grp.selected ? (root.dark ? #FF9471 : root.accent) : root.muted;
                             }
                         }
                         Text {
                             text: grp.name;
-                            color: grp.selected ? (root.dark ? #edf0e9 : root.accent) : root.ink;
+                            color: grp.selected ? (root.dark ? #EEEAE3 : root.accent) : root.ink;
                             font-weight: grp.selected ? 600 : 500;
                             font-size: 13px;
                             vertical-alignment: center;
@@ -1129,7 +1129,7 @@ export component AppWindow inherits Window {
     preferred-height: 760px;
     min-width: 540px;
     min-height: 520px;
-    background: root.dark ? #191c1b : #f5f4f0;
+    background: root.dark ? #16181E : #F5F1EA;
     default-font-family: "sans-serif";
     default-font-size: 12px;
 
@@ -1289,15 +1289,15 @@ export component AppWindow inherits Window {
     init => { Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
     changed dark => { Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
 
-    property <color> ink: root.dark ? #edf0e9 : #202c25;
-    property <color> muted: root.dark ? #acb7ad : #617066;
-    property <color> surface: root.dark ? #232925 : #ffffff;
-    property <color> surface-alt: root.dark ? #1e2420 : #faf9f6;
-    property <color> surface-hover: root.dark ? #2c352f : #f1f5f1;
-    property <color> line: root.dark ? #39453c : #dce2da;
-    property <color> accent: #305c43;
-    property <color> accent-soft: root.dark ? #263d30 : #e7f1eb;
-    property <color> danger: root.dark ? #e57373 : #b3261e;
+    property <color> ink: root.dark ? #EEEAE3 : #1F2430;
+    property <color> muted: root.dark ? #A3A8B4 : #5D6370;
+    property <color> surface: root.dark ? #1F2430 : #ffffff;
+    property <color> surface-alt: root.dark ? #1B1F28 : #FBF9F5;
+    property <color> surface-hover: root.dark ? #272C39 : #F6F1EA;
+    property <color> line: root.dark ? #343A48 : #E3DCD1;
+    property <color> accent: #B33D1B;
+    property <color> accent-soft: root.dark ? #3A2620 : #F7ECE4;
+    property <color> danger: root.dark ? #F2899E : #B3264A;
     property <color> warn-bg: root.dark ? #382e1e : #fdf4e3;
     property <color> warn-fg: root.dark ? #f2c97d : #7a4f01;
 
@@ -1464,7 +1464,7 @@ export component AppWindow inherits Window {
             if root.macos-titlebar: Rectangle { width: 68px; background: transparent; }
             Rectangle {
                 width: 42px; height: 42px; border-radius: 11px; clip: true;
-                background: root.accent;
+                background: transparent;
                 Image {
                     source: @image-url("../../../assets/window_icon.png");
                     width: 42px; height: 42px;
@@ -1588,7 +1588,7 @@ export component AppWindow inherits Window {
                                 width: 28px; height: 28px;
                                 x: (parent.width - self.width) / 2;
                                 y: (parent.height - self.height) / 2;
-                                colorize: root.dark ? #9cd4b3 : root.accent;
+                                colorize: root.dark ? #FF9471 : root.accent;
                             }
                         }
                     }
@@ -1638,7 +1638,7 @@ export component AppWindow inherits Window {
                                         width: 20px; height: 20px;
                                         x: (parent.width - self.width) / 2;
                                         y: (parent.height - self.height) / 2;
-                                        colorize: root.dark ? #9cd4b3 : root.accent;
+                                        colorize: root.dark ? #FF9471 : root.accent;
                                     }
                                 }
                             }
@@ -1955,7 +1955,7 @@ export component AppWindow inherits Window {
                                         height: 26px;
                                         x: (parent.width - self.width) / 2;
                                         y: (parent.height - self.height) / 2;
-                                        colorize: root.dark ? #9cd4b3 : root.accent;
+                                        colorize: root.dark ? #FF9471 : root.accent;
                                     }
                                 }
                             }
@@ -2078,8 +2078,8 @@ export component AppWindow inherits Window {
                         }
 
                         if root.error != "": Rectangle {
-                            background: root.dark ? #352020 : #fdf2f2;
-                            border-color: root.dark ? #6e3535 : #e6b8b8;
+                            background: root.dark ? #3A1E27 : #FCEFF2;
+                            border-color: root.dark ? #6E3346 : #EBB8C5;
                             border-width: 1px;
                             border-radius: 8px;
                             HorizontalLayout {
@@ -2158,7 +2158,7 @@ export component AppWindow inherits Window {
             VerticalLayout {
                 alignment: center;
                 Rectangle {
-                    width: 30px; height: 30px; border-radius: 8px; clip: true; background: root.accent;
+                    width: 30px; height: 30px; border-radius: 8px; clip: true; background: transparent;
                     Image {
                         source: @image-url("../../../assets/window_icon.png");
                         width: 30px; height: 30px;
@@ -2265,7 +2265,7 @@ export component AppWindow inherits Window {
                     Image {
                         source: @image-url("icons/check.svg");
                         width: 14px; height: 14px;
-                        colorize: root.dark ? #9cd4b3 : root.accent;
+                        colorize: root.dark ? #FF9471 : root.accent;
                     }
                 }
                 Text {
@@ -2288,8 +2288,8 @@ export component AppWindow inherits Window {
 
         // Workspace error banner (sync or mutation failures remain clearly visible)
         if root.error != "" && !root.editing-entry: Rectangle {
-            background: root.dark ? #352020 : #fdf2f2;
-            border-color: root.dark ? #6e3535 : #e6b8b8;
+            background: root.dark ? #3A1E27 : #FCEFF2;
+            border-color: root.dark ? #6E3346 : #EBB8C5;
             border-width: 1px;
             border-radius: 8px;
             HorizontalLayout {
@@ -2338,7 +2338,7 @@ export component AppWindow inherits Window {
                     Image {
                         source: @image-url("icons/copy.svg");
                         width: 14px; height: 14px;
-                        colorize: root.clipboard-error != "" ? root.warn-fg : (root.dark ? #9cd4b3 : root.accent);
+                        colorize: root.clipboard-error != "" ? root.warn-fg : (root.dark ? #FF9471 : root.accent);
                     }
                 }
                 Text {
@@ -2497,15 +2497,15 @@ export component AppWindow inherits Window {
                                                 width: 32px; height: 32px;
                                                 border-radius: 8px;
                                                 background: item.selected
-                                                    ? (root.dark ? #305c43 : #cfe3d7)
-                                                    : (root.dark ? #2a332d : #eef2ee);
+                                                    ? (root.dark ? #5A2E21 : #F4E3D8)
+                                                    : (root.dark ? #2B303C : #EFEAE2);
                                                 Image {
                                                     source: item.has-passkey ? @image-url("icons/shield.svg") : @image-url("icons/key.svg");
                                                     width: 15px; height: 15px;
                                                     x: (parent.width - self.width) / 2;
                                                     y: (parent.height - self.height) / 2;
                                                     colorize: item.has-passkey || item.selected
-                                                        ? (root.dark ? #9cd4b3 : root.accent)
+                                                        ? (root.dark ? #FF9471 : root.accent)
                                                         : root.muted;
                                                 }
                                             }
@@ -2529,12 +2529,12 @@ export component AppWindow inherits Window {
                                                     Rectangle {
                                                         height: 18px;
                                                         border-radius: 5px;
-                                                        background: root.dark ? #2d4c3b : #dceee3;
+                                                        background: root.dark ? #4A2A20 : #F4E3D8;
                                                         HorizontalLayout {
                                                             padding-left: 6px; padding-right: 6px;
                                                             Text {
                                                                 text: "Passkey";
-                                                                color: root.dark ? #9cd4b3 : root.accent;
+                                                                color: root.dark ? #FF9471 : root.accent;
                                                                 font-size: 10px; font-weight: 700;
                                                                 vertical-alignment: center;
                                                             }
@@ -2758,7 +2758,7 @@ export component AppWindow inherits Window {
                                         width: 20px; height: 20px;
                                         x: (parent.width - self.width) / 2;
                                         y: (parent.height - self.height) / 2;
-                                        colorize: root.dark ? #9cd4b3 : root.accent;
+                                        colorize: root.dark ? #FF9471 : root.accent;
                                     }
                                 }
                             }
@@ -2923,7 +2923,7 @@ export component AppWindow inherits Window {
                                         Image {
                                             source: @image-url("icons/shield.svg");
                                             width: 14px; height: 14px;
-                                            colorize: root.dark ? #9cd4b3 : root.accent;
+                                            colorize: root.dark ? #FF9471 : root.accent;
                                         }
                                     }
                                     Text { text: @tr("WebAuthn Passkey"); color: root.ink; font-weight: 700; font-size: 13px; vertical-alignment: center; }
@@ -3045,7 +3045,7 @@ export component AppWindow inherits Window {
             if !root.layout-wide && root.sidebar-drawer-open: Rectangle {
                 width: 100%;
                 height: 100%;
-                background: root.dark ? #00000088 : #141c1755;
+                background: root.dark ? #00000088 : #1F243055;
                 border-radius: 10px;
                 TouchArea {
                     clicked => { root.sidebar-drawer-open = false; }
