@@ -6,11 +6,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use mykeepass_app_model::{
-    AppCommand, AppController, AppEvent, ClipboardPort, ControllerConfig, EntryDraftInput,
-    MemoryClipboardPort, StorageDestination,
+    AppCommand, AppController, AppEvent, AutoSyncConfig, ClipboardPort, ControllerConfig,
+    EntryDraftInput, MemoryClipboardPort, StorageDestination,
 };
 use mykeepass_core::{BiometricGate, PlatformError, SecretStore};
-use mykeepass_desktop_config::{AppConfig, AppPaths, ThemePreference};
+use mykeepass_desktop_config::{AppConfig, AppPaths, ThemePreference, WebDavSyncSettings};
 use secrecy::SecretString;
 use tokio::sync::mpsc::UnboundedReceiver;
 use zeroize::Zeroizing;
@@ -119,6 +119,7 @@ async fn managed_sync_change_storage_and_unsynced_removal_warning()
 
     let mut cfg = ControllerConfig::new(paths, secrets);
     cfg.use_fast_test_kdf = true;
+    cfg.auto_sync.enabled = false;
     let (controller, mut rx) = AppController::with_channel(cfg)?;
 
     controller.submit(AppCommand::CreateManagedVault {
@@ -223,6 +224,30 @@ async fn managed_sync_change_storage_and_unsynced_removal_warning()
             }
             other => return Err(format!("Unexpected change storage result: {other:?}").into()),
         }
+    }
+
+    // Cross-provider switching (LocalFile -> WebDAV) MUST be rejected!
+    let dav = WebDavSyncSettings {
+        base_url: "https://dav.example.invalid/files".into(),
+        remote_path: "vault.kdbx".into(),
+        ..WebDavSyncSettings::default()
+    };
+    controller.submit(AppCommand::ChangeStorageBinding {
+        destination: StorageDestination::WebDav(dav),
+        webdav_secret: SecretString::from("pw".to_owned()),
+    });
+    match recv_timeout(&mut rx).await? {
+        AppEvent::StorageChanged {
+            storage: None,
+            result: Err(err),
+            ..
+        } => {
+            assert!(
+                err.contains("Cannot switch storage provider type"),
+                "expected cross-provider rejection, got: {err}"
+            );
+        }
+        other => return Err(format!("Expected cross-provider rejection, got {other:?}").into()),
     }
 
     // Lock and remove the synced vault — succeeds without force and preserves BOTH user files!
@@ -413,5 +438,117 @@ async fn biometrics_enroll_revoke_and_settings_persistence()
         other => return Err(format!("Unexpected settings load: {other:?}").into()),
     }
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn background_auto_sync_handles_local_edits_and_external_file_changes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let paths = AppPaths::resolve(Some(dir.path().join("data")));
+    let vault_file = dir.path().join("auto-sync.kdbx");
+    let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::default());
+
+    let mut cfg = ControllerConfig::new(paths, secrets);
+    cfg.use_fast_test_kdf = true;
+    cfg.auto_sync = AutoSyncConfig {
+        enabled: true,
+        initial_delay: Duration::from_secs(60),
+        debounce_duration: Duration::from_millis(80),
+        poll_interval: Duration::from_secs(60),
+        local_watch_interval: Duration::from_millis(100),
+    };
+    let (controller, mut rx) = AppController::with_channel(cfg)?;
+
+    controller.submit(AppCommand::CreateManagedVault {
+        name: "AutoSyncVault".into(),
+        destination: StorageDestination::LocalFile(vault_file.clone()),
+        password: SecretString::from("auto-pw-1".to_owned()),
+        keyfile: None,
+        webdav_secret: SecretString::from(String::new()),
+    });
+    let root_uuid = match recv_timeout(&mut rx).await? {
+        AppEvent::VaultOpened {
+            result: Ok(summary),
+            ..
+        } => summary.workspace.groups[0].uuid,
+        other => return Err(format!("Unexpected open: {other:?}").into()),
+    };
+
+    // 1. Local mutation triggers debounced automatic background sync (no manual SyncNow).
+    controller.submit(AppCommand::SaveEntry(EntryDraftInput {
+        editing_uuid: None,
+        group_uuid: root_uuid,
+        title: "Auto Synced Entry".into(),
+        username: "auto-user".into(),
+        password: SecretString::from("secret-1".to_owned()),
+        url: String::new(),
+        tags: String::new(),
+        notes: String::new(),
+        custom_fields: Vec::new(),
+    }));
+    loop {
+        match recv_timeout(&mut rx).await? {
+            AppEvent::MutationApplied { .. } | AppEvent::SyncStatusChanged { .. } => {}
+            AppEvent::StorageSynced {
+                is_background: true,
+                sync_status,
+                result: Ok((_, page)),
+                ..
+            } => {
+                assert_eq!(
+                    sync_status.kind,
+                    mykeepass_app_model::SyncStatusKind::Synced
+                );
+                assert_eq!(page.total_entry_count, 1);
+                break;
+            }
+            other => return Err(format!("Unexpected auto-sync event: {other:?}").into()),
+        }
+    }
+
+    // 2. External modification of the local .kdbx file triggers automatic pull/merge!
+    let mut external = mykeepass_core::VaultService::new();
+    external.open_file(
+        &vault_file,
+        mykeepass_core::MasterCredentials::new()
+            .with_password(SecretString::from("auto-pw-1".to_owned())),
+    )?;
+    let ext_root = external.database()?.root.uuid;
+    let mut ext_entry = mykeepass_kdbx::Entry::new();
+    ext_entry.set_field(
+        mykeepass_kdbx::FIELD_TITLE,
+        mykeepass_kdbx::EntryValue::Plain(Zeroizing::new("External Entry".to_owned())),
+    );
+    external.add_entry(ext_root, ext_entry)?;
+    external.save()?;
+
+    loop {
+        match recv_timeout(&mut rx).await? {
+            AppEvent::SyncStatusChanged { .. } => {}
+            AppEvent::StorageSynced {
+                is_background: true,
+                sync_status,
+                result: Ok((_, page)),
+                ..
+            } => {
+                assert_eq!(
+                    sync_status.kind,
+                    mykeepass_app_model::SyncStatusKind::Synced
+                );
+                if page.total_entry_count == 2 {
+                    break;
+                }
+            }
+            other => return Err(format!("Unexpected external watch event: {other:?}").into()),
+        }
+    }
+
+    controller.submit(AppCommand::LockVault);
+    loop {
+        if matches!(recv_timeout(&mut rx).await?, AppEvent::VaultLocked { .. }) {
+            break;
+        }
+    }
     Ok(())
 }

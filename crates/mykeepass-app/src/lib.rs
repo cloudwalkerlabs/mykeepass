@@ -170,7 +170,6 @@ fn apply_storage_to_settings_dialog(dialog: &SettingsDialog, storage: Option<&St
                 &mut cfg,
             );
             dialog.set_settings_active_is_webdav(true);
-            dialog.set_settings_storage_is_webdav(true);
             dialog.set_settings_webdav_url(base_url.as_str().into());
             dialog.set_settings_webdav_path(resource.as_str().into());
             dialog.set_settings_webdav_user(cfg.webdav.username.as_str().into());
@@ -178,12 +177,10 @@ fn apply_storage_to_settings_dialog(dialog: &SettingsDialog, storage: Option<&St
         }
         Some(StorageBinding::LocalFile(path)) => {
             dialog.set_settings_active_is_webdav(false);
-            dialog.set_settings_storage_is_webdav(false);
             dialog.set_settings_new_storage_path(path.display().to_string().into());
         }
         None => {
             dialog.set_settings_active_is_webdav(false);
-            dialog.set_settings_storage_is_webdav(false);
         }
     }
 }
@@ -370,12 +367,17 @@ pub fn clear_workspace_secrets(ui: &AppWindow) {
     ui.set_form_webdav_accept_invalid_certs(false);
     ui.set_form_show_password(false);
     ui.set_unlock_password("".into());
+    ui.set_unlock_use_keyfile(false);
+    ui.set_unlock_keyfile("".into());
     ui.set_unlock_webdav_secret("".into());
     ui.set_unlock_show_password(false);
     ui.set_search_query("".into());
     ui.set_active_filter(0);
     ui.set_groups(Rc::new(VecModel::<GroupRow>::default()).into());
     ui.set_entries(Rc::new(VecModel::<EntryRow>::default()).into());
+    ui.set_mutating(false);
+    ui.set_mutating_label("".into());
+    ui.set_workspace_feedback("".into());
     ui.set_editing_entry(false);
     ui.set_editor_title("".into());
     ui.set_editor_username("".into());
@@ -690,6 +692,8 @@ pub fn wire_callbacks(
                 ui.set_selected_vault_missing_copy(!offline_present);
                 ui.set_unlock_recover(!offline_present);
                 ui.set_unlock_password("".into());
+                ui.set_unlock_use_keyfile(false);
+                ui.set_unlock_keyfile("".into());
                 ui.set_unlock_show_password(false);
                 ui.set_screen("unlock".into());
             }
@@ -817,7 +821,7 @@ pub fn wire_callbacks(
         });
     }
 
-    // S2: Create group
+    // S2: Create group (defer hiding input to MutationApplied so Slint/macOS never destroys a focused LineEdit mid-callback)
     {
         let weak = ui.as_weak();
         let ctrl = Arc::clone(controller);
@@ -828,6 +832,9 @@ pub fn wire_callbacks(
                 return;
             }
             let Some(ui) = weak.upgrade() else { return };
+            if ui.get_mutating() {
+                return;
+            }
             let parent = qs.borrow().group.or(qs.borrow().root_group).or_else(|| {
                 let groups = ui.get_groups();
                 (slint::Model::row_count(&groups) > 0)
@@ -836,12 +843,52 @@ pub fn wire_callbacks(
                     .and_then(|g| Uuid::parse_str(g.uuid.as_str()).ok())
             });
             if let Some(parent_uuid) = parent {
-                ui.set_new_group_name("".into());
+                ui.set_error("".into());
+                ui.set_workspace_feedback("".into());
+                ui.set_mutating_label(format!("Creating group '{trimmed}'…").into());
+                ui.set_mutating(true);
                 ctrl.submit(AppCommand::CreateGroup {
                     parent_uuid,
                     name: trimmed.to_owned(),
                 });
             }
+        });
+    }
+
+    // Defer hiding inline new-group form, error banner, and feedback banner to next event-loop tick
+    // so buttons/inputs are never destroyed synchronously inside their own clicked/accepted handler.
+    {
+        let weak = ui.as_weak();
+        ui.on_cancel_new_group(move || {
+            let weak = weak.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ui.set_new_group_name("".into());
+                    ui.set_show_new_group_input(false);
+                }
+            });
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_dismiss_error(move || {
+            let weak = weak.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ui.set_error("".into());
+                }
+            });
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_dismiss_feedback(move || {
+            let weak = weak.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ui.set_workspace_feedback("".into());
+                }
+            });
         });
     }
 
@@ -905,6 +952,9 @@ pub fn wire_callbacks(
         let qs = Rc::clone(&query_state);
         ui.on_save_entry_draft(move || {
             let Some(ui) = weak.upgrade() else { return };
+            if ui.get_mutating() {
+                return;
+            }
             let st = qs.borrow();
             let group_uuid = st.group.or(st.root_group).or_else(|| {
                 let groups = ui.get_groups();
@@ -922,6 +972,10 @@ pub fn wire_callbacks(
             } else {
                 active_entry_uuid(&ui, &st)
             };
+            ui.set_error("".into());
+            ui.set_workspace_feedback("".into());
+            ui.set_mutating_label("Saving entry…".into());
+            ui.set_mutating(true);
             ctrl.submit(AppCommand::SaveEntry(EntryDraftInput {
                 editing_uuid,
                 group_uuid,
@@ -943,6 +997,9 @@ pub fn wire_callbacks(
         let qs = Rc::clone(&query_state);
         ui.on_delete_selected_entry(move || {
             let Some(ui) = weak.upgrade() else { return };
+            if ui.get_mutating() {
+                return;
+            }
             let entry_uuid = {
                 let mut st = qs.borrow_mut();
                 let uuid = active_entry_uuid(&ui, &st);
@@ -952,6 +1009,10 @@ pub fn wire_callbacks(
                 uuid
             };
             if let Some(entry_uuid) = entry_uuid {
+                ui.set_error("".into());
+                ui.set_workspace_feedback("".into());
+                ui.set_mutating_label("Deleting entry…".into());
+                ui.set_mutating(true);
                 ctrl.submit(AppCommand::DeleteEntry {
                     entry_uuid,
                     permanent: false,
@@ -962,8 +1023,17 @@ pub fn wire_callbacks(
 
     // S2: Upgrade KDBX 3.1 -> 4.1
     {
+        let weak = ui.as_weak();
         let ctrl = Arc::clone(controller);
         ui.on_upgrade_vault_v4(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if ui.get_mutating() {
+                return;
+            }
+            ui.set_error("".into());
+            ui.set_workspace_feedback("".into());
+            ui.set_mutating_label("Upgrading vault to KDBX 4.1…".into());
+            ui.set_mutating(true);
             ctrl.submit(AppCommand::UpgradeVaultToV4_1);
         });
     }
@@ -975,7 +1045,14 @@ pub fn wire_callbacks(
         let qs = Rc::clone(&query_state);
         ui.on_remove_attachment(move |name| {
             let Some(ui) = weak.upgrade() else { return };
+            if ui.get_mutating() {
+                return;
+            }
             if let Some(entry_uuid) = active_entry_uuid(&ui, &qs.borrow()) {
+                ui.set_error("".into());
+                ui.set_workspace_feedback("".into());
+                ui.set_mutating_label(format!("Removing attachment '{name}'…").into());
+                ui.set_mutating(true);
                 ctrl.submit(AppCommand::RemoveAttachment {
                     entry_uuid,
                     name: name.to_string(),
@@ -991,9 +1068,16 @@ pub fn wire_callbacks(
         let qs = Rc::clone(&query_state);
         ui.on_restore_history(move |idx| {
             let Some(ui) = weak.upgrade() else { return };
+            if ui.get_mutating() {
+                return;
+            }
             if let (Some(entry_uuid), Ok(history_index)) =
                 (active_entry_uuid(&ui, &qs.borrow()), usize::try_from(idx))
             {
+                ui.set_error("".into());
+                ui.set_workspace_feedback("".into());
+                ui.set_mutating_label("Restoring history snapshot…".into());
+                ui.set_mutating(true);
                 ctrl.submit(AppCommand::RestoreEntryHistory {
                     entry_uuid,
                     history_index,
@@ -1374,9 +1458,14 @@ pub fn handle_event(
             if epoch != controller.session_epoch() || ui.get_screen() != "workspace" {
                 return;
             }
+            ui.set_mutating(false);
+            ui.set_mutating_label("".into());
+            ui.set_show_new_group_input(false);
+            ui.set_new_group_name("".into());
             ui.set_editing_entry(false);
             ui.set_editor_password("".into());
             ui.set_error("".into());
+            ui.set_workspace_feedback(notice.clone().into());
             ui.set_notice(notice.into());
             apply_sync_status(
                 ui,
@@ -1389,6 +1478,9 @@ pub fn handle_event(
             if epoch != controller.session_epoch() {
                 return;
             }
+            ui.set_mutating(false);
+            ui.set_mutating_label("".into());
+            ui.set_workspace_feedback("".into());
             ui.set_error(error.into());
         }
         AppEvent::SecretGenerated { result, .. } => match result {
@@ -1425,6 +1517,7 @@ pub fn handle_event(
         }
         AppEvent::StorageSynced {
             epoch,
+            is_background,
             sync_status,
             result,
             ..
@@ -1435,11 +1528,20 @@ pub fn handle_event(
             apply_sync_status(ui, Some(dialogs), &sync_status);
             match result {
                 Ok((notice, page)) => {
-                    ui.set_error("".into());
-                    ui.set_notice(notice.into());
+                    if !is_background {
+                        ui.set_error("".into());
+                        ui.set_workspace_feedback(notice.clone().into());
+                        ui.set_notice(notice.into());
+                    } else if notice.contains("Pulled") || notice.contains("Merged") {
+                        ui.set_notice(notice.into());
+                    }
                     apply_workspace_page(ui, &page);
                 }
-                Err(error) => ui.set_error(error.into()),
+                Err(error) => {
+                    if !is_background {
+                        ui.set_error(error.into());
+                    }
+                }
             }
         }
         AppEvent::StorageChanged {

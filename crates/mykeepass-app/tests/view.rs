@@ -277,6 +277,20 @@ fn software_layouts_about_and_s1_workspace() -> Result<(), Box<dyn std::error::E
     let ws_light = render(&window, 1160, 760);
     capture("s1-workspace-light", &ws_light)?;
 
+    ui.set_mutating(true);
+    ui.set_mutating_label("Deleting entry…".into());
+    let ws_deleting = render(&window, 1160, 760);
+    assert_ne!(ws_light.as_bytes(), ws_deleting.as_bytes());
+    capture("workspace-deleting", &ws_deleting)?;
+
+    ui.set_mutating(false);
+    ui.set_mutating_label("".into());
+    ui.set_workspace_feedback("Entry moved to Recycle Bin".into());
+    let ws_deleted = render(&window, 1160, 760);
+    assert_ne!(ws_deleting.as_bytes(), ws_deleted.as_bytes());
+    capture("workspace-deleted-feedback", &ws_deleted)?;
+    ui.set_workspace_feedback("".into());
+
     ui.set_sync_state("syncing".into());
     ui.set_sync_label("Syncing…".into());
     ui.set_sync_detail("Checking & reconciling with storage…".into());
@@ -371,16 +385,23 @@ fn software_layouts_about_and_s1_workspace() -> Result<(), Box<dyn std::error::E
     settings_dlg.set_dark(false);
 
     settings_dlg.set_settings_tab(1);
-    settings_dlg.set_settings_storage_is_webdav(true);
     settings_dlg.set_settings_active_is_webdav(true);
     settings_dlg.set_settings_webdav_url("https://dav.example.internal/files".into());
     settings_dlg.set_settings_webdav_path("vault.kdbx".into());
     settings_dlg.set_settings_webdav_user("alice".into());
     settings_dlg.set_settings_webdav_accept_invalid_certs(true);
-    settings_dlg.set_settings_new_storage_path("/tmp/disposable/cloud-sync/personal.kdbx".into());
-    let settings_storage = render(&settings_win, 640, 500);
+    let settings_storage = render(&settings_win, 640, 640);
     assert_ne!(settings_gen.as_bytes(), settings_storage.as_bytes());
     capture("s3-settings-storage", &settings_storage)?;
+
+    settings_dlg.set_settings_active_is_webdav(false);
+    settings_dlg.set_settings_new_storage_path("/tmp/disposable/cloud-sync/personal.kdbx".into());
+    let settings_storage_local = render(&settings_win, 640, 640);
+    assert_ne!(
+        settings_storage.as_bytes(),
+        settings_storage_local.as_bytes()
+    );
+    capture("s3-settings-storage-local", &settings_storage_local)?;
 
     // 7. Phase 4 Browser Settings tab inside native SettingsDialog
     {

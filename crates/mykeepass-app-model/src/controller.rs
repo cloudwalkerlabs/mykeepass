@@ -7,6 +7,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, SystemTime};
 
 use mykeepass_core::managed::{ManagedVault, ManagedVaultStore, StorageBinding};
 use mykeepass_core::{
@@ -18,7 +19,7 @@ use mykeepass_desktop_config::{AppConfig, AppPaths, ThemePreference};
 use mykeepass_kdbx::{DatabaseConfig, Entry, KeyFile};
 use mykeepass_sync::managed::ManagedSync;
 use secrecy::{ExposeSecret, SecretString};
-use tokio::sync::{Mutex as AsyncMutex, mpsc};
+use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, watch};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -443,8 +444,10 @@ pub enum AppEvent {
     StorageSynced {
         /// Session epoch at admission.
         epoch: u64,
-        /// Operation ID.
+        /// Operation ID (0 for automatic background sync cycles).
         op_id: u64,
+        /// `true` when triggered automatically in the background rather than by a manual click.
+        is_background: bool,
         /// Updated sync status after reconciliation.
         sync_status: SyncStatusInfo,
         /// Updated notice + workspace page, or user-facing error.
@@ -498,6 +501,33 @@ pub enum AppEvent {
     },
 }
 
+/// Timing configuration for automatic background synchronization while a vault is unlocked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AutoSyncConfig {
+    /// Whether automatic background sync is enabled (default: `true`).
+    pub enabled: bool,
+    /// Short delay after unlock before the initial background sync check (default: 2s).
+    pub initial_delay: Duration,
+    /// Debounce window after local edits before syncing automatically (default: 3s).
+    pub debounce_duration: Duration,
+    /// Periodic background poll interval while unlocked (default: 120s).
+    pub poll_interval: Duration,
+    /// Interval for detecting external modifications to a local `.kdbx` file (default: 3s).
+    pub local_watch_interval: Duration,
+}
+
+impl Default for AutoSyncConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            initial_delay: Duration::from_secs(2),
+            debounce_duration: Duration::from_secs(3),
+            poll_interval: Duration::from_secs(120),
+            local_watch_interval: Duration::from_secs(3),
+        }
+    }
+}
+
 /// Configuration for constructing an [`AppController`].
 pub struct ControllerConfig {
     /// Resolved isolated or user application paths.
@@ -510,6 +540,8 @@ pub struct ControllerConfig {
     pub clipboard: Option<Arc<dyn ClipboardPort>>,
     /// Optional biometric gate override.
     pub biometrics: Option<Arc<dyn BiometricGate>>,
+    /// Automatic background sync policy while a vault is unlocked.
+    pub auto_sync: AutoSyncConfig,
     /// Use fast Argon2id parameters when creating vaults (tests only; defaults to `false`).
     pub use_fast_test_kdf: bool,
 }
@@ -524,6 +556,7 @@ impl ControllerConfig {
             backup_store: None,
             clipboard: None,
             biometrics: None,
+            auto_sync: AutoSyncConfig::default(),
             use_fast_test_kdf: false,
         }
     }
@@ -544,6 +577,9 @@ struct ActiveSession {
     cache: Arc<StdMutex<ProjectionCache>>,
     last_query: Arc<StdMutex<ProjectionRequest>>,
     managed: Arc<StdMutex<ManagedSync>>,
+    sync_lock: Arc<AsyncMutex<()>>,
+    local_change_notify: Arc<Notify>,
+    shutdown_tx: watch::Sender<bool>,
     vault_id: String,
 }
 
@@ -580,6 +616,7 @@ pub struct AppController {
     backup_store: Arc<dyn BackupStore>,
     clipboard: Arc<StdMutex<ClipboardTracker>>,
     biometrics: Option<Arc<dyn BiometricGate>>,
+    auto_sync: AutoSyncConfig,
     use_fast_test_kdf: bool,
     session_epoch: Arc<AtomicU64>,
     next_op_id: Arc<AtomicU64>,
@@ -624,6 +661,7 @@ impl AppController {
             backup_store,
             clipboard: Arc::new(StdMutex::new(ClipboardTracker::new(clipboard_port))),
             biometrics: config.biometrics,
+            auto_sync: config.auto_sync,
             use_fast_test_kdf: config.use_fast_test_kdf,
             session_epoch: Arc::new(AtomicU64::new(1)),
             next_op_id: Arc::new(AtomicU64::new(1)),
@@ -959,6 +997,7 @@ impl AppController {
         let paths = self.paths.clone();
         let secret_store = Arc::clone(&self.secret_store);
         let backup_store = Arc::clone(&self.backup_store);
+        let auto_sync = self.auto_sync;
         let use_fast_test_kdf = self.use_fast_test_kdf;
         let session_epoch = Arc::clone(&self.session_epoch);
         let unlock_in_flight = Arc::clone(&self.unlock_in_flight);
@@ -973,7 +1012,7 @@ impl AppController {
                 password,
                 keyfile,
                 webdav_secret,
-                secret_store,
+                secret_store: Arc::clone(&secret_store),
                 backup_store,
                 use_fast_test_kdf,
                 cancelled: Arc::clone(&cancelled),
@@ -992,6 +1031,7 @@ impl AppController {
                 || cancelled.load(Ordering::Acquire)
             {
                 if let Ok((session, _)) = outcome {
+                    let _ = session.shutdown_tx.send(true);
                     let _ = VaultWorker::new(session.vault)
                         .run(|v| {
                             v.lock();
@@ -1004,14 +1044,33 @@ impl AppController {
 
             match outcome {
                 Ok((session, summary)) => {
-                    if let Ok(mut guard) = active_session.lock() {
-                        *guard = Some(session);
+                    let bg_ctx = auto_sync.enabled.then(|| BackgroundSyncContext {
+                        epoch,
+                        vault: Arc::clone(&session.vault),
+                        cache: Arc::clone(&session.cache),
+                        last_query: Arc::clone(&session.last_query),
+                        managed: Arc::clone(&session.managed),
+                        sync_lock: Arc::clone(&session.sync_lock),
+                        local_change_notify: Arc::clone(&session.local_change_notify),
+                        shutdown_rx: session.shutdown_tx.subscribe(),
+                        secrets: Arc::clone(&secret_store),
+                        session_epoch: Arc::clone(&session_epoch),
+                        sink: Arc::clone(&sink),
+                        config: auto_sync,
+                    });
+                    if let Ok(mut guard) = active_session.lock()
+                        && let Some(prev) = guard.replace(session)
+                    {
+                        let _ = prev.shutdown_tx.send(true);
                     }
                     sink(AppEvent::VaultOpened {
                         epoch,
                         op_id,
                         result: Ok(summary),
                     });
+                    if let Some(ctx) = bg_ctx {
+                        tokio::spawn(run_background_sync_loop(ctx));
+                    }
                 }
                 Err(error) => {
                     sink(AppEvent::VaultOpened {
@@ -1074,6 +1133,9 @@ impl AppController {
             .lock()
             .ok()
             .and_then(|mut guard| guard.take());
+        if let Some(session) = &previous {
+            let _ = session.shutdown_tx.send(true);
+        }
         let clipboard = Arc::clone(&self.clipboard);
         let sink = Arc::clone(&self.sink);
 
@@ -1123,7 +1185,7 @@ impl AppController {
         F: FnOnce(&mut VaultService) -> Result<(String, Option<Uuid>), String> + Send + 'static,
     {
         let epoch = self.session_epoch();
-        let (vault, cache, last_query) = {
+        let (vault, cache, last_query, local_change_notify) = {
             let Ok(guard) = self.active_session.lock() else {
                 return;
             };
@@ -1139,6 +1201,7 @@ impl AppController {
                 Arc::clone(&session.vault),
                 Arc::clone(&session.cache),
                 Arc::clone(&session.last_query),
+                Arc::clone(&session.local_change_notify),
             )
         };
         let session_epoch = Arc::clone(&self.session_epoch);
@@ -1190,12 +1253,15 @@ impl AppController {
                 return;
             }
             match res {
-                Ok((notice, page)) => sink(AppEvent::MutationApplied {
-                    epoch,
-                    op_id,
-                    notice,
-                    page,
-                }),
+                Ok((notice, page)) => {
+                    local_change_notify.notify_one();
+                    sink(AppEvent::MutationApplied {
+                        epoch,
+                        op_id,
+                        notice,
+                        page,
+                    });
+                }
                 Err(error) => sink(AppEvent::MutationFailed {
                     epoch,
                     op_id,
@@ -1256,7 +1322,7 @@ impl AppController {
         protected: bool,
     ) {
         let epoch = self.session_epoch();
-        let (vault, cache, last_query) = {
+        let (vault, cache, last_query, local_change_notify) = {
             let Ok(guard) = self.active_session.lock() else {
                 return;
             };
@@ -1272,6 +1338,7 @@ impl AppController {
                 Arc::clone(&session.vault),
                 Arc::clone(&session.cache),
                 Arc::clone(&session.last_query),
+                Arc::clone(&session.local_change_notify),
             )
         };
         let session_epoch = Arc::clone(&self.session_epoch);
@@ -1336,12 +1403,15 @@ impl AppController {
                 return;
             }
             match commit_res {
-                Ok((notice, page)) => sink(AppEvent::MutationApplied {
-                    epoch,
-                    op_id,
-                    notice,
-                    page,
-                }),
+                Ok((notice, page)) => {
+                    local_change_notify.notify_one();
+                    sink(AppEvent::MutationApplied {
+                        epoch,
+                        op_id,
+                        notice,
+                        page,
+                    });
+                }
                 Err(error) => sink(AppEvent::MutationFailed {
                     epoch,
                     op_id,
@@ -1424,7 +1494,7 @@ impl AppController {
     #[allow(clippy::too_many_lines)]
     fn spawn_sync_now(&self, op_id: u64, webdav_secret: SecretString) {
         let epoch = self.session_epoch();
-        let (vault, cache, last_query, managed_arc) = {
+        let (vault, cache, last_query, managed_arc, sync_lock) = {
             let Ok(guard) = self.active_session.lock() else {
                 return;
             };
@@ -1433,6 +1503,7 @@ impl AppController {
                 (self.sink)(AppEvent::StorageSynced {
                     epoch,
                     op_id,
+                    is_background: false,
                     sync_status: SyncStatusInfo::error(err.clone()),
                     result: Err(err),
                 });
@@ -1443,136 +1514,29 @@ impl AppController {
                 Arc::clone(&session.cache),
                 Arc::clone(&session.last_query),
                 Arc::clone(&session.managed),
+                Arc::clone(&session.sync_lock),
             )
         };
         let secrets = Arc::clone(&self.secret_store);
         let session_epoch = Arc::clone(&self.session_epoch);
         let sink = Arc::clone(&self.sink);
 
-        sink(AppEvent::SyncStatusChanged {
-            epoch,
-            op_id,
-            status: SyncStatusInfo::syncing("Connecting to storage…"),
-        });
-
         self.spawn_task(async move {
-            let managed_copy = match managed_arc.lock() {
-                Ok(g) => g.clone(),
-                Err(_) => return,
-            };
-            let binding = managed_copy.record.storage.clone();
-            let prep = tokio::task::spawn_blocking(move || {
-                prepare_storage_provider(&binding, secrets.as_ref(), &webdav_secret)
-            })
-            .await
-            .map_err(|e| e.to_string())
-            .and_then(std::convert::identity);
-
-            let (provider, remote_path) = match prep {
-                Ok(p) => p,
-                Err(err) => {
-                    if session_epoch.load(Ordering::Acquire) == epoch {
-                        sink(AppEvent::StorageSynced {
-                            epoch,
-                            op_id,
-                            sync_status: SyncStatusInfo::error(err.clone()),
-                            result: Err(err),
-                        });
-                    }
-                    return;
-                }
-            };
-
-            if session_epoch.load(Ordering::Acquire) != epoch {
-                return;
-            }
-            sink(AppEvent::SyncStatusChanged {
+            let _ = execute_reconcile_cycle(ReconcileParams {
                 epoch,
                 op_id,
-                status: SyncStatusInfo::syncing("Checking & reconciling with storage…"),
-            });
-
-            let mut sync_session = mykeepass_sync::SyncSessionState::default();
-            let reconcile_res = managed_copy
-                .reconcile(
-                    &vault,
-                    provider.as_ref(),
-                    &remote_path,
-                    &mut sync_session,
-                    None,
-                    mykeepass_sync::SyncCycleOptions::default(),
-                )
-                .await
-                .map_err(|e| e.to_string());
-
-            if session_epoch.load(Ordering::Acquire) != epoch {
-                return;
-            }
-
-            let outcome = match reconcile_res {
-                Ok(outcome) => outcome,
-                Err(err) => {
-                    sink(AppEvent::StorageSynced {
-                        epoch,
-                        op_id,
-                        sync_status: SyncStatusInfo::error(err.clone()),
-                        result: Err(err),
-                    });
-                    return;
-                }
-            };
-
-            // Refresh managed record metadata after reconciliation.
-            let store_refresh = managed_copy.store.clone();
-            let id_refresh = managed_copy.record.id.clone();
-            let mut last_success = sync_session.last_synced_at.map(|dt| dt.to_rfc3339());
-            if let Ok(Some(updated)) = tokio::task::spawn_blocking(move || {
-                store_refresh
-                    .list()
-                    .ok()
-                    .and_then(|list| list.into_iter().find(|r| r.id == id_refresh))
+                is_background: false,
+                webdav_secret,
+                vault,
+                cache,
+                last_query,
+                managed: managed_arc,
+                sync_lock,
+                secrets,
+                session_epoch,
+                sink,
             })
-            .await
-            {
-                if updated.last_success.is_some() {
-                    last_success.clone_from(&updated.last_success);
-                }
-                if let Ok(mut g) = managed_arc.lock() {
-                    g.record = updated;
-                }
-            }
-
-            let (sync_status, notice) = sync_status_for_outcome(
-                &outcome,
-                sync_session.pending_upload,
-                last_success.as_deref(),
-            );
-
-            let page_res = VaultWorker::new(vault)
-                .run(move |service| {
-                    let req = last_query
-                        .lock()
-                        .map_or_else(|_| ProjectionRequest::initial(), |g| g.clone());
-                    let mut cache_guard = cache
-                        .lock()
-                        .map_err(|_| mykeepass_core::VaultError::WorkerFailed)?;
-                    req.build_page(service, &mut cache_guard)
-                })
-                .await
-                .map_err(|e| e.to_string());
-
-            if session_epoch.load(Ordering::Acquire) == epoch {
-                let final_status = match &page_res {
-                    Ok(_) => sync_status,
-                    Err(err) => SyncStatusInfo::error(err.clone()),
-                };
-                sink(AppEvent::StorageSynced {
-                    epoch,
-                    op_id,
-                    sync_status: final_status,
-                    result: page_res.map(|p| (notice, p)),
-                });
-            }
+            .await;
         });
     }
 
@@ -1584,7 +1548,7 @@ impl AppController {
         webdav_secret: SecretString,
     ) {
         let epoch = self.session_epoch();
-        let (vault, cache, last_query, managed_arc) = {
+        let (vault, cache, last_query, managed_arc, sync_lock) = {
             let Ok(guard) = self.active_session.lock() else {
                 return;
             };
@@ -1602,19 +1566,18 @@ impl AppController {
                 Arc::clone(&session.cache),
                 Arc::clone(&session.last_query),
                 Arc::clone(&session.managed),
+                Arc::clone(&session.sync_lock),
             )
         };
         let secrets = Arc::clone(&self.secret_store);
         let session_epoch = Arc::clone(&self.session_epoch);
         let sink = Arc::clone(&self.sink);
 
-        sink(AppEvent::SyncStatusChanged {
-            epoch,
-            op_id,
-            status: SyncStatusInfo::syncing("Reconciling new storage destination…"),
-        });
-
         self.spawn_task(async move {
+            let _sync_guard = sync_lock.lock().await;
+            if session_epoch.load(Ordering::Acquire) != epoch {
+                return;
+            }
             let new_binding = match build_storage_binding(destination) {
                 Ok(b) => b,
                 Err(err) => {
@@ -1631,6 +1594,33 @@ impl AppController {
                 Ok(g) => g.clone(),
                 Err(_) => return,
             };
+
+            let same_provider_kind = matches!(
+                (&managed_copy.record.storage, &new_binding),
+                (StorageBinding::LocalFile(_), StorageBinding::LocalFile(_))
+                    | (
+                        StorageBinding::WebDav { .. },
+                        StorageBinding::WebDav { .. }
+                    )
+            );
+            if !same_provider_kind {
+                sink(AppEvent::StorageChanged {
+                    epoch,
+                    op_id,
+                    storage: None,
+                    result: Err(
+                        "Cannot switch storage provider type after vault setup. Create or open a vault with the desired storage provider instead."
+                            .into(),
+                    ),
+                });
+                return;
+            }
+
+            sink(AppEvent::SyncStatusChanged {
+                epoch,
+                op_id,
+                status: SyncStatusInfo::syncing("Updating storage settings & syncing…"),
+            });
 
             let binding_for_prep = new_binding.clone();
             let prep = tokio::task::spawn_blocking(move || {
@@ -1655,7 +1645,7 @@ impl AppController {
                 }
             };
 
-            // Reconcile the candidate destination BEFORE switching the persisted binding!
+            // Reconcile the updated destination BEFORE persisting the updated binding.
             let mut candidate = managed_copy;
             candidate.record.storage = new_binding.clone();
             candidate.record.storage_revision = None;
@@ -1684,13 +1674,13 @@ impl AppController {
                     op_id,
                     storage: None,
                     result: Err(format!(
-                        "Destination reconciliation failed; previous storage kept: {err}"
+                        "Destination reconciliation failed; previous settings kept: {err}"
                     )),
                 });
                 return;
             }
 
-            // Destination reconciled cleanly — persist the switched binding!
+            // Updated destination reconciled cleanly — refresh active managed record.
             let store_refresh = candidate.store.clone();
             let id_refresh = candidate.record.id.clone();
             let provider_label = provider_label_for(&new_binding);
@@ -2339,15 +2329,313 @@ async fn run_open_managed(
         workspace: initial_page,
     };
 
+    let (shutdown_tx, _shutdown_rx) = watch::channel(false);
     let session = ActiveSession {
         vault: vault_arc,
         cache: cache_arc,
         last_query: Arc::new(StdMutex::new(ProjectionRequest::initial())),
         managed: Arc::new(StdMutex::new(final_managed)),
+        sync_lock: Arc::new(AsyncMutex::new(())),
+        local_change_notify: Arc::new(Notify::new()),
+        shutdown_tx,
         vault_id: summary.vault_id.clone(),
     };
 
     Ok((session, summary))
+}
+
+struct ReconcileParams {
+    epoch: u64,
+    op_id: u64,
+    is_background: bool,
+    webdav_secret: SecretString,
+    vault: Arc<AsyncMutex<VaultService>>,
+    cache: Arc<StdMutex<ProjectionCache>>,
+    last_query: Arc<StdMutex<ProjectionRequest>>,
+    managed: Arc<StdMutex<ManagedSync>>,
+    sync_lock: Arc<AsyncMutex<()>>,
+    secrets: Arc<dyn SecretStore>,
+    session_epoch: Arc<AtomicU64>,
+    sink: EventCallback,
+}
+
+#[allow(clippy::too_many_lines)]
+async fn execute_reconcile_cycle(params: ReconcileParams) -> Result<(), String> {
+    let _sync_guard = params.sync_lock.lock().await;
+    if params.session_epoch.load(Ordering::Acquire) != params.epoch {
+        return Ok(());
+    }
+
+    let managed_copy = match params.managed.lock() {
+        Ok(g) => g.clone(),
+        Err(_) => return Err("Managed sync lock poisoned".into()),
+    };
+
+    (params.sink)(AppEvent::SyncStatusChanged {
+        epoch: params.epoch,
+        op_id: params.op_id,
+        status: SyncStatusInfo::syncing("Connecting to storage…"),
+    });
+
+    let binding = managed_copy.record.storage.clone();
+    let secrets = Arc::clone(&params.secrets);
+    let webdav_secret = params.webdav_secret;
+    let prep = tokio::task::spawn_blocking(move || {
+        prepare_storage_provider(&binding, secrets.as_ref(), &webdav_secret)
+    })
+    .await
+    .map_err(|e| e.to_string())
+    .and_then(std::convert::identity);
+
+    let (provider, remote_path) = match prep {
+        Ok(p) => p,
+        Err(err) => {
+            if params.session_epoch.load(Ordering::Acquire) == params.epoch {
+                (params.sink)(AppEvent::StorageSynced {
+                    epoch: params.epoch,
+                    op_id: params.op_id,
+                    is_background: params.is_background,
+                    sync_status: SyncStatusInfo::error(err.clone()),
+                    result: Err(err.clone()),
+                });
+            }
+            return Err(err);
+        }
+    };
+
+    if params.session_epoch.load(Ordering::Acquire) != params.epoch {
+        return Ok(());
+    }
+
+    (params.sink)(AppEvent::SyncStatusChanged {
+        epoch: params.epoch,
+        op_id: params.op_id,
+        status: SyncStatusInfo::syncing("Checking & reconciling with storage…"),
+    });
+
+    let mut sync_session = mykeepass_sync::SyncSessionState::default();
+    let reconcile_res = managed_copy
+        .reconcile(
+            &params.vault,
+            provider.as_ref(),
+            &remote_path,
+            &mut sync_session,
+            None,
+            mykeepass_sync::SyncCycleOptions::default(),
+        )
+        .await
+        .map_err(|e| e.to_string());
+
+    if params.session_epoch.load(Ordering::Acquire) != params.epoch {
+        return Ok(());
+    }
+
+    let outcome = match reconcile_res {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            (params.sink)(AppEvent::StorageSynced {
+                epoch: params.epoch,
+                op_id: params.op_id,
+                is_background: params.is_background,
+                sync_status: SyncStatusInfo::error(err.clone()),
+                result: Err(err.clone()),
+            });
+            return Err(err);
+        }
+    };
+
+    // Refresh managed record metadata after reconciliation.
+    let store_refresh = managed_copy.store.clone();
+    let id_refresh = managed_copy.record.id.clone();
+    let mut last_success = sync_session.last_synced_at.map(|dt| dt.to_rfc3339());
+    if let Ok(Some(updated)) = tokio::task::spawn_blocking(move || {
+        store_refresh
+            .list()
+            .ok()
+            .and_then(|list| list.into_iter().find(|r| r.id == id_refresh))
+    })
+    .await
+    {
+        if updated.last_success.is_some() {
+            last_success.clone_from(&updated.last_success);
+        }
+        if let Ok(mut g) = params.managed.lock() {
+            g.record = updated;
+        }
+    }
+
+    let (sync_status, notice) = sync_status_for_outcome(
+        &outcome,
+        sync_session.pending_upload,
+        last_success.as_deref(),
+    );
+
+    let last_query = Arc::clone(&params.last_query);
+    let cache = Arc::clone(&params.cache);
+    let page_res = VaultWorker::new(params.vault)
+        .run(move |service| {
+            let req = last_query
+                .lock()
+                .map_or_else(|_| ProjectionRequest::initial(), |g| g.clone());
+            let mut cache_guard = cache
+                .lock()
+                .map_err(|_| mykeepass_core::VaultError::WorkerFailed)?;
+            req.build_page(service, &mut cache_guard)
+        })
+        .await
+        .map_err(|e| e.to_string());
+
+    if params.session_epoch.load(Ordering::Acquire) == params.epoch {
+        let final_status = match &page_res {
+            Ok(_) => sync_status,
+            Err(err) => SyncStatusInfo::error(err.clone()),
+        };
+        let ret = page_res.as_ref().map(|_| ()).map_err(Clone::clone);
+        (params.sink)(AppEvent::StorageSynced {
+            epoch: params.epoch,
+            op_id: params.op_id,
+            is_background: params.is_background,
+            sync_status: final_status,
+            result: page_res.map(|p| (notice, p)),
+        });
+        return ret;
+    }
+    Ok(())
+}
+
+struct BackgroundSyncContext {
+    epoch: u64,
+    vault: Arc<AsyncMutex<VaultService>>,
+    cache: Arc<StdMutex<ProjectionCache>>,
+    last_query: Arc<StdMutex<ProjectionRequest>>,
+    managed: Arc<StdMutex<ManagedSync>>,
+    sync_lock: Arc<AsyncMutex<()>>,
+    local_change_notify: Arc<Notify>,
+    shutdown_rx: watch::Receiver<bool>,
+    secrets: Arc<dyn SecretStore>,
+    session_epoch: Arc<AtomicU64>,
+    sink: EventCallback,
+    config: AutoSyncConfig,
+}
+
+type LocalFileFingerprint = (Option<SystemTime>, u64);
+
+async fn probe_local_fingerprint(
+    managed: &Arc<StdMutex<ManagedSync>>,
+) -> Option<LocalFileFingerprint> {
+    let path = {
+        let guard = managed.lock().ok()?;
+        match &guard.record.storage {
+            StorageBinding::LocalFile(p) => p.clone(),
+            StorageBinding::WebDav { .. } => return None,
+        }
+    };
+    tokio::task::spawn_blocking(move || {
+        let meta = std::fs::metadata(&path).ok()?;
+        Some((meta.modified().ok(), meta.len()))
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+fn background_backoff(consecutive_failures: u32) -> Duration {
+    let shift = consecutive_failures.saturating_sub(1).min(6);
+    Duration::from_secs(5u64.saturating_mul(1u64 << shift)).min(Duration::from_secs(300))
+}
+
+async fn run_background_sync_loop(mut ctx: BackgroundSyncContext) {
+    let mut debounce_deadline: Option<tokio::time::Instant> = None;
+    let mut poll_deadline = tokio::time::Instant::now() + ctx.config.initial_delay;
+    let mut local_watch_deadline = tokio::time::Instant::now() + ctx.config.local_watch_interval;
+    let mut last_local_fp = probe_local_fingerprint(&ctx.managed).await;
+    let mut consecutive_failures: u32 = 0;
+
+    loop {
+        if *ctx.shutdown_rx.borrow() || ctx.session_epoch.load(Ordering::Acquire) != ctx.epoch {
+            break;
+        }
+
+        let sync_deadline = match debounce_deadline {
+            Some(d) => d.min(poll_deadline),
+            None => poll_deadline,
+        };
+
+        let is_local = ctx
+            .managed
+            .lock()
+            .is_ok_and(|g| matches!(g.record.storage, StorageBinding::LocalFile(_)));
+
+        let next_tick = if is_local {
+            sync_deadline.min(local_watch_deadline)
+        } else {
+            sync_deadline
+        };
+
+        let mut should_sync = false;
+
+        tokio::select! {
+            res = ctx.shutdown_rx.changed() => {
+                if res.is_err() || *ctx.shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            () = ctx.local_change_notify.notified() => {
+                debounce_deadline = Some(tokio::time::Instant::now() + ctx.config.debounce_duration);
+                consecutive_failures = 0;
+            }
+            () = tokio::time::sleep_until(next_tick) => {
+                let now = tokio::time::Instant::now();
+                if debounce_deadline.is_some_and(|d| d <= now) {
+                    debounce_deadline = None;
+                    should_sync = true;
+                } else if poll_deadline <= now {
+                    should_sync = true;
+                } else if is_local && local_watch_deadline <= now {
+                    local_watch_deadline = now + ctx.config.local_watch_interval;
+                    let current_fp = probe_local_fingerprint(&ctx.managed).await;
+                    if current_fp.is_some() && current_fp != last_local_fp {
+                        last_local_fp = current_fp;
+                        should_sync = true;
+                    }
+                }
+            }
+        }
+
+        if !should_sync {
+            continue;
+        }
+        if *ctx.shutdown_rx.borrow() || ctx.session_epoch.load(Ordering::Acquire) != ctx.epoch {
+            break;
+        }
+
+        let res = execute_reconcile_cycle(ReconcileParams {
+            epoch: ctx.epoch,
+            op_id: 0,
+            is_background: true,
+            webdav_secret: SecretString::from(String::new()),
+            vault: Arc::clone(&ctx.vault),
+            cache: Arc::clone(&ctx.cache),
+            last_query: Arc::clone(&ctx.last_query),
+            managed: Arc::clone(&ctx.managed),
+            sync_lock: Arc::clone(&ctx.sync_lock),
+            secrets: Arc::clone(&ctx.secrets),
+            session_epoch: Arc::clone(&ctx.session_epoch),
+            sink: Arc::clone(&ctx.sink),
+        })
+        .await;
+
+        let now = tokio::time::Instant::now();
+        last_local_fp = probe_local_fingerprint(&ctx.managed).await;
+        local_watch_deadline = now + ctx.config.local_watch_interval;
+        if res.is_ok() {
+            consecutive_failures = 0;
+            poll_deadline = now + ctx.config.poll_interval;
+        } else {
+            consecutive_failures = consecutive_failures.saturating_add(1);
+            poll_deadline = now + background_backoff(consecutive_failures);
+        }
+    }
 }
 
 fn format_sync_time(rfc3339: &str) -> String {
@@ -2367,7 +2655,7 @@ fn sync_status_for_managed(managed: &ManagedSync) -> SyncStatusInfo {
     if let Some(last) = managed.record.last_success.as_deref() {
         return SyncStatusInfo::synced(format!("Up to date · {}", format_sync_time(last)));
     }
-    SyncStatusInfo::synced("Offline copy ready · click Sync to check storage")
+    SyncStatusInfo::synced("Auto-sync ready")
 }
 
 fn sync_status_for_outcome(
