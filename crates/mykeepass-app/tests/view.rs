@@ -3,7 +3,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
-use mykeepass_app::{apply_workspace_page, clear_workspace_secrets};
+use mykeepass_app::{apply_workspace_page, clear_workspace_secrets, tray_status_from_ui};
 use mykeepass_app_model::{ProjectionCache, ProjectionRequest};
 use mykeepass_core::{MasterCredentials, VaultService};
 use mykeepass_kdbx::{
@@ -275,6 +275,12 @@ fn software_layouts_about_and_s1_workspace() -> Result<(), Box<dyn std::error::E
     assert!(!ui.get_detail_password_revealed());
 
     let ws_light = render(&window, 1160, 760);
+    assert!(ui.get_layout_wide());
+    assert!(!ui.get_layout_medium());
+    assert!(!ui.get_layout_compact());
+    let tray_unlocked = tray_status_from_ui(&ui);
+    assert!(tray_unlocked.unlocked);
+    assert_eq!(tray_unlocked.sync_label, "Synced");
     capture("s1-workspace-light", &ws_light)?;
 
     ui.set_mutating(true);
@@ -318,7 +324,45 @@ fn software_layouts_about_and_s1_workspace() -> Result<(), Box<dyn std::error::E
 
     ui.set_dark(false);
     let ws_min = render(&window, 920, 620);
+    assert!(ui.get_layout_medium());
+    assert!(!ui.get_layout_wide());
+    assert!(!ui.get_layout_compact());
     capture("s1-workspace-minimum", &ws_min)?;
+
+    // 4b. Responsive desktop layouts (medium 2-pane + drawer, compact single-pane list/detail + drawer)
+    let ws_medium = render(&window, 860, 680);
+    assert!(ui.get_layout_medium());
+    capture("responsive-medium", &ws_medium)?;
+
+    ui.set_sidebar_drawer_open(true);
+    let ws_medium_drawer = render(&window, 860, 680);
+    assert_ne!(ws_medium.as_bytes(), ws_medium_drawer.as_bytes());
+    capture("responsive-medium-drawer", &ws_medium_drawer)?;
+    ui.set_sidebar_drawer_open(false);
+
+    let ws_compact_list = render(&window, 600, 680);
+    assert!(ui.get_layout_compact());
+    assert!(!ui.get_layout_medium());
+    assert!(!ui.get_layout_wide());
+    capture("responsive-compact-list", &ws_compact_list)?;
+
+    ui.set_compact_show_detail(true);
+    let ws_compact_detail = render(&window, 600, 680);
+    assert_ne!(ws_compact_list.as_bytes(), ws_compact_detail.as_bytes());
+    capture("responsive-compact-detail", &ws_compact_detail)?;
+
+    ui.set_sidebar_drawer_open(true);
+    let ws_compact_drawer = render(&window, 600, 680);
+    assert_ne!(ws_compact_detail.as_bytes(), ws_compact_drawer.as_bytes());
+    capture("responsive-compact-drawer", &ws_compact_drawer)?;
+    ui.set_sidebar_drawer_open(false);
+
+    ui.set_dark(true);
+    let ws_compact_dark = render(&window, 600, 680);
+    assert_ne!(ws_compact_detail.as_bytes(), ws_compact_dark.as_bytes());
+    capture("responsive-compact-dark", &ws_compact_dark)?;
+    ui.set_dark(false);
+    ui.set_compact_show_detail(false);
 
     // 5. S2 Editing & Tools rendered states
     let hist_shot = render(&window, 1160, 760);
@@ -511,14 +555,22 @@ fn software_layouts_about_and_s1_workspace() -> Result<(), Box<dyn std::error::E
         "Virtualized entry list must expose all matching rows continuously without Prev/Next paging"
     );
 
-    // Locking clears all secrets and models from the Slint view.
+    // Locking clears all secrets, responsive navigation flags, and models from the Slint view.
+    ui.set_sidebar_drawer_open(true);
+    ui.set_compact_show_detail(true);
     clear_workspace_secrets(&ui);
+    ui.set_screen("startup".into());
     assert!(!ui.get_has_selected_entry());
     assert!(ui.get_detail_entry_uuid().is_empty());
     assert!(!ui.get_editing_entry());
     assert!(ui.get_editor_password().is_empty());
     assert!(ui.get_detail_password().is_empty());
     assert!(!ui.get_detail_password_revealed());
+    assert!(!ui.get_sidebar_drawer_open());
+    assert!(!ui.get_compact_show_detail());
+    let tray_locked = tray_status_from_ui(&ui);
+    assert!(!tray_locked.unlocked);
+    assert_eq!(tray_locked.sync_label, "Locked");
 
     ui.hide()?;
     Ok(())

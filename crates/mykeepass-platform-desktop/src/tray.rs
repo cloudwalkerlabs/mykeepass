@@ -146,7 +146,7 @@ pub struct TrayController {
     handle: ksni::blocking::Handle<LinuxTray>,
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     icon: tray_icon::TrayIcon,
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(target_os = "windows")]
     menu_ids: DesktopMenuIds,
 }
 
@@ -226,10 +226,19 @@ impl TrayController {
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         {
             while let Ok(event) = tray_icon::TrayIconEvent::receiver().try_recv() {
-                if matches!(event, tray_icon::TrayIconEvent::Click { .. }) {
+                if matches!(
+                    event,
+                    tray_icon::TrayIconEvent::Click {
+                        button_state: tray_icon::MouseButtonState::Up,
+                        ..
+                    }
+                ) {
                     return Some(TrayAction::ShowWindow);
                 }
             }
+        }
+        #[cfg(target_os = "windows")]
+        {
             while let Ok(event) = tray_icon::menu::MenuEvent::receiver().try_recv() {
                 if event.id == self.menu_ids.show {
                     return Some(TrayAction::ShowWindow);
@@ -356,7 +365,7 @@ fn rgba_to_argb32(mut rgba: Vec<u8>) -> Vec<u8> {
     rgba
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(target_os = "windows")]
 struct DesktopMenuIds {
     show: tray_icon::menu::MenuId,
     lock: tray_icon::menu::MenuId,
@@ -369,30 +378,10 @@ fn spawn_desktop_tray(
     initial_status: &TrayStatus,
     decoded: DecodedIcon,
 ) -> Result<Option<TrayController>, PlatformError> {
-    use tray_icon::menu::{Menu, MenuItem, PredefinedMenuItem};
     use tray_icon::{Icon, TrayIconBuilder};
 
     let icon = Icon::from_rgba(decoded.rgba, decoded.width, decoded.height)
         .map_err(|e| PlatformError::Backend(format!("invalid tray icon bitmap: {e}")))?;
-
-    let show_item = MenuItem::new("Show MyKeePass", true, None);
-    let lock_item = MenuItem::new("Lock Vault", true, None);
-    let sync_item = MenuItem::new("Sync Now", true, None);
-    let quit_item = MenuItem::new("Quit", true, None);
-
-    let menu_ids = DesktopMenuIds {
-        show: show_item.id().clone(),
-        lock: lock_item.id().clone(),
-        sync: sync_item.id().clone(),
-        quit: quit_item.id().clone(),
-    };
-
-    let menu = Menu::new();
-    let _ = menu.append(&show_item);
-    let _ = menu.append(&lock_item);
-    let _ = menu.append(&sync_item);
-    let _ = menu.append(&PredefinedMenuItem::separator());
-    let _ = menu.append(&quit_item);
 
     let tooltip = if initial_status.unlocked {
         format!("MyKeePass — Unlocked ({})", initial_status.sync_label)
@@ -400,10 +389,40 @@ fn spawn_desktop_tray(
         "MyKeePass — Locked".to_owned()
     };
 
-    let mut builder = TrayIconBuilder::new()
-        .with_tooltip(tooltip)
-        .with_icon(icon)
-        .with_menu(Box::new(menu));
+    let mut builder = TrayIconBuilder::new().with_tooltip(tooltip).with_icon(icon);
+
+    // On Windows, attach the full muda context menu (Win32 HMENU has no ObjC
+    // class collision). On macOS, Slint 1.16.1 links muda 0.18 for MenuBar
+    // while tray-icon 0.25 links muda 0.20; both register Objective-C classes
+    // named `MudaMenuItem` / `MudaMenuDelegate` with incompatible ivar layouts,
+    // so instantiating tray-icon's muda menu on macOS would panic at runtime.
+    // Instead, macOS uses a monochrome template status-bar icon whose click
+    // brings the window to front, alongside the native macOS MenuBar.
+    #[cfg(target_os = "windows")]
+    let menu_ids = {
+        use tray_icon::menu::{Menu, MenuItem, PredefinedMenuItem};
+
+        let show_item = MenuItem::new("Show MyKeePass", true, None);
+        let lock_item = MenuItem::new("Lock Vault", true, None);
+        let sync_item = MenuItem::new("Sync Now", true, None);
+        let quit_item = MenuItem::new("Quit", true, None);
+
+        let ids = DesktopMenuIds {
+            show: show_item.id().clone(),
+            lock: lock_item.id().clone(),
+            sync: sync_item.id().clone(),
+            quit: quit_item.id().clone(),
+        };
+
+        let menu = Menu::new();
+        let _ = menu.append(&show_item);
+        let _ = menu.append(&lock_item);
+        let _ = menu.append(&sync_item);
+        let _ = menu.append(&PredefinedMenuItem::separator());
+        let _ = menu.append(&quit_item);
+        builder = builder.with_menu(Box::new(menu));
+        ids
+    };
 
     #[cfg(target_os = "macos")]
     {
@@ -415,6 +434,7 @@ fn spawn_desktop_tray(
         Ok(tray_icon) => Ok(Some(TrayController {
             rx,
             icon: tray_icon,
+            #[cfg(target_os = "windows")]
             menu_ids,
         })),
         Err(err) => {

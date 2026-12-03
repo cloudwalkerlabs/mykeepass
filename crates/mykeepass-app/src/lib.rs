@@ -24,6 +24,7 @@ use mykeepass_core::{PassphraseConfig, PasswordConfig, PlatformError, SearchHit,
 use mykeepass_desktop_config::{
     AppConfig, AppPaths, ThemePreference, WebDavAuthKind, WebDavSyncSettings,
 };
+use mykeepass_platform_desktop::{TrayAction, TrayStatus};
 use mykeepass_slint_view::{
     AboutDialog, AppWindow, AttachmentRow, CustomFieldRow, EntryRow, GeneratorDialog, GroupRow,
     HistoryRow, SettingsDialog, VaultRow,
@@ -391,6 +392,8 @@ pub fn clear_workspace_secrets(ui: &AppWindow) {
     ui.set_sync_state("synced".into());
     ui.set_sync_label("".into());
     ui.set_sync_detail("".into());
+    ui.set_sidebar_drawer_open(false);
+    ui.set_compact_show_detail(false);
     clear_entry_detail(ui);
 }
 
@@ -1398,6 +1401,63 @@ pub fn wire_callbacks(
             ctrl.submit(AppCommand::LoadSettings);
             ctrl.submit(AppCommand::CheckBiometricStatus);
         });
+    }
+
+    // Explicit quit from MenuBar (always exits even when close-to-tray is active)
+    ui.on_quit_app(|| {
+        let _ = slint::quit_event_loop();
+    });
+}
+
+/// Derives the current [`TrayStatus`] from the live Slint view state.
+#[must_use]
+pub fn tray_status_from_ui(ui: &AppWindow) -> TrayStatus {
+    let unlocked = ui.get_screen().as_str() == "workspace";
+    let sync_label = if unlocked {
+        let label = ui.get_sync_label();
+        if label.is_empty() {
+            "Synced".to_owned()
+        } else {
+            label.to_string()
+        }
+    } else {
+        "Locked".to_owned()
+    };
+    TrayStatus {
+        unlocked,
+        sync_label,
+    }
+}
+
+/// Shows, unminimizes, and focuses the main Slint window.
+pub fn show_and_focus_window(ui: &AppWindow) {
+    let _ = ui.show();
+    let _ = ui.window().with_winit_window(|window| {
+        window.set_minimized(false);
+        window.focus_window();
+    });
+}
+
+/// Dispatches a [`TrayAction`] on the UI thread.
+pub fn handle_tray_action(ui: &AppWindow, controller: &AppController, action: TrayAction) {
+    match action {
+        TrayAction::ShowWindow => show_and_focus_window(ui),
+        TrayAction::LockVault => {
+            if ui.get_screen().as_str() == "workspace" {
+                controller.submit(AppCommand::LockVault);
+            }
+        }
+        TrayAction::SyncNow => {
+            if ui.get_screen().as_str() == "workspace" && ui.get_sync_state().as_str() != "syncing"
+            {
+                controller.submit(AppCommand::SyncNow {
+                    webdav_secret: SecretString::from(String::new()),
+                });
+            }
+        }
+        TrayAction::Quit => {
+            let _ = slint::quit_event_loop();
+        }
     }
 }
 
