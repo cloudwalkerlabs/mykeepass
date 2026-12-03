@@ -26,9 +26,17 @@ hard invariants.
     toolkit dependencies.
   - **Slint UI (`mykeepass-slint-view` + `mykeepass-app`)**: Browser Settings tab
     (integration toggle + non-blocking worker manifest installer with KeePassXC
-    backup/restore status) and explicit Browser/Passkey Approval modal overlay
-    with automatic denial on vault lock (`docs/screenshots/slint-p4-browser-settings.png`,
+    backup/restore status), live `BrowserIpcServer` lifecycle wired to
+    `browser_integration_enabled` across locked/unlocked transitions via
+    `ControllerBrowserVaultPort`, and explicit Browser/Passkey Approval modal
+    dialog with automatic denial on vault lock (`docs/screenshots/slint-p4-browser-settings.png`,
     `docs/screenshots/slint-p4-passkey-approval.png`).
+  - **Sync responsiveness**: `VaultCryptoContext` moves remote KDF/decryption
+    and merged KDF/encryption off the authoritative `VaultService` mutex; `sync_once`
+    restores the `stat` ETag fast-path seeded from persisted `storage_revision`;
+    background `UpToDate` polls skip redundant UI model rebuilds, search input is
+    debounced/coalesced, and the software-rendered syncing indicator avoids
+    continuous spinner repaints.
 
 - **Slint selected for the desktop replacement (S0–S5 merged into `main`):**
   [ADR 0010](adr/0010-slint-desktop-ui.md) adopts Slint with ordinary Rust API
@@ -281,7 +289,7 @@ implemented, the next milestones are:
 1. **Close remaining Slint lifecycle & cross-OS parity items** tracked in
    [SLINT_PARITY.md](SLINT_PARITY.md) (idle-lock/quit waiting on admitted saves,
    mutations, and clipboard clear; native tray/window and accessibility checks
-   per OS; live `BrowserIpcServer` background startup wiring on vault unlock).
+   per OS).
 2. **[Phase 5 — Full Release Verification & v0.1.0 Launch](PLAN.md#phase-5--full-release-verification--v010-launch)**:
    run full `build.yml` packaging verification (macOS universal DMG + Homebrew
    Cask, Windows NSIS, Debian 12/13 `.deb` + APT repo, Arch `PKGBUILD`),

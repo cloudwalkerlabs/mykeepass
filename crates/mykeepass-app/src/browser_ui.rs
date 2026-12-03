@@ -3,19 +3,34 @@
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash as _, Hasher as _};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 
+use async_trait::async_trait;
+use mykeepass_app_model::{AppCommand, AppController};
 use mykeepass_browser::{
-    ApprovalDecision, ApprovalRequest, BrowserKind, BrowserManifestStatus, ManifestInstaller,
-    ManifestState, PendingApprovalEnvelope,
+    ApprovalDecision, ApprovalRequest, BrowserAssociation, BrowserError, BrowserGroupNode,
+    BrowserIpcServer, BrowserKind, BrowserLoginEntry, BrowserManifestStatus,
+    BrowserProtocolHandler, BrowserVaultPort, ChannelApprovalGate, ManifestInstaller,
+    ManifestState, PendingApprovalEnvelope, SetLoginRequest, VaultWorkerBrowserPort,
+    default_socket_path,
 };
+use mykeepass_core::VaultWorker;
 use mykeepass_desktop_config::AppPaths;
+use mykeepass_passkey::PasskeyRecord;
 use mykeepass_slint_view::{
     AppWindow, BrowserApprovalDialog, BrowserApprovalOption, BrowserManifestRow, SettingsDialog,
 };
 use slint::{ComponentHandle as _, VecModel};
 use uuid::Uuid;
+
+thread_local! {
+    static ACTIVE_APPROVAL_QUEUE: RefCell<Option<Rc<RefCell<BrowserApprovalQueue>>>> =
+        const { RefCell::new(None) };
+}
 
 /// Resolves the `mykeepass-proxy` binary path adjacent to the current executable.
 #[must_use]
@@ -43,6 +58,248 @@ pub fn manifest_installer_for_paths(paths: &AppPaths) -> ManifestInstaller {
         ManifestInstaller::with_dirs(base.join("home"), base.join("config"), proxy_bin)
     } else {
         ManifestInstaller::system_default(proxy_bin)
+    }
+}
+
+/// Resolves the local IPC socket path for `paths`.
+///
+/// In `--data-dir` isolation mode, returns a short isolated socket path so tests
+/// and disposable runs never collide with the owner's real browser socket and
+/// always stay below the 107-byte Unix domain socket path limit.
+#[must_use]
+pub fn socket_path_for_paths(paths: &AppPaths) -> PathBuf {
+    if paths.is_isolated() {
+        let candidate = paths.config_dir.join("browser.sock");
+        #[cfg(unix)]
+        if candidate.as_os_str().len() >= 96 {
+            let mut hasher = DefaultHasher::new();
+            paths.config_dir.hash(&mut hasher);
+            return std::env::temp_dir().join(format!("mkp-b-{:016x}.sock", hasher.finish()));
+        }
+        candidate
+    } else {
+        default_socket_path()
+    }
+}
+
+/// Live [`BrowserVaultPort`] that delegates to [`AppController`]'s currently unlocked
+/// vault session and notifies background sync + UI projection on browser mutations.
+pub struct ControllerBrowserVaultPort {
+    controller: Arc<AppController>,
+}
+
+impl ControllerBrowserVaultPort {
+    /// Wraps `controller` for browser IPC handling across lock/unlock transitions.
+    #[must_use]
+    pub const fn new(controller: Arc<AppController>) -> Self {
+        Self { controller }
+    }
+
+    fn active_port(&self) -> Result<VaultWorkerBrowserPort, BrowserError> {
+        let vault = self
+            .controller
+            .active_vault()
+            .ok_or(BrowserError::VaultLocked)?;
+        let ctrl = Arc::clone(&self.controller);
+        Ok(
+            VaultWorkerBrowserPort::new(Arc::new(VaultWorker::new(vault))).with_lock_callback(
+                Arc::new(move || {
+                    ctrl.submit(AppCommand::LockVault);
+                }),
+            ),
+        )
+    }
+}
+
+#[async_trait]
+impl BrowserVaultPort for ControllerBrowserVaultPort {
+    async fn is_unlocked(&self) -> bool {
+        let Ok(port) = self.active_port() else {
+            return false;
+        };
+        port.is_unlocked().await
+    }
+
+    async fn database_hash(&self) -> Result<String, BrowserError> {
+        self.active_port()?.database_hash().await
+    }
+
+    async fn list_associations(&self) -> Result<Vec<BrowserAssociation>, BrowserError> {
+        self.active_port()?.list_associations().await
+    }
+
+    async fn save_association(&self, assoc: BrowserAssociation) -> Result<(), BrowserError> {
+        self.active_port()?.save_association(assoc).await?;
+        self.controller.notify_external_vault_change();
+        Ok(())
+    }
+
+    async fn find_logins(&self, url: &str) -> Result<Vec<BrowserLoginEntry>, BrowserError> {
+        self.active_port()?.find_logins(url).await
+    }
+
+    async fn save_login(&self, req: SetLoginRequest) -> Result<Uuid, BrowserError> {
+        let uuid = self.active_port()?.save_login(req).await?;
+        self.controller.notify_external_vault_change();
+        Ok(uuid)
+    }
+
+    async fn list_groups(&self) -> Result<(String, Vec<BrowserGroupNode>), BrowserError> {
+        self.active_port()?.list_groups().await
+    }
+
+    async fn create_group(&self, name: &str) -> Result<(String, Uuid), BrowserError> {
+        let created = self.active_port()?.create_group(name).await?;
+        self.controller.notify_external_vault_change();
+        Ok(created)
+    }
+
+    async fn lock_database(&self) -> Result<(), BrowserError> {
+        self.active_port()?.lock_database().await
+    }
+
+    async fn find_passkeys(
+        &self,
+        rp_id: &str,
+        allow_credential_ids: &[Vec<u8>],
+    ) -> Result<Vec<(Uuid, String, PasskeyRecord)>, BrowserError> {
+        self.active_port()?
+            .find_passkeys(rp_id, allow_credential_ids)
+            .await
+    }
+
+    async fn save_passkey(
+        &self,
+        record: PasskeyRecord,
+        title: String,
+        url: String,
+    ) -> Result<Uuid, BrowserError> {
+        let uuid = self.active_port()?.save_passkey(record, title, url).await?;
+        self.controller.notify_external_vault_change();
+        Ok(uuid)
+    }
+}
+
+/// Manages the live [`BrowserIpcServer`] listener and its Slint approval-dialog bridge
+/// on the UI thread without blocking the event loop.
+pub struct BrowserBridge {
+    socket_path: PathBuf,
+    approval_queue: Rc<RefCell<BrowserApprovalQueue>>,
+    server: RefCell<Option<BrowserIpcServer>>,
+    bridge_task: RefCell<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl BrowserBridge {
+    /// Creates a stopped [`BrowserBridge`] targeting `socket_path`.
+    #[must_use]
+    pub fn new(socket_path: PathBuf) -> Self {
+        Self {
+            socket_path,
+            approval_queue: Rc::new(RefCell::new(BrowserApprovalQueue::default())),
+            server: RefCell::new(None),
+            bridge_task: RefCell::new(None),
+        }
+    }
+
+    /// Returns the configured local IPC socket path.
+    #[must_use]
+    pub fn socket_path(&self) -> &std::path::Path {
+        &self.socket_path
+    }
+
+    /// Returns `true` if the local IPC listener is currently running.
+    #[must_use]
+    pub fn is_running(&self) -> bool {
+        self.server.borrow().is_some()
+    }
+
+    /// Starts or stops the local browser IPC server according to `enabled`.
+    pub fn set_enabled(&self, enabled: bool, ui: &AppWindow, controller: &Arc<AppController>) {
+        if !enabled {
+            self.shutdown();
+            return;
+        }
+        if self.server.borrow().is_some() {
+            return;
+        }
+        let Some(handle) = controller.runtime_handle() else {
+            return;
+        };
+
+        let (gate, mut rx) = ChannelApprovalGate::channel(16);
+        let vault_port = Arc::new(ControllerBrowserVaultPort::new(Arc::clone(controller)));
+        let handler = Arc::new(BrowserProtocolHandler::new(vault_port, Arc::new(gate)));
+
+        let bind_result = {
+            let _guard = handle.enter();
+            BrowserIpcServer::bind(self.socket_path.clone(), handler)
+        };
+
+        match bind_result {
+            Ok(server) => {
+                ACTIVE_APPROVAL_QUEUE.with(|slot| {
+                    *slot.borrow_mut() = Some(Rc::clone(&self.approval_queue));
+                });
+                let weak_ui = ui.as_weak();
+                let task = handle.spawn(async move {
+                    while let Some(envelope) = rx.recv().await {
+                        let weak = weak_ui.clone();
+                        let res = slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = weak.upgrade() {
+                                ACTIVE_APPROVAL_QUEUE.with(|slot| {
+                                    if let Some(queue) = slot.borrow().as_ref() {
+                                        BrowserApprovalQueue::enqueue(queue, &ui, envelope);
+                                    } else {
+                                        let _ = envelope.respond.send(ApprovalDecision::Denied);
+                                    }
+                                });
+                            } else {
+                                let _ = envelope.respond.send(ApprovalDecision::Denied);
+                            }
+                        });
+                        if res.is_err() {
+                            break;
+                        }
+                    }
+                });
+                *self.server.borrow_mut() = Some(server);
+                *self.bridge_task.borrow_mut() = Some(task);
+                tracing::info!(
+                    socket = %self.socket_path.display(),
+                    "browser integration IPC server listening"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    socket = %self.socket_path.display(),
+                    error = %err,
+                    "failed to start browser integration IPC server"
+                );
+            }
+        }
+    }
+
+    /// Denies all active and queued browser approval requests (e.g. when the vault locks).
+    pub fn deny_pending_approvals(&self) {
+        self.approval_queue.borrow_mut().deny_all();
+    }
+
+    /// Stops the IPC server, aborts the approval bridge task, and denies any pending prompts.
+    pub fn shutdown(&self) {
+        if let Some(task) = self.bridge_task.borrow_mut().take() {
+            task.abort();
+        }
+        drop(self.server.borrow_mut().take());
+        self.approval_queue.borrow_mut().deny_all();
+        ACTIVE_APPROVAL_QUEUE.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+    }
+}
+
+impl Drop for BrowserBridge {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -135,10 +392,19 @@ pub fn spawn_toggle_manifest(
             }
             ManifestState::NotInstalled | ManifestState::InstalledOther { .. } => {
                 installer.install(browser).map(|_| {
-                    format!(
-                        "Installed MyKeePass manifest for {}.",
-                        browser.display_name()
-                    )
+                    let proxy_bin = resolve_proxy_binary();
+                    if proxy_bin.is_file() {
+                        format!(
+                            "Installed MyKeePass manifest for {}.",
+                            browser.display_name()
+                        )
+                    } else {
+                        format!(
+                            "Installed MyKeePass manifest for {} (note: {} not found yet — build or install mykeepass-proxy alongside mykeepass).",
+                            browser.display_name(),
+                            proxy_bin.display()
+                        )
+                    }
                 })
             }
         };

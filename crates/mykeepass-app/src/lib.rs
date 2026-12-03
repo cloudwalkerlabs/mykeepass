@@ -132,10 +132,49 @@ pub struct DialogWindows {
     generator: RefCell<Option<GeneratorDialog>>,
     about: RefCell<Option<AboutDialog>>,
     active_storage: RefCell<Option<StorageBinding>>,
+    browser_bridge: RefCell<Option<Rc<browser_ui::BrowserBridge>>>,
     feedback_timer: slint::Timer,
 }
 
 impl DialogWindows {
+    /// Creates [`DialogWindows`] configured with a live [`browser_ui::BrowserBridge`]
+    /// bound to the appropriate local IPC socket path for `paths`.
+    #[must_use]
+    pub fn for_paths(paths: &AppPaths) -> Self {
+        Self {
+            browser_bridge: RefCell::new(Some(Rc::new(browser_ui::BrowserBridge::new(
+                browser_ui::socket_path_for_paths(paths),
+            )))),
+            ..Self::default()
+        }
+    }
+
+    /// Starts or stops the live browser IPC server according to `enabled`.
+    pub fn set_browser_enabled(
+        &self,
+        enabled: bool,
+        ui: &AppWindow,
+        controller: &Arc<AppController>,
+    ) {
+        if let Some(bridge) = self.browser_bridge.borrow().as_ref() {
+            bridge.set_enabled(enabled, ui, controller);
+        }
+    }
+
+    /// Denies all active and queued browser approval dialogs (e.g. on vault lock).
+    pub fn deny_browser_approvals(&self) {
+        if let Some(bridge) = self.browser_bridge.borrow().as_ref() {
+            bridge.deny_pending_approvals();
+        }
+    }
+
+    /// Stops the live browser IPC server and cleans up its socket file.
+    pub fn shutdown_browser_bridge(&self) {
+        if let Some(bridge) = self.browser_bridge.borrow_mut().take() {
+            bridge.shutdown();
+        }
+    }
+
     /// Hides all open secondary dialog windows and clears any generated secret text.
     pub fn hide_all(&self) {
         self.feedback_timer.stop();
@@ -261,6 +300,7 @@ pub fn apply_startup(ui: &AppWindow, snapshot: StartupSnapshot) {
     ui.set_busy(false);
     ui.set_error("".into());
     ui.set_dark(snapshot.dark);
+    ui.set_settings_browser_enabled(snapshot.browser_integration_enabled);
     ui.set_registry_page(snapshot.page);
     ui.set_registry_pages(snapshot.pages);
     let rows: Vec<_> = snapshot
@@ -781,21 +821,47 @@ pub fn wire_callbacks(
         });
     }
 
-    // Workspace: search input
+    // Workspace: search input (debounced to avoid spamming projections while typing)
     {
         let ctrl = Arc::clone(controller);
         let qs = Rc::clone(&query_state);
+        let search_timer = Rc::new(slint::Timer::default());
         ui.on_search_changed(move |text| {
-            let mut st = qs.borrow_mut();
-            st.query = text.to_string();
-            st.page = 0;
-            ctrl.submit(AppCommand::QueryWorkspace {
-                group: st.group,
-                selected: st.selected,
-                query: st.query.clone(),
-                filter: st.filter,
-                page: st.page,
-            });
+            let query_str = text.to_string();
+            let is_empty = query_str.is_empty();
+            {
+                let mut st = qs.borrow_mut();
+                st.query = query_str;
+                st.page = 0;
+            }
+            search_timer.stop();
+            if is_empty {
+                let st = qs.borrow();
+                ctrl.submit(AppCommand::QueryWorkspace {
+                    group: st.group,
+                    selected: st.selected,
+                    query: st.query.clone(),
+                    filter: st.filter,
+                    page: st.page,
+                });
+            } else {
+                let ctrl_debounced = Arc::clone(&ctrl);
+                let qs_debounced = Rc::clone(&qs);
+                search_timer.start(
+                    slint::TimerMode::SingleShot,
+                    std::time::Duration::from_millis(100),
+                    move || {
+                        let st = qs_debounced.borrow();
+                        ctrl_debounced.submit(AppCommand::QueryWorkspace {
+                            group: st.group,
+                            selected: st.selected,
+                            query: st.query.clone(),
+                            filter: st.filter,
+                            page: st.page,
+                        });
+                    },
+                );
+            }
         });
     }
 
@@ -843,6 +909,7 @@ pub fn wire_callbacks(
         let dialogs = Rc::clone(dialogs);
         ui.on_lock_vault(move || {
             *qs.borrow_mut() = QueryState::default();
+            dialogs.deny_browser_approvals();
             dialogs.hide_all();
             if let Some(ui) = weak.upgrade() {
                 clear_workspace_secrets(&ui);
@@ -1531,7 +1598,7 @@ pub fn handle_tray_action(ui: &AppWindow, controller: &AppController, action: Tr
 #[allow(clippy::too_many_lines)]
 pub fn handle_event(
     ui: &AppWindow,
-    controller: &AppController,
+    controller: &Arc<AppController>,
     dialogs: &DialogWindows,
     event: AppEvent,
 ) {
@@ -1539,7 +1606,11 @@ pub fn handle_event(
         AppEvent::StartupLoaded { result, .. } => {
             ui.set_busy(false);
             match result {
-                Ok(snapshot) => apply_startup(ui, snapshot),
+                Ok(snapshot) => {
+                    let browser_enabled = snapshot.browser_integration_enabled;
+                    apply_startup(ui, snapshot);
+                    dialogs.set_browser_enabled(browser_enabled, ui, controller);
+                }
                 Err(error) => ui.set_error(error.into()),
             }
         }
@@ -1564,6 +1635,7 @@ pub fn handle_event(
         }
         AppEvent::VaultLocked { result, .. } => {
             *dialogs.active_storage.borrow_mut() = None;
+            dialogs.deny_browser_approvals();
             dialogs.hide_all();
             clear_workspace_secrets(ui);
             ui.set_screen("startup".into());
@@ -1644,6 +1716,7 @@ pub fn handle_event(
         AppEvent::StorageSynced {
             epoch,
             is_background,
+            workspace_changed,
             sync_status,
             result,
             ..
@@ -1658,11 +1731,13 @@ pub fn handle_event(
                         ui.set_error("".into());
                         show_transient_feedback(ui, dialogs, notice.clone());
                         ui.set_notice(notice.into());
-                    } else if notice.contains("Pulled") || notice.contains("Merged") {
+                    } else if workspace_changed {
                         show_transient_feedback(ui, dialogs, notice.clone());
                         ui.set_notice(notice.into());
                     }
-                    apply_workspace_page(ui, &page);
+                    if !is_background || workspace_changed {
+                        apply_workspace_page(ui, &page);
+                    }
                 }
                 Err(error) => {
                     if !is_background {
@@ -1744,6 +1819,7 @@ pub fn handle_event(
                         settings.set_settings_idle_mins(cfg.auto_lock_minutes.to_string().into());
                         settings.set_settings_browser_enabled(cfg.browser_integration_enabled);
                     }
+                    dialogs.set_browser_enabled(cfg.browser_integration_enabled, ui, controller);
                 }
                 Err(error) => ui.set_error(error.into()),
             }

@@ -3704,16 +3704,21 @@ dependencies = [
 name = "mykeepass-app"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
+ "base64 0.22.1",
  "i-slint-backend-winit",
  "image",
+ "interprocess",
  "mykeepass-app-model",
  "mykeepass-browser",
  "mykeepass-core",
  "mykeepass-desktop-config",
  "mykeepass-kdbx",
+ "mykeepass-passkey",
  "mykeepass-platform-desktop",
  "mykeepass-slint-view",
  "secrecy",
+ "serde_json",
  "slint",
  "tempfile",
  "tokio",

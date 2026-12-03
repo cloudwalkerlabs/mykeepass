@@ -16,23 +16,29 @@ name = "mykeepass"
 path = "src/main.rs"
 
 [dependencies]
+async-trait.workspace = true
 i-slint-backend-winit = { version = "=1.16.1", default-features = false }
 image.workspace = true
 mykeepass-app-model.workspace = true
 mykeepass-browser.workspace = true
 mykeepass-core.workspace = true
 mykeepass-desktop-config.workspace = true
+mykeepass-passkey.workspace = true
 mykeepass-platform-desktop = { path = "../mykeepass-platform-desktop" }
 mykeepass-slint-view = { path = "../mykeepass-slint-view" }
 secrecy.workspace = true
 slint.workspace = true
+tokio = { workspace = true, features = ["rt", "sync"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+base64.workspace = true
+interprocess = { workspace = true, features = ["tokio"] }
 mykeepass-kdbx.workspace = true
+serde_json.workspace = true
 tempfile = "3"
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 

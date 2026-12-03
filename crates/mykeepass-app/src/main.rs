@@ -152,7 +152,9 @@ fn spawn_tray_async(
 
 fn run_gui(launch: mykeepass_app::cli::LaunchOptions) -> Result<(), Box<dyn std::error::Error>> {
     let ui = native_window()?;
-    let dialogs = Rc::new(DialogWindows::default());
+    let paths = AppPaths::resolve(launch.data_dir);
+    let paths_for_ui = paths.clone();
+    let dialogs = Rc::new(DialogWindows::for_paths(&paths));
     ACTIVE_DIALOGS.with(|slot| {
         *slot.borrow_mut() = Some(Rc::clone(&dialogs));
     });
@@ -161,8 +163,6 @@ fn run_gui(launch: mykeepass_app::cli::LaunchOptions) -> Result<(), Box<dyn std:
     let controller_slot: Arc<OnceLock<Arc<AppController>>> = Arc::new(OnceLock::new());
     let slot_for_sink = Arc::clone(&controller_slot);
 
-    let paths = AppPaths::resolve(launch.data_dir);
-    let paths_for_ui = paths.clone();
     let secrets = build_secret_store(&paths);
     let controller = Arc::new(AppController::new(
         ControllerConfig::new(paths, secrets),
@@ -233,6 +233,7 @@ fn run_gui(launch: mykeepass_app::cli::LaunchOptions) -> Result<(), Box<dyn std:
     ACTIVE_TRAY.with(|slot| {
         *slot.borrow_mut() = None;
     });
+    dialogs.shutdown_browser_bridge();
     dialogs.hide_all();
     ACTIVE_DIALOGS.with(|slot| {
         *slot.borrow_mut() = None;

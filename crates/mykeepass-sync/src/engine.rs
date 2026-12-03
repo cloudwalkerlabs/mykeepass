@@ -109,21 +109,46 @@ pub async fn sync_once(
 
     // Persist accepted edits before any provider I/O. A failed/ambiguous cycle
     // remains pending and is recovered by fetching and merging on the next run.
-    vault_job(vault, |guard| {
+    let (local_rev, format_version, was_dirty) = vault_job(vault, |guard| {
         if !guard.is_unlocked() {
             return Err(SyncError::VaultLocked);
         }
-        if guard.is_dirty() && guard.path().is_some() {
+        let dirty = guard.is_dirty();
+        if dirty && guard.path().is_some() {
             if guard.format_version()? == FormatVersion::V3_1 {
                 guard.upgrade_to_v4_1()?;
             }
             guard.save()?;
         }
-        Ok(())
+        let rev = guard.revision().ok_or(SyncError::VaultLocked)?;
+        let fmt = guard.format_version()?;
+        Ok((rev, fmt, dirty))
     })
     .await?;
-    session.pending_upload = true;
-    if storage.stat(remote_path).await?.is_none() {
+
+    let remote_stat = storage.stat(remote_path).await?;
+    if let Some(remote_meta) = remote_stat {
+        // Fast-path: when remote ETag and local revision both match the last
+        // confirmed sync and there are no pending local changes, skip download
+        // and Argon2id KDF decryption completely.
+        if !was_dirty
+            && !session.pending_upload
+            && remote_meta.etag.is_some()
+            && session.last_synced_etag == remote_meta.etag
+            && session.last_synced_local_revision == Some(local_rev)
+        {
+            session.last_synced_at = Some(Utc::now());
+            return Ok(SyncOutcome {
+                action: SyncAction::UpToDate,
+                format: format_version,
+                merge_report: MergeReport::default(),
+                remote: remote_meta,
+                retries: 0,
+            });
+        }
+        session.pending_upload = true;
+    } else {
+        session.pending_upload = true;
         if session.target_registered || session.last_synced_etag.is_some() {
             return Err(SyncError::NotFound(remote_path.to_owned()));
         }
@@ -319,27 +344,35 @@ async fn decrypt_remote_and_snapshot_local(
     remote_path: String,
     remote_bytes: Vec<u8>,
 ) -> Result<(Database, u64, Database), SyncError> {
-    vault_job(vault, move |guard| {
+    // Snapshot credentials and local database briefly under the vault mutex, then
+    // release the lock before running Argon2id KDF and KDBX decryption so UI
+    // queries, mutations, and lock requests are never stalled by sync crypto.
+    let (crypto, local_db, rev) = vault_job(vault, move |guard| {
         if !guard.is_unlocked() {
             return Err(SyncError::VaultLocked);
         }
-        let remote_db = match guard.decrypt_with_active_credentials(&remote_bytes) {
-            Ok(db) => db,
-            Err(VaultError::Kdbx(KdbxError::InvalidCredentials)) => {
-                warn!(
-                    path = remote_path,
-                    "aborting sync safely: remote vault master key does not match local vault"
-                );
-                return Err(SyncError::MasterKeyMismatch);
-            }
-            Err(VaultError::Locked) => return Err(SyncError::VaultLocked),
-            Err(err) => return Err(SyncError::Vault(err)),
-        };
+        let crypto = guard.crypto_context()?;
         let local_db = guard.database()?.clone();
         let rev = guard.revision().ok_or(SyncError::VaultLocked)?;
-        Ok((local_db, rev, remote_db))
+        Ok((crypto, local_db, rev))
     })
-    .await
+    .await?;
+
+    let remote_db = compute(move || match crypto.decrypt_bytes(&remote_bytes) {
+        Ok(db) => Ok(db),
+        Err(VaultError::Kdbx(KdbxError::InvalidCredentials)) => {
+            warn!(
+                path = remote_path,
+                "aborting sync safely: remote vault master key does not match local vault"
+            );
+            Err(SyncError::MasterKeyMismatch)
+        }
+        Err(VaultError::Locked) => Err(SyncError::VaultLocked),
+        Err(err) => Err(SyncError::Vault(err)),
+    })
+    .await?;
+
+    Ok((local_db, rev, remote_db))
 }
 
 async fn prepare_merged_upload(
@@ -350,19 +383,32 @@ async fn prepare_merged_upload(
     local_rev: u64,
     merge_options: MergeOptions,
 ) -> Result<(Database, MergeReport, Vec<u8>, u64), SyncError> {
-    vault_job(vault, move |guard| {
+    // Snapshot revision, credentials, and (only if local edits arrived during
+    // download/merge) the latest local database under the mutex; run re-merge
+    // and Argon2id KDF encryption off-lock in `compute`.
+    let (crypto, current_rev, latest_local) = vault_job(vault, move |guard| {
         if !guard.is_unlocked() {
             return Err(SyncError::VaultLocked);
         }
         let current_rev = guard.revision().ok_or(SyncError::VaultLocked)?;
-        let (mut db_to_upload, report) = if current_rev == local_rev {
-            (merged_db, merged_report)
+        let crypto = guard.crypto_context()?;
+        let latest_local = if current_rev == local_rev {
+            None
         } else {
-            let latest_local = guard.database()?;
-            let re_merged = merge_databases_with_options(latest_local, &remote_db, merge_options)?;
-            (re_merged.database, re_merged.report)
+            Some(guard.database()?.clone())
         };
-        let bytes = guard.encrypt_with_active_credentials(&mut db_to_upload)?;
+        Ok((crypto, current_rev, latest_local))
+    })
+    .await?;
+
+    compute(move || {
+        let (mut db_to_upload, report) = if let Some(latest_local) = latest_local {
+            let re_merged = merge_databases_with_options(&latest_local, &remote_db, merge_options)?;
+            (re_merged.database, re_merged.report)
+        } else {
+            (merged_db, merged_report)
+        };
+        let bytes = crypto.encrypt_database(&mut db_to_upload)?;
         Ok((db_to_upload, report, bytes, current_rev))
     })
     .await
@@ -371,7 +417,7 @@ async fn prepare_merged_upload(
 #[allow(clippy::too_many_arguments)]
 async fn commit_pull_only(
     vault: &Arc<Mutex<VaultService>>,
-    merged_db: Database,
+    mut merged_db: Database,
     report: MergeReport,
     local_needs_update: bool,
     expected_rev: u64,
@@ -380,6 +426,39 @@ async fn commit_pull_only(
     backup_store: Option<Arc<dyn BackupStore>>,
     retries: usize,
 ) -> Result<Option<SyncOutcome>, SyncError> {
+    // When persisting a pulled remote update to disk, encrypt off-lock first so
+    // the vault mutex is never held across Argon2id KDF.
+    let pre_serialized = if local_needs_update {
+        let maybe_crypto = vault_job(vault, move |guard| {
+            if !guard.is_unlocked() {
+                return Err(SyncError::VaultLocked);
+            }
+            if guard.revision() != Some(expected_rev) {
+                return Ok(None);
+            }
+            if guard.path().is_some() {
+                Ok(Some(guard.crypto_context()?))
+            } else {
+                Ok(None)
+            }
+        })
+        .await?;
+
+        if let Some(crypto) = maybe_crypto {
+            let (db, bytes) = compute(move || {
+                let bytes = crypto.encrypt_database(&mut merged_db)?;
+                Ok((merged_db, bytes))
+            })
+            .await?;
+            merged_db = db;
+            Some(bytes)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let committed = vault_job(vault, move |guard| {
         if !guard.is_unlocked() {
             return Err(SyncError::VaultLocked);
@@ -390,7 +469,11 @@ async fn commit_pull_only(
         }
 
         let (action, final_rev) = if local_needs_update {
-            let rev = guard.commit_merged_database(merged_db, None, backup_store.as_deref())?;
+            let rev = guard.commit_merged_database(
+                merged_db,
+                pre_serialized.as_deref(),
+                backup_store.as_deref(),
+            )?;
             (SyncAction::PulledRemote, rev)
         } else {
             (SyncAction::UpToDate, expected_rev)
@@ -662,6 +745,187 @@ mod worker_tests {
         release.send(())?;
         commit_before_publish(&vault, database, Vec::new(), revision, Some(backup)).await?;
         assert!(vault.lock().await.is_unlocked());
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn sync_stat_fast_path_skips_download_when_etag_and_revision_unchanged() -> TestResult {
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountingStorage {
+            inner: crate::local::LocalFileStorage,
+            stats: AtomicUsize,
+            downloads: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl crate::RemoteStorage for CountingStorage {
+            async fn test_connection(&self) -> Result<crate::ServerCapabilities, SyncError> {
+                self.inner.test_connection().await
+            }
+            async fn stat(&self, path: &str) -> Result<Option<RemoteMetadata>, SyncError> {
+                self.stats.fetch_add(1, Ordering::SeqCst);
+                self.inner.stat(path).await
+            }
+            async fn download(&self, path: &str) -> Result<crate::RemoteBlob, SyncError> {
+                self.downloads.fetch_add(1, Ordering::SeqCst);
+                self.inner.download(path).await
+            }
+            async fn upload_atomic(
+                &self,
+                path: &str,
+                bytes: Vec<u8>,
+                condition: UploadCondition,
+            ) -> Result<RemoteMetadata, SyncError> {
+                self.inner.upload_atomic(path, bytes, condition).await
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "mkp-sync-fastpath-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir)?;
+        let local_path = dir.join("private.kdbx");
+        let remote_path = dir.join("remote.kdbx");
+        let remote_str = remote_path.to_string_lossy().into_owned();
+
+        let mut svc = VaultService::new();
+        svc.create_with_config(
+            "FastPath",
+            DatabaseConfig::fast_test_v4_1(),
+            MasterCredentials::from_password("test-only"),
+        );
+        svc.save_as(&local_path)?;
+        let vault = Arc::new(Mutex::new(svc));
+
+        let storage = CountingStorage {
+            inner: crate::local::LocalFileStorage::coordinated(),
+            stats: AtomicUsize::new(0),
+            downloads: AtomicUsize::new(0),
+        };
+        let mut session = SyncSessionState::default();
+
+        // Initial upload
+        let first = sync_once(
+            &vault,
+            &storage,
+            &remote_str,
+            &mut session,
+            None,
+            SyncCycleOptions::default(),
+        )
+        .await?;
+        assert_eq!(first.action, SyncAction::UploadedInitial);
+        assert_eq!(storage.downloads.load(Ordering::SeqCst), 0);
+
+        // Second sync with unchanged ETag & local revision must take stat fast-path
+        let second = sync_once(
+            &vault,
+            &storage,
+            &remote_str,
+            &mut session,
+            None,
+            SyncCycleOptions::default(),
+        )
+        .await?;
+        assert_eq!(second.action, SyncAction::UpToDate);
+        assert_eq!(storage.stats.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            storage.downloads.load(Ordering::SeqCst),
+            0,
+            "unchanged ETag + local revision must not download or decrypt"
+        );
+
+        // Local mutation invalidates local_rev -> must sync normally
+        {
+            let mut guard = vault.lock().await;
+            let root = guard.database()?.root.uuid;
+            let mut entry = Entry::new();
+            entry.set_plain_field(FIELD_TITLE, "After fast path");
+            guard.add_entry(root, entry)?;
+        }
+        let third = sync_once(
+            &vault,
+            &storage,
+            &remote_str,
+            &mut session,
+            None,
+            SyncCycleOptions::default(),
+        )
+        .await?;
+        assert_eq!(third.action, SyncAction::MergedAndUploaded);
+        assert_eq!(storage.downloads.load(Ordering::SeqCst), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn sync_decrypt_does_not_hold_vault_mutex_during_kdf() -> TestResult {
+        struct HeldCr {
+            gate_active: AtomicBool,
+            started: tokio::sync::mpsc::UnboundedSender<()>,
+            release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+        }
+
+        impl mykeepass_core::ChallengeResponseProvider for HeldCr {
+            fn challenge_response(
+                &self,
+                _slot: u8,
+                _challenge: &[u8],
+            ) -> Result<[u8; 20], PlatformError> {
+                if self.gate_active.load(Ordering::SeqCst) {
+                    let _ = self.started.send(());
+                    self.release
+                        .lock()
+                        .map_err(|e| PlatformError::Backend(e.to_string()))?
+                        .recv_timeout(Duration::from_secs(10))
+                        .map_err(|e| PlatformError::Backend(e.to_string()))?;
+                }
+                Ok([0x42u8; 20])
+            }
+        }
+
+        let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let cr = Arc::new(HeldCr {
+            gate_active: AtomicBool::new(false),
+            started: started_tx,
+            release: std::sync::Mutex::new(release_rx),
+        });
+
+        let mut svc = VaultService::new().with_challenge_response(
+            Arc::clone(&cr) as Arc<dyn mykeepass_core::ChallengeResponseProvider>
+        );
+        svc.create_with_config(
+            "OffLock",
+            DatabaseConfig::fast_test_v4_1(),
+            MasterCredentials::from_password("test-only").with_challenge_response_slot(1),
+        );
+        let remote_bytes = svc.export_bytes()?;
+        let vault = Arc::new(Mutex::new(svc));
+
+        // Arm the KDF/CR gate and start remote decryption on a background task.
+        cr.gate_active.store(true, Ordering::SeqCst);
+        let vault_for_sync = Arc::clone(&vault);
+        let decrypt_task = tokio::spawn(async move {
+            decrypt_remote_and_snapshot_local(&vault_for_sync, "remote.kdbx".into(), remote_bytes)
+                .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), started_rx.recv())
+            .await?
+            .ok_or("decrypt KDF/CR hook never started")?;
+
+        // While remote KDF/decryption is blocked, the vault mutex MUST remain free for UI queries!
+        assert!(
+            vault.try_lock().is_ok(),
+            "vault mutex must not be held while sync runs KDF/decryption"
+        );
+
+        release_tx.send(())?;
+        let (_local, _rev, remote_db) = decrypt_task.await??;
+        assert_eq!(remote_db.meta.database_name, "OffLock");
         Ok(())
     }
 }
