@@ -436,6 +436,13 @@ impl ControllerConfig {
 /// Callback invoked whenever the controller emits an [`AppEvent`].
 pub type EventCallback = Arc<dyn Fn(AppEvent) + Send + Sync>;
 
+#[derive(Debug, Clone, Copy)]
+enum MutationSelection {
+    Keep,
+    Select(Uuid),
+    Clear,
+}
+
 struct ActiveSession {
     vault: Arc<AsyncMutex<VaultService>>,
     cache: Arc<StdMutex<ProjectionCache>>,
@@ -618,7 +625,7 @@ impl AppController {
             ),
             AppCommand::LockVault => self.spawn_lock(),
             AppCommand::CreateGroup { parent_uuid, name } => {
-                self.spawn_mutation(op_id, None, move |vault| {
+                self.spawn_mutation(op_id, MutationSelection::Keep, move |vault| {
                     let trimmed = name.trim();
                     if trimmed.is_empty() {
                         return Err("Group name cannot be empty".into());
@@ -631,7 +638,7 @@ impl AppController {
                 });
             }
             AppCommand::RenameGroup { group_uuid, name } => {
-                self.spawn_mutation(op_id, None, move |vault| {
+                self.spawn_mutation(op_id, MutationSelection::Keep, move |vault| {
                     let trimmed = name.trim();
                     if trimmed.is_empty() {
                         return Err("Group name cannot be empty".into());
@@ -647,7 +654,7 @@ impl AppController {
                 group_uuid,
                 permanent,
             } => {
-                self.spawn_mutation(op_id, None, move |vault| {
+                self.spawn_mutation(op_id, MutationSelection::Clear, move |vault| {
                     vault
                         .delete_group(group_uuid, permanent)
                         .map_err(|e| e.to_string())?;
@@ -661,7 +668,7 @@ impl AppController {
                 });
             }
             AppCommand::SaveEntry(draft) => {
-                self.spawn_mutation(op_id, None, move |vault| {
+                self.spawn_mutation(op_id, MutationSelection::Keep, move |vault| {
                     let target_uuid = if let Some(existing_uuid) = draft.editing_uuid {
                         let mut apply_err = None;
                         vault
@@ -697,7 +704,7 @@ impl AppController {
                 entry_uuid,
                 permanent,
             } => {
-                self.spawn_mutation(op_id, None, move |vault| {
+                self.spawn_mutation(op_id, MutationSelection::Clear, move |vault| {
                     vault
                         .delete_entry(entry_uuid, permanent)
                         .map_err(|e| e.to_string())?;
@@ -714,7 +721,7 @@ impl AppController {
                 entry_uuid,
                 target_group_uuid,
             } => {
-                self.spawn_mutation(op_id, Some(entry_uuid), move |vault| {
+                self.spawn_mutation(op_id, MutationSelection::Select(entry_uuid), move |vault| {
                     vault
                         .move_entry(entry_uuid, target_group_uuid)
                         .map_err(|e| e.to_string())?;
@@ -723,7 +730,7 @@ impl AppController {
                 });
             }
             AppCommand::SaveVault => {
-                self.spawn_mutation(op_id, None, move |vault| {
+                self.spawn_mutation(op_id, MutationSelection::Keep, move |vault| {
                     vault.save().map_err(|e| e.to_string())?;
                     Ok(("Vault saved".into(), None))
                 });
@@ -734,7 +741,7 @@ impl AppController {
                 self.spawn_generate_keyfile(op_id, output_path);
             }
             AppCommand::UpgradeVaultToV4_1 => {
-                self.spawn_mutation(op_id, None, move |vault| {
+                self.spawn_mutation(op_id, MutationSelection::Keep, move |vault| {
                     vault.upgrade_to_v4_1().map_err(|e| e.to_string())?;
                     vault.save().map_err(|e| e.to_string())?;
                     Ok(("Vault upgraded to KDBX 4.1".into(), None))
@@ -752,7 +759,7 @@ impl AppController {
                 output_path,
             } => self.spawn_export_attachment(op_id, entry_uuid, name, output_path),
             AppCommand::RemoveAttachment { entry_uuid, name } => {
-                self.spawn_mutation(op_id, Some(entry_uuid), move |vault| {
+                self.spawn_mutation(op_id, MutationSelection::Select(entry_uuid), move |vault| {
                     vault
                         .remove_attachment(entry_uuid, &name)
                         .map_err(|e| e.to_string())?;
@@ -764,7 +771,7 @@ impl AppController {
                 entry_uuid,
                 history_index,
             } => {
-                self.spawn_mutation(op_id, Some(entry_uuid), move |vault| {
+                self.spawn_mutation(op_id, MutationSelection::Select(entry_uuid), move |vault| {
                     vault
                         .restore_entry_history(entry_uuid, history_index)
                         .map_err(|e| e.to_string())?;
@@ -1015,7 +1022,7 @@ impl AppController {
         });
     }
 
-    fn spawn_mutation<F>(&self, op_id: u64, fallback_selected: Option<Uuid>, op: F)
+    fn spawn_mutation<F>(&self, op_id: u64, selection_policy: MutationSelection, op: F)
     where
         F: FnOnce(&mut VaultService) -> Result<(String, Option<Uuid>), String> + Send + 'static,
     {
@@ -1051,8 +1058,24 @@ impl AppController {
                     let mut req = last_query
                         .lock()
                         .map_or_else(|_| ProjectionRequest::initial(), |g| g.clone());
-                    if let Some(sel) = selected.or(fallback_selected) {
+                    if let Some(sel) = selected {
                         req.selected = Some(sel);
+                        req.initial = false;
+                    } else {
+                        match selection_policy {
+                            MutationSelection::Keep => {}
+                            MutationSelection::Select(sel) => {
+                                req.selected = Some(sel);
+                                req.initial = false;
+                            }
+                            MutationSelection::Clear => {
+                                req.selected = None;
+                                req.initial = false;
+                            }
+                        }
+                    }
+                    if let Ok(mut guard) = last_query.lock() {
+                        *guard = req.clone();
                     }
                     let mut cache_guard = cache
                         .lock()

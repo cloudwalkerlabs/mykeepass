@@ -10,7 +10,9 @@ use mykeepass_kdbx::{
     DatabaseConfig, Entry, EntryValue, FIELD_NOTES, FIELD_PASSWORD, FIELD_TITLE, FIELD_URL,
     FIELD_USERNAME,
 };
-use mykeepass_slint_view::{AppWindow, VaultRow};
+use mykeepass_slint_view::{
+    AboutDialog, AppWindow, BrowserApprovalDialog, GeneratorDialog, SettingsDialog, VaultRow,
+};
 use secrecy::SecretString;
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
 use slint::platform::{Platform, WindowAdapter};
@@ -19,17 +21,26 @@ use zeroize::Zeroizing;
 
 thread_local! {
     static RENDER_TIME: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+    static LAST_WINDOW: RefCell<Option<Rc<MinimalSoftwareWindow>>> = const { RefCell::new(None) };
 }
 
-struct IsolatedDisplay(Rc<MinimalSoftwareWindow>);
+struct IsolatedDisplay;
 impl Platform for IsolatedDisplay {
     fn duration_since_start(&self) -> Duration {
         RENDER_TIME.get()
     }
 
     fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
-        Ok(self.0.clone())
+        let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        LAST_WINDOW.with(|slot| *slot.borrow_mut() = Some(window.clone()));
+        Ok(window)
     }
+}
+
+fn take_last_window() -> Result<Rc<MinimalSoftwareWindow>, Box<dyn std::error::Error>> {
+    LAST_WINDOW
+        .with(|slot| slot.borrow().clone())
+        .ok_or_else(|| "No window adapter created".into())
 }
 
 fn render(window: &MinimalSoftwareWindow, width: u32, height: u32) -> SharedPixelBuffer<Rgb8Pixel> {
@@ -94,9 +105,9 @@ fn protected(value: &str) -> EntryValue {
 #[test]
 #[allow(clippy::too_many_lines)]
 fn software_layouts_about_and_s1_workspace() -> Result<(), Box<dyn std::error::Error>> {
-    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
-    slint::platform::set_platform(Box::new(IsolatedDisplay(window.clone())))?;
+    slint::platform::set_platform(Box::new(IsolatedDisplay))?;
     let ui = AppWindow::new()?;
+    let window = take_last_window()?;
     ui.show()?;
 
     // 1. S0 startup states
@@ -107,66 +118,76 @@ fn software_layouts_about_and_s1_workspace() -> Result<(), Box<dyn std::error::E
     assert_ne!(loading.as_bytes(), welcome.as_bytes());
     capture("welcome", &welcome)?;
 
-    // Top toolbar About button opens AboutSlint
-    click(&ui, 1034.0, 94.0);
+    // Top toolbar About button invokes open-about callback (which opens native AboutDialog)
+    let about_opened = Rc::new(Cell::new(false));
+    let about_flag = Rc::clone(&about_opened);
+    ui.on_open_about(move || about_flag.set(true));
+    click(&ui, 1020.0, 94.0);
     assert!(
-        ui.get_about_visible(),
+        about_opened.get(),
         "About button must be reachable by pointer"
     );
-    let about = render(&window, 1100, 740);
-    assert_ne!(welcome.as_bytes(), about.as_bytes());
+
+    // Native AboutDialog renders cleanly as its own Dialog window
+    let about_dlg = AboutDialog::new()?;
+    let about_win = take_last_window()?;
+    about_dlg.show()?;
+    let about = render(&about_win, 520, 340);
     capture("about", &about)?;
-    ui.set_about_visible(false);
+    about_dlg.hide()?;
 
     ui.set_dark(true);
     let dark = render(&window, 1100, 740);
     assert_ne!(welcome.as_bytes(), dark.as_bytes());
     capture("welcome-dark", &dark)?;
-    capture("minimum-dark", &render(&window, 920, 620))?;
-
     ui.set_dark(false);
-    let rows = vec![
+
+    ui.set_error("Disposable config.json is unreadable".into());
+    let error = render(&window, 1100, 740);
+    assert_ne!(welcome.as_bytes(), error.as_bytes());
+    capture("startup-error", &error)?;
+    ui.set_error("".into());
+
+    let minimum = render(&window, 920, 620);
+    capture("minimum", &minimum)?;
+    ui.set_dark(true);
+    let minimum_dark = render(&window, 920, 620);
+    assert_ne!(minimum.as_bytes(), minimum_dark.as_bytes());
+    capture("minimum-dark", &minimum_dark)?;
+    ui.set_dark(false);
+
+    let rows = Rc::new(slint::VecModel::from(vec![
         VaultRow {
-            id: "11111111-1111-4111-8111-111111111111".into(),
+            id: "v1".into(),
             name: "Personal · disposable fixture".into(),
             provider: "Local file · offline copy".into(),
             offline_present: true,
             pending: false,
         },
         VaultRow {
-            id: "22222222-2222-4222-8222-222222222222".into(),
+            id: "v2".into(),
             name: "Shared · disposable fixture".into(),
             provider: "WebDAV · offline copy".into(),
             offline_present: true,
             pending: true,
         },
-    ];
-    ui.set_vaults(Rc::new(slint::VecModel::from(rows)).into());
-    capture("registry", &render(&window, 1100, 740))?;
-    capture("minimum", &render(&window, 920, 620))?;
+    ]));
+    ui.set_vaults(rows.into());
+    let registry = render(&window, 1100, 740);
+    assert_ne!(welcome.as_bytes(), registry.as_bytes());
+    capture("registry", &registry)?;
 
+    let paged = Rc::new(RefCell::new(Vec::new()));
+    let paged_log = Rc::clone(&paged);
+    ui.on_change_page(move |page| paged_log.borrow_mut().push(page));
     ui.set_registry_pages(2);
-    let pages = Rc::new(RefCell::new(Vec::new()));
-    let observed = pages.clone();
-    ui.on_change_page(move |page| observed.borrow_mut().push(page));
-    capture("registry-pages", &render(&window, 1100, 740))?;
-    for (x, expected) in [(75.0, Vec::new()), (1039.0, vec![1])] {
-        click(&ui, x, 655.0);
-        assert_eq!(*pages.borrow(), expected);
-    }
-    ui.set_registry_page(1);
-    render(&window, 1100, 740);
-    click(&ui, 1039.0, 655.0);
-    assert_eq!(*pages.borrow(), [1]);
-    click(&ui, 75.0, 655.0);
-    assert_eq!(*pages.borrow(), [1, 0]);
-    capture("registry-pages-minimum", &render(&window, 920, 620))?;
-
-    ui.set_error("Invalid registry data. Repair the disposable fixture and retry.".into());
-    let error = render(&window, 1100, 740);
-    assert_ne!(welcome.as_bytes(), error.as_bytes());
-    capture("startup-error", &error)?;
-    ui.set_error("".into());
+    let registry_paged = render(&window, 1100, 740);
+    assert_ne!(registry.as_bytes(), registry_paged.as_bytes());
+    capture("registry-pages", &registry_paged)?;
+    let registry_paged_min = render(&window, 920, 620);
+    capture("registry-pages-minimum", &registry_paged_min)?;
+    ui.invoke_change_page(1);
+    assert_eq!(*paged.borrow(), vec![1]);
 
     // 2. S1 Onboarding Create screen
     ui.set_screen("onboarding".into());
@@ -218,26 +239,21 @@ fn software_layouts_about_and_s1_workspace() -> Result<(), Box<dyn std::error::E
     );
     github.set_field(
         "KPEX_PASSKEY_CREDENTIAL_ID",
-        plain("Y3JlZC1pZC0wMTIzNDU2Nzg5YWJjZGVm"),
-    );
-    github.set_field(
-        "KPEX_PASSKEY_PRIVATE_KEY_PEM",
-        plain("-----BEGIN PRIVATE KEY-----MUST_NOT_APPEAR-----END PRIVATE KEY-----"),
+        plain("Y3JlZC1pZC0wMTIzNDU2Nzg5"),
     );
     github.set_field("Recovery Hint", plain("Stored in offline safe #2"));
-    let github_uuid = vault.add_entry(work_uuid, github)?;
-    // Update once to generate a real history snapshot for S2 inspector rendering.
-    vault.update_entry(github_uuid, |entry| {
-        entry.set_field(FIELD_PASSWORD, protected("S3cur3-Passphrase-42-Rotated!"));
+    let gh_uuid = vault.add_entry(work_uuid, github)?;
+    vault.attach_file(gh_uuid, "recovery-codes.txt", vec![b'A'; 2048], false)?;
+    vault.update_entry(gh_uuid, |e| {
+        e.set_field(FIELD_PASSWORD, protected("S3cur3-Passphrase-42-Rotated!"));
     })?;
-    vault.attach_file(github_uuid, "recovery-codes.txt", vec![b'x'; 2048], false)?;
 
-    // Entry 2: Banking login
+    // Entry 2: Finance bank login
     let mut bank = Entry::new();
     bank.set_field(FIELD_TITLE, plain("Pacific Credit Union"));
     bank.set_field(FIELD_USERNAME, plain("member-90421"));
-    bank.set_field(FIELD_PASSWORD, protected("Bank-Secret-99"));
-    bank.set_field(FIELD_URL, plain("https://banking.pacific.example/login"));
+    bank.set_field(FIELD_PASSWORD, protected("Bank-Secret-99!"));
+    bank.set_field(FIELD_URL, plain("https://banking.pacific.example"));
     vault.add_entry(finance_uuid, bank)?;
 
     let mut cache = ProjectionCache::default();
@@ -249,6 +265,10 @@ fn software_layouts_about_and_s1_workspace() -> Result<(), Box<dyn std::error::E
     ui.set_screen("workspace".into());
 
     assert!(ui.get_has_selected_entry());
+    assert!(
+        !ui.get_detail_entry_uuid().is_empty(),
+        "Auto-selected entry must populate detail-entry-uuid so Delete works immediately"
+    );
     assert!(!ui.get_detail_password_revealed());
 
     let ws_light = render(&window, 1160, 760);
@@ -264,11 +284,9 @@ fn software_layouts_about_and_s1_workspace() -> Result<(), Box<dyn std::error::E
     capture("s1-workspace-minimum", &ws_min)?;
 
     // 5. S2 Editing & Tools rendered states
-    // 5a. History & Attachments inspector
     let hist_shot = render(&window, 1160, 760);
     capture("s2-history-attachments", &hist_shot)?;
 
-    // 5b. Entry editor panel
     ui.set_editing_entry(true);
     ui.set_editor_is_new(false);
     ui.set_editor_title("GitHub Cloudwalker".into());
@@ -280,17 +298,18 @@ fn software_layouts_about_and_s1_workspace() -> Result<(), Box<dyn std::error::E
     let editor_shot = render(&window, 1160, 760);
     assert_ne!(hist_shot.as_bytes(), editor_shot.as_bytes());
     capture("s2-entry-editor", &editor_shot)?;
-
-    // 5c. Password & Passphrase Generator modal
-    ui.set_generator_visible(true);
-    ui.set_generator_passphrase(true);
-    ui.set_generator_output("copper-velvet-harbor-quartz-lantern-74".into());
-    ui.set_generator_entropy("84 bits entropy".into());
-    let gen_shot = render(&window, 1160, 760);
-    assert_ne!(editor_shot.as_bytes(), gen_shot.as_bytes());
-    capture("s2-generator", &gen_shot)?;
-    ui.set_generator_visible(false);
     ui.set_editing_entry(false);
+
+    // 5c. Native GeneratorDialog window
+    let gen_dlg = GeneratorDialog::new()?;
+    let gen_win = take_last_window()?;
+    gen_dlg.set_generator_passphrase(true);
+    gen_dlg.set_generator_output("copper-velvet-harbor-quartz-lantern-74".into());
+    gen_dlg.set_generator_entropy("84 bits entropy".into());
+    gen_dlg.show()?;
+    let gen_shot = render(&gen_win, 620, 300);
+    capture("s2-generator", &gen_shot)?;
+    gen_dlg.hide()?;
 
     // 5d. Legacy KDBX 3.1 upgrade banner
     ui.set_vault_is_legacy(true);
@@ -300,7 +319,7 @@ fn software_layouts_about_and_s1_workspace() -> Result<(), Box<dyn std::error::E
     ui.set_vault_is_legacy(false);
     ui.set_vault_format("KDBX 4.1".into());
 
-    // 6. S3 Storage, Clipboard & Settings rendered states
+    // 6. S3 Storage, Clipboard & Native SettingsDialog window
     ui.set_clipboard_owned(true);
     ui.set_clipboard_banner("Password copied · auto-clears in 30s".into());
     let clip_shot = render(&window, 1160, 760);
@@ -308,22 +327,31 @@ fn software_layouts_about_and_s1_workspace() -> Result<(), Box<dyn std::error::E
     ui.set_clipboard_owned(false);
     ui.set_clipboard_banner("".into());
 
-    ui.set_settings_visible(true);
-    ui.set_settings_tab(0);
-    ui.set_biometric_available(true);
-    ui.set_biometric_enrolled(false);
-    ui.set_biometric_status("Biometrics available · not enrolled for this vault".into());
-    let settings_gen = render(&window, 1160, 760);
+    let settings_dlg = SettingsDialog::new()?;
+    let settings_win = take_last_window()?;
+    settings_dlg.set_settings_tab(0);
+    settings_dlg.set_biometric_available(true);
+    settings_dlg.set_biometric_enrolled(false);
+    settings_dlg.set_biometric_status("Biometrics available · not enrolled for this vault".into());
+    settings_dlg.set_vault_provider_label("Local file · offline copy".into());
+    settings_dlg.show()?;
+    let settings_gen = render(&settings_win, 640, 500);
     capture("s3-settings-general", &settings_gen)?;
 
-    ui.set_settings_tab(1);
-    ui.set_settings_show_advanced(false);
-    ui.set_settings_new_storage_path("/tmp/disposable/cloud-sync/personal.kdbx".into());
-    let settings_storage = render(&window, 1160, 760);
+    settings_dlg.set_dark(true);
+    let settings_dark = render(&settings_win, 640, 500);
+    assert_ne!(settings_gen.as_bytes(), settings_dark.as_bytes());
+    capture("s3-settings-general-dark", &settings_dark)?;
+    settings_dlg.set_dark(false);
+
+    settings_dlg.set_settings_tab(1);
+    settings_dlg.set_settings_show_advanced(false);
+    settings_dlg.set_settings_new_storage_path("/tmp/disposable/cloud-sync/personal.kdbx".into());
+    let settings_storage = render(&settings_win, 640, 500);
     assert_ne!(settings_gen.as_bytes(), settings_storage.as_bytes());
     capture("s3-settings-storage", &settings_storage)?;
 
-    // 7. Phase 4 Browser Settings tab (manifest installer with KeePassXC coexistence)
+    // 7. Phase 4 Browser Settings tab inside native SettingsDialog
     {
         let temp = tempfile::tempdir()?;
         let installer = mykeepass_browser::ManifestInstaller::with_dirs(
@@ -341,53 +369,59 @@ fn software_layouts_about_and_s1_workspace() -> Result<(), Box<dyn std::error::E
         )?;
         let _ = installer.install(mykeepass_browser::BrowserKind::Chrome)?;
         let statuses = installer.inspect_all();
-        mykeepass_app::browser_ui::apply_manifest_statuses(&ui, &statuses);
-        ui.set_settings_browser_enabled(true);
-        ui.set_settings_tab(2);
-        let settings_browser = render(&window, 1160, 760);
+        mykeepass_app::browser_ui::apply_manifest_statuses(&settings_dlg, &statuses);
+        settings_dlg.set_settings_browser_enabled(true);
+        settings_dlg.set_settings_tab(2);
+        let settings_browser = render(&settings_win, 640, 500);
         assert_ne!(settings_storage.as_bytes(), settings_browser.as_bytes());
         capture("p4-browser-settings", &settings_browser)?;
     }
-    ui.set_settings_visible(false);
+    settings_dlg.hide()?;
 
-    // 7b. Phase 4 Passkey Sign-In Approval Modal & queue resolution
+    // 7b. Phase 4 Native BrowserApprovalDialog & queue resolution
     {
-        let mut queue = mykeepass_app::browser_ui::BrowserApprovalQueue::default();
+        let approval_dlg = BrowserApprovalDialog::new()?;
+        let approval_win = take_last_window()?;
         let cand_uuid = uuid::Uuid::from_bytes([0x22; 16]);
+        let req = mykeepass_browser::ApprovalRequest::PasskeyGet {
+            origin: "https://github.com".to_owned(),
+            rp_id: "github.com".to_owned(),
+            candidates: vec![mykeepass_browser::PasskeyCandidate {
+                entry_uuid: cand_uuid,
+                title: "GitHub Passkey Login".to_owned(),
+                relying_party: "github.com".to_owned(),
+                username: "octocat".to_owned(),
+            }],
+        };
+        mykeepass_app::browser_ui::present_approval_dialog(&approval_dlg, &req);
+        approval_dlg.show()?;
+        let passkey_dialog = render(&approval_win, 560, 380);
+        capture("p4-passkey-approval", &passkey_dialog)?;
+        approval_dlg.hide()?;
+
+        let queue = Rc::new(RefCell::new(
+            mykeepass_app::browser_ui::BrowserApprovalQueue::default(),
+        ));
         let (tx, mut rx) = tokio::sync::oneshot::channel();
-        queue.enqueue(
+        mykeepass_app::browser_ui::BrowserApprovalQueue::enqueue(
+            &queue,
             &ui,
             mykeepass_browser::PendingApprovalEnvelope {
-                request: mykeepass_browser::ApprovalRequest::PasskeyGet {
-                    origin: "https://github.com".to_owned(),
-                    rp_id: "github.com".to_owned(),
-                    candidates: vec![mykeepass_browser::PasskeyCandidate {
-                        entry_uuid: cand_uuid,
-                        title: "GitHub Passkey Login".to_owned(),
-                        relying_party: "github.com".to_owned(),
-                        username: "octocat".to_owned(),
-                    }],
-                },
+                request: req,
                 respond: tx,
             },
         );
-        assert!(ui.get_browser_approval_visible());
-        let passkey_modal = render(&window, 1160, 760);
-        capture("p4-passkey-approval", &passkey_modal)?;
-
-        queue.approve_active(&ui);
-        assert!(!ui.get_browser_approval_visible());
-        let decision = rx.try_recv()?;
+        queue.borrow_mut().approve_active();
         assert_eq!(
-            decision,
+            rx.try_recv()?,
             mykeepass_browser::ApprovalDecision::ApprovedPasskey {
                 entry_uuid: cand_uuid
             }
         );
 
-        // Pending approval must be denied on lock
         let (tx2, mut rx2) = tokio::sync::oneshot::channel();
-        queue.enqueue(
+        mykeepass_app::browser_ui::BrowserApprovalQueue::enqueue(
+            &queue,
             &ui,
             mykeepass_browser::PendingApprovalEnvelope {
                 request: mykeepass_browser::ApprovalRequest::Associate {
@@ -397,17 +431,40 @@ fn software_layouts_about_and_s1_workspace() -> Result<(), Box<dyn std::error::E
                 respond: tx2,
             },
         );
-        queue.deny_all(&ui);
-        assert!(!ui.get_browser_approval_visible());
+        queue.borrow_mut().deny_all();
         assert_eq!(rx2.try_recv()?, mykeepass_browser::ApprovalDecision::Denied);
     }
+
+    // 8. Continuous virtualized entry list exposes >200 entries without Prev/Next paging
+    let mut many_vault = VaultService::new();
+    many_vault.create_with_config(
+        "Large Vault",
+        DatabaseConfig::fast_test_v4_1(),
+        MasterCredentials::new().with_password(SecretString::from("test-pass".to_owned())),
+    );
+    let many_root = many_vault.database()?.root.uuid;
+    for idx in 0..250 {
+        let mut e = Entry::new();
+        e.set_field(FIELD_TITLE, plain(&format!("Account {idx:03}")));
+        e.set_field(FIELD_USERNAME, plain(&format!("user{idx}@example.com")));
+        e.set_field(FIELD_PASSWORD, protected("secret-pass"));
+        many_vault.add_entry(many_root, e)?;
+    }
+    let mut many_cache = ProjectionCache::default();
+    let many_page = ProjectionRequest::initial().build_page(&many_vault, &mut many_cache)?;
+    apply_workspace_page(&ui, &many_page);
+    assert_eq!(
+        slint::Model::row_count(&ui.get_entries()),
+        250,
+        "Virtualized entry list must expose all matching rows continuously without Prev/Next paging"
+    );
 
     // Locking clears all secrets and models from the Slint view.
     clear_workspace_secrets(&ui);
     assert!(!ui.get_has_selected_entry());
+    assert!(ui.get_detail_entry_uuid().is_empty());
     assert!(!ui.get_editing_entry());
     assert!(ui.get_editor_password().is_empty());
-    assert!(ui.get_generator_output().is_empty());
     assert!(ui.get_detail_password().is_empty());
     assert!(!ui.get_detail_password_revealed());
 

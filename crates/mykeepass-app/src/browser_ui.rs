@@ -1,6 +1,7 @@
 //! Non-blocking Slint UI integration for browser Native Messaging manifests and
-//! explicit pairing/credential/passkey approval modals.
+//! explicit pairing/credential/passkey approval dialogs.
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -10,7 +11,9 @@ use mykeepass_browser::{
     ManifestState, PendingApprovalEnvelope,
 };
 use mykeepass_desktop_config::AppPaths;
-use mykeepass_slint_view::{AppWindow, BrowserApprovalOption, BrowserManifestRow};
+use mykeepass_slint_view::{
+    AppWindow, BrowserApprovalDialog, BrowserApprovalOption, BrowserManifestRow, SettingsDialog,
+};
 use slint::{ComponentHandle as _, VecModel};
 use uuid::Uuid;
 
@@ -44,8 +47,8 @@ pub fn manifest_installer_for_paths(paths: &AppPaths) -> ManifestInstaller {
 }
 
 /// Converts [`BrowserManifestStatus`] snapshots into Slint [`BrowserManifestRow`] items
-/// and applies them to `ui`.
-pub fn apply_manifest_statuses(ui: &AppWindow, statuses: &[BrowserManifestStatus]) {
+/// and applies them to `settings`.
+pub fn apply_manifest_statuses(settings: &SettingsDialog, statuses: &[BrowserManifestStatus]) {
     let rows: Vec<BrowserManifestRow> = statuses
         .iter()
         .map(|st| {
@@ -92,29 +95,33 @@ pub fn apply_manifest_statuses(ui: &AppWindow, statuses: &[BrowserManifestStatus
             }
         })
         .collect();
-    ui.set_browser_manifests(Rc::new(VecModel::from(rows)).into());
+    settings.set_browser_manifests(Rc::new(VecModel::from(rows)).into());
 }
 
-/// Inspects all browser manifests on a background worker thread and updates the Slint view.
-pub fn spawn_inspect_manifests(ui: &AppWindow, installer: ManifestInstaller) {
-    let weak = ui.as_weak();
+/// Inspects all browser manifests on a background worker thread and updates `settings`.
+pub fn spawn_inspect_manifests(settings: &SettingsDialog, installer: ManifestInstaller) {
+    let weak = settings.as_weak();
     std::thread::spawn(move || {
         let statuses = installer.inspect_all();
-        let _ = weak.upgrade_in_event_loop(move |ui| {
-            apply_manifest_statuses(&ui, &statuses);
+        let _ = weak.upgrade_in_event_loop(move |settings| {
+            apply_manifest_statuses(&settings, &statuses);
         });
     });
 }
 
 /// Installs or uninstalls/restores the manifest for `browser_index` on a background worker thread.
-pub fn spawn_toggle_manifest(ui: &AppWindow, installer: ManifestInstaller, browser_index: i32) {
+pub fn spawn_toggle_manifest(
+    settings: &SettingsDialog,
+    installer: ManifestInstaller,
+    browser_index: i32,
+) {
     let Ok(idx) = usize::try_from(browser_index) else {
         return;
     };
     let Some(&browser) = BrowserKind::ALL.get(idx) else {
         return;
     };
-    let weak = ui.as_weak();
+    let weak = settings.as_weak();
     std::thread::spawn(move || {
         let current = installer.inspect(browser);
         let outcome = match current.state {
@@ -136,11 +143,13 @@ pub fn spawn_toggle_manifest(ui: &AppWindow, installer: ManifestInstaller, brows
             }
         };
         let statuses = installer.inspect_all();
-        let _ = weak.upgrade_in_event_loop(move |ui| {
-            apply_manifest_statuses(&ui, &statuses);
+        let _ = weak.upgrade_in_event_loop(move |settings| {
+            apply_manifest_statuses(&settings, &statuses);
             match outcome {
-                Ok(msg) => ui.set_browser_settings_status(msg.into()),
-                Err(err) => ui.set_browser_settings_status(format!("Manifest error: {err}").into()),
+                Ok(msg) => settings.set_browser_settings_status(msg.into()),
+                Err(err) => {
+                    settings.set_browser_settings_status(format!("Manifest error: {err}").into());
+                }
             }
         });
     });
@@ -151,29 +160,81 @@ pub fn spawn_toggle_manifest(ui: &AppWindow, installer: ManifestInstaller, brows
 pub struct BrowserApprovalQueue {
     active: Option<PendingApprovalEnvelope>,
     pending: VecDeque<PendingApprovalEnvelope>,
+    dialog: Option<BrowserApprovalDialog>,
 }
 
 impl BrowserApprovalQueue {
-    /// Enqueues an incoming browser approval request and displays it immediately if idle.
-    pub fn enqueue(&mut self, ui: &AppWindow, envelope: PendingApprovalEnvelope) {
-        if self.active.is_none() {
-            present_approval_modal(ui, &envelope.request);
-            self.active = Some(envelope);
+    /// Enqueues an incoming browser approval request and displays it in a native dialog if idle.
+    pub fn enqueue(queue: &Rc<RefCell<Self>>, ui: &AppWindow, envelope: PendingApprovalEnvelope) {
+        let mut this = queue.borrow_mut();
+        if this.active.is_none() {
+            let dialog = this.ensure_dialog(queue, ui);
+            if let Some(dialog) = dialog {
+                present_approval_dialog(&dialog, &envelope.request);
+                let _ = dialog.show();
+            }
+            this.active = Some(envelope);
         } else {
-            self.pending.push_back(envelope);
+            this.pending.push_back(envelope);
         }
     }
 
+    fn ensure_dialog(
+        &mut self,
+        queue: &Rc<RefCell<Self>>,
+        ui: &AppWindow,
+    ) -> Option<BrowserApprovalDialog> {
+        if let Some(existing) = &self.dialog {
+            existing.set_dark(ui.get_dark());
+            return Some(existing.clone_strong());
+        }
+        let Ok(dialog) = BrowserApprovalDialog::new() else {
+            return None;
+        };
+        dialog.set_dark(ui.get_dark());
+        {
+            let q = Rc::clone(queue);
+            dialog.on_approve(move || {
+                q.borrow_mut().approve_active();
+            });
+        }
+        {
+            let q = Rc::clone(queue);
+            dialog.on_deny(move || {
+                q.borrow_mut().deny_active();
+            });
+        }
+        {
+            let q = Rc::clone(queue);
+            dialog.window().on_close_requested(move || {
+                q.borrow_mut().deny_active();
+                slint::CloseRequestResponse::HideWindow
+            });
+        }
+        let handle = dialog.clone_strong();
+        self.dialog = Some(dialog);
+        Some(handle)
+    }
+
     /// Approves the currently displayed request and advances to the next queued request if any.
-    pub fn approve_active(&mut self, ui: &AppWindow) {
+    pub fn approve_active(&mut self) {
         if let Some(envelope) = self.active.take() {
             let decision = match &envelope.request {
-                ApprovalRequest::Associate { .. } => ApprovalDecision::Approved {
-                    association_name: Some(ui.get_browser_approval_name().to_string()),
-                },
+                ApprovalRequest::Associate { .. } => {
+                    let name = self
+                        .dialog
+                        .as_ref()
+                        .map(|d| d.get_approval_name().to_string());
+                    ApprovalDecision::Approved {
+                        association_name: name,
+                    }
+                }
                 ApprovalRequest::PasskeyGet { candidates, .. } => {
-                    let selected_idx =
-                        usize::try_from(ui.get_browser_approval_selected()).unwrap_or(0);
+                    let selected_idx = self
+                        .dialog
+                        .as_ref()
+                        .and_then(|d| usize::try_from(d.get_approval_selected()).ok())
+                        .unwrap_or(0);
                     candidates
                         .get(selected_idx)
                         .or_else(|| candidates.first())
@@ -191,73 +252,78 @@ impl BrowserApprovalQueue {
             };
             let _ = envelope.respond.send(decision);
         }
-        self.advance(ui);
+        self.advance();
     }
 
     /// Denies the currently displayed request and advances to the next queued request if any.
-    pub fn deny_active(&mut self, ui: &AppWindow) {
+    pub fn deny_active(&mut self) {
         if let Some(envelope) = self.active.take() {
             let _ = envelope.respond.send(ApprovalDecision::Denied);
         }
-        self.advance(ui);
+        self.advance();
     }
 
     /// Denies all active and queued approval requests (e.g., when the vault locks).
-    pub fn deny_all(&mut self, ui: &AppWindow) {
+    pub fn deny_all(&mut self) {
         if let Some(envelope) = self.active.take() {
             let _ = envelope.respond.send(ApprovalDecision::Denied);
         }
         while let Some(envelope) = self.pending.pop_front() {
             let _ = envelope.respond.send(ApprovalDecision::Denied);
         }
-        clear_approval_modal(ui);
+        if let Some(dialog) = &self.dialog {
+            clear_approval_dialog(dialog);
+            let _ = dialog.hide();
+        }
     }
 
-    fn advance(&mut self, ui: &AppWindow) {
+    fn advance(&mut self) {
         if let Some(next) = self.pending.pop_front() {
-            present_approval_modal(ui, &next.request);
+            if let Some(dialog) = &self.dialog {
+                present_approval_dialog(dialog, &next.request);
+                let _ = dialog.show();
+            }
             self.active = Some(next);
-        } else {
-            clear_approval_modal(ui);
+        } else if let Some(dialog) = &self.dialog {
+            clear_approval_dialog(dialog);
+            let _ = dialog.hide();
         }
     }
 }
 
-/// Populates the Slint browser approval modal for `request`.
-pub fn present_approval_modal(ui: &AppWindow, request: &ApprovalRequest) {
-    ui.set_browser_approval_selected(0);
+/// Populates the native [`BrowserApprovalDialog`] for `request`.
+pub fn present_approval_dialog(dialog: &BrowserApprovalDialog, request: &ApprovalRequest) {
+    dialog.set_approval_selected(0);
     match request {
         ApprovalRequest::Associate {
             client_id,
             suggested_name,
         } => {
-            ui.set_browser_approval_title("Browser Pairing Request".into());
-            ui.set_browser_approval_detail(
+            dialog.set_approval_title("Browser Pairing Request".into());
+            dialog.set_approval_detail(
                 format!(
                     "A browser extension (client {client_id}) wants to pair with this vault. \
                      Approve to store the association in this vault."
                 )
                 .into(),
             );
-            ui.set_browser_approval_show_name(true);
-            ui.set_browser_approval_name(suggested_name.clone().into());
-            ui.set_browser_approval_options(
-                Rc::new(VecModel::<BrowserApprovalOption>::default()).into(),
-            );
+            dialog.set_approval_show_name(true);
+            dialog.set_approval_name(suggested_name.clone().into());
+            dialog
+                .set_approval_options(Rc::new(VecModel::<BrowserApprovalOption>::default()).into());
         }
         ApprovalRequest::GetLogins { url, match_count } => {
-            ui.set_browser_approval_title("Browser Credential Access".into());
-            ui.set_browser_approval_detail(
+            dialog.set_approval_title("Browser Credential Access".into());
+            dialog.set_approval_detail(
                 format!(
                     "Allow the paired browser extension to access {match_count} matching login(s) for {url}?"
                 )
                 .into(),
             );
-            ui.set_browser_approval_show_name(false);
-            ui.set_browser_approval_name("".into());
-            ui.set_browser_approval_options(
-                Rc::new(VecModel::<BrowserApprovalOption>::default()).into(),
-            );
+            dialog.set_approval_show_name(false);
+            dialog.set_approval_name("".into());
+            dialog
+                .set_approval_options(Rc::new(VecModel::<BrowserApprovalOption>::default()).into());
         }
         ApprovalRequest::SetLogin {
             url,
@@ -265,45 +331,43 @@ pub fn present_approval_modal(ui: &AppWindow, request: &ApprovalRequest) {
             is_update,
         } => {
             let verb = if *is_update { "Update" } else { "Save" };
-            ui.set_browser_approval_title(format!("{verb} Login from Browser").into());
-            ui.set_browser_approval_detail(
+            dialog.set_approval_title(format!("{verb} Login from Browser").into());
+            dialog.set_approval_detail(
                 format!("{verb} credentials for '{username}' on {url} in this vault?").into(),
             );
-            ui.set_browser_approval_show_name(false);
-            ui.set_browser_approval_name("".into());
-            ui.set_browser_approval_options(
-                Rc::new(VecModel::<BrowserApprovalOption>::default()).into(),
-            );
+            dialog.set_approval_show_name(false);
+            dialog.set_approval_name("".into());
+            dialog
+                .set_approval_options(Rc::new(VecModel::<BrowserApprovalOption>::default()).into());
         }
         ApprovalRequest::PasskeyRegister {
             origin,
             rp_id,
             username,
         } => {
-            ui.set_browser_approval_title("Create New Passkey".into());
-            ui.set_browser_approval_detail(
+            dialog.set_approval_title("Create New Passkey".into());
+            dialog.set_approval_detail(
                 format!(
                     "Create and save a WebAuthn passkey for '{username}' on {rp_id} (origin: {origin})?"
                 )
                 .into(),
             );
-            ui.set_browser_approval_show_name(false);
-            ui.set_browser_approval_name("".into());
-            ui.set_browser_approval_options(
-                Rc::new(VecModel::<BrowserApprovalOption>::default()).into(),
-            );
+            dialog.set_approval_show_name(false);
+            dialog.set_approval_name("".into());
+            dialog
+                .set_approval_options(Rc::new(VecModel::<BrowserApprovalOption>::default()).into());
         }
         ApprovalRequest::PasskeyGet {
             origin,
             rp_id,
             candidates,
         } => {
-            ui.set_browser_approval_title("Sign In with Passkey".into());
-            ui.set_browser_approval_detail(
+            dialog.set_approval_title("Sign In with Passkey".into());
+            dialog.set_approval_detail(
                 format!("Select a passkey to sign in to {rp_id} (origin: {origin}):").into(),
             );
-            ui.set_browser_approval_show_name(false);
-            ui.set_browser_approval_name("".into());
+            dialog.set_approval_show_name(false);
+            dialog.set_approval_name("".into());
             let opts: Vec<BrowserApprovalOption> = candidates
                 .iter()
                 .map(|c| BrowserApprovalOption {
@@ -312,21 +376,19 @@ pub fn present_approval_modal(ui: &AppWindow, request: &ApprovalRequest) {
                     sublabel: format!("RP: {}", c.relying_party).into(),
                 })
                 .collect();
-            ui.set_browser_approval_options(Rc::new(VecModel::from(opts)).into());
+            dialog.set_approval_options(Rc::new(VecModel::from(opts)).into());
         }
     }
-    ui.set_browser_approval_visible(true);
 }
 
-/// Hides and clears the Slint browser approval modal.
-pub fn clear_approval_modal(ui: &AppWindow) {
-    ui.set_browser_approval_visible(false);
-    ui.set_browser_approval_title("".into());
-    ui.set_browser_approval_detail("".into());
-    ui.set_browser_approval_show_name(false);
-    ui.set_browser_approval_name("".into());
-    ui.set_browser_approval_selected(0);
-    ui.set_browser_approval_options(Rc::new(VecModel::<BrowserApprovalOption>::default()).into());
+/// Clears all fields on the native [`BrowserApprovalDialog`].
+pub fn clear_approval_dialog(dialog: &BrowserApprovalDialog) {
+    dialog.set_approval_title("".into());
+    dialog.set_approval_detail("".into());
+    dialog.set_approval_show_name(false);
+    dialog.set_approval_name("".into());
+    dialog.set_approval_selected(0);
+    dialog.set_approval_options(Rc::new(VecModel::<BrowserApprovalOption>::default()).into());
 }
 
 /// Helper for tests verifying candidate selection UUID parsing.

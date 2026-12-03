@@ -16,6 +16,7 @@ name = "mykeepass"
 path = "src/main.rs"
 
 [dependencies]
+i-slint-backend-winit = { version = "=1.16.1", default-features = false }
 image.workspace = true
 mykeepass-app-model.workspace = true
 mykeepass-browser.workspace = true
