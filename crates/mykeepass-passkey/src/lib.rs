@@ -190,6 +190,18 @@ mod tests {
         assert!(validate_rp_id_for_origin("https://evilgithub.com", "github.com").is_err());
         // Bare TLD must fail
         assert!(validate_rp_id_for_origin("https://github.com", "com").is_err());
+        assert!(validate_rp_id_for_origin("https://example.co.uk", "co.uk").is_err());
+        assert!(validate_rp_id_for_origin("https://user.github.io", "github.io").is_err());
+        assert!(
+            validate_rp_id_for_origin("https://github.com/settings?secret=x", "github.com")
+                .is_err()
+        );
+        assert_eq!(
+            validate_rp_id_for_origin("https://login.bücher.de", "bücher.de")
+                .as_deref()
+                .ok(),
+            Some("xn--bcher-kva.de"),
+        );
         // Non-loopback HTTP must fail
         assert!(validate_rp_id_for_origin("http://github.com", "github.com").is_err());
     }

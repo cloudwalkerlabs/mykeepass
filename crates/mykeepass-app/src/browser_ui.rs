@@ -1,7 +1,7 @@
 //! Non-blocking Slint UI integration for browser Native Messaging manifests and
 //! explicit pairing/credential/passkey approval dialogs.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash as _, Hasher as _};
@@ -230,6 +230,8 @@ pub struct BrowserBridge {
     socket_path: PathBuf,
     approval_queue: Rc<RefCell<BrowserApprovalQueue>>,
     server: RefCell<Option<BrowserIpcServer>>,
+    enabled: Cell<bool>,
+    binding: Cell<bool>,
     bridge_task: RefCell<Option<tokio::task::JoinHandle<()>>>,
 }
 
@@ -241,6 +243,8 @@ impl BrowserBridge {
             socket_path,
             approval_queue: Rc::new(RefCell::new(BrowserApprovalQueue::default())),
             server: RefCell::new(None),
+            enabled: Cell::new(false),
+            binding: Cell::new(false),
             bridge_task: RefCell::new(None),
         }
     }
@@ -258,69 +262,91 @@ impl BrowserBridge {
     }
 
     /// Starts or stops the local browser IPC server according to `enabled`.
-    pub fn set_enabled(&self, enabled: bool, ui: &AppWindow, controller: &Arc<AppController>) {
+    pub fn set_enabled(
+        self: &Rc<Self>,
+        enabled: bool,
+        ui: &AppWindow,
+        controller: &Arc<AppController>,
+    ) {
+        self.enabled.set(enabled);
         if !enabled {
             self.shutdown();
             return;
         }
-        if self.server.borrow().is_some() {
+        if self.server.borrow().is_some() || self.binding.get() {
             return;
         }
         let Some(handle) = controller.runtime_handle() else {
             return;
         };
 
-        let (gate, mut rx) = ChannelApprovalGate::channel(16);
+        let (gate, rx) = ChannelApprovalGate::channel(16);
         let vault_port = Arc::new(ControllerBrowserVaultPort::new(Arc::clone(controller)));
         let handler = Arc::new(BrowserProtocolHandler::new(vault_port, Arc::new(gate)));
 
-        let bind_result = {
-            let _guard = handle.enter();
-            BrowserIpcServer::bind(self.socket_path.clone(), handler)
-        };
+        let socket_path = self.socket_path.clone();
+        let weak_bridge = Rc::downgrade(self);
+        let weak_ui = ui.as_weak();
+        self.binding.set(true);
+        let bind = handle.spawn_blocking(move || BrowserIpcServer::bind(socket_path, handler));
+        let task = slint::spawn_local(async move {
+            let bind_result = bind.await;
+            if let Some(bridge) = weak_bridge.upgrade() {
+                bridge.binding.set(false);
+                if bridge.enabled.get()
+                    && let Some(ui) = weak_ui.upgrade()
+                {
+                    match bind_result {
+                        Ok(Ok(server)) => bridge.install(server, &ui, &handle, rx),
+                        _ => {
+                            if let Ok(Err(error)) = bind_result {
+                                tracing::warn!(%error, "failed to start browser integration IPC server");
+                            }
+                            ui.set_notice("Browser integration could not start".into());
+                        }
+                    }
+                }
+            }
+        });
+        if task.is_err() {
+            self.binding.set(false);
+        }
+    }
 
-        match bind_result {
-            Ok(server) => {
-                ACTIVE_APPROVAL_QUEUE.with(|slot| {
-                    *slot.borrow_mut() = Some(Rc::clone(&self.approval_queue));
-                });
-                let weak_ui = ui.as_weak();
-                let task = handle.spawn(async move {
-                    while let Some(envelope) = rx.recv().await {
-                        let weak = weak_ui.clone();
-                        let res = slint::invoke_from_event_loop(move || {
-                            if let Some(ui) = weak.upgrade() {
-                                ACTIVE_APPROVAL_QUEUE.with(|slot| {
-                                    if let Some(queue) = slot.borrow().as_ref() {
-                                        BrowserApprovalQueue::enqueue(queue, &ui, envelope);
-                                    } else {
-                                        let _ = envelope.respond.send(ApprovalDecision::Denied);
-                                    }
-                                });
+    fn install(
+        &self,
+        server: BrowserIpcServer,
+        ui: &AppWindow,
+        handle: &tokio::runtime::Handle,
+        mut rx: tokio::sync::mpsc::Receiver<PendingApprovalEnvelope>,
+    ) {
+        ACTIVE_APPROVAL_QUEUE.with(|slot| {
+            *slot.borrow_mut() = Some(Rc::clone(&self.approval_queue));
+        });
+        let weak_ui = ui.as_weak();
+        let task = handle.spawn(async move {
+            while let Some(envelope) = rx.recv().await {
+                let weak = weak_ui.clone();
+                let res = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = weak.upgrade() {
+                        ACTIVE_APPROVAL_QUEUE.with(|slot| {
+                            if let Some(queue) = slot.borrow().as_ref() {
+                                BrowserApprovalQueue::enqueue(queue, &ui, envelope);
                             } else {
                                 let _ = envelope.respond.send(ApprovalDecision::Denied);
                             }
                         });
-                        if res.is_err() {
-                            break;
-                        }
+                    } else {
+                        let _ = envelope.respond.send(ApprovalDecision::Denied);
                     }
                 });
-                *self.server.borrow_mut() = Some(server);
-                *self.bridge_task.borrow_mut() = Some(task);
-                tracing::info!(
-                    socket = %self.socket_path.display(),
-                    "browser integration IPC server listening"
-                );
+                if res.is_err() {
+                    break;
+                }
             }
-            Err(err) => {
-                tracing::warn!(
-                    socket = %self.socket_path.display(),
-                    error = %err,
-                    "failed to start browser integration IPC server"
-                );
-            }
-        }
+        });
+        *self.server.borrow_mut() = Some(server);
+        *self.bridge_task.borrow_mut() = Some(task);
     }
 
     /// Denies all active and queued browser approval requests (e.g. when the vault locks).
@@ -330,6 +356,7 @@ impl BrowserBridge {
 
     /// Stops the IPC server, aborts the approval bridge task, and denies any pending prompts.
     pub fn shutdown(&self) {
+        self.enabled.set(false);
         if let Some(task) = self.bridge_task.borrow_mut().take() {
             task.abort();
         }
@@ -512,6 +539,7 @@ impl BrowserApprovalQueue {
             return None;
         };
         dialog.set_dark(ui.get_dark());
+        crate::track_idle_activity(dialog.window());
         {
             let q = Rc::clone(queue);
             dialog.on_approve(move || {

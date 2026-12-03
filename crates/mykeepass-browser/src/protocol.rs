@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use url::Url;
 use uuid::Uuid;
+use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::BrowserError;
 use crate::approval::{ApprovalDecision, ApprovalGate, ApprovalRequest, PasskeyCandidate};
@@ -26,6 +27,22 @@ use crate::associations::{
     verify_association,
 };
 use crate::crypto::{BrowserSession, decode_nonce, encode_nonce, increment_nonce};
+
+struct SensitiveJson(Value);
+
+impl Drop for SensitiveJson {
+    fn drop(&mut self) {
+        fn wipe(value: &mut Value) {
+            match value {
+                Value::String(text) => text.zeroize(),
+                Value::Array(values) => values.iter_mut().for_each(wipe),
+                Value::Object(values) => values.values_mut().for_each(wipe),
+                _ => {}
+            }
+        }
+        wipe(&mut self.0);
+    }
+}
 
 /// Protocol version advertised to `keepassxc-browser` (matches KeePassXC 2.7.9+ passkey support).
 pub const PROTOCOL_VERSION: &str = "2.7.9";
@@ -423,22 +440,10 @@ impl BrowserProtocolHandler {
                 session.vault = self.vault.pin_session();
                 response
             }
-            "lock-database" if session.client_id().is_none() => error_response(
-                action,
-                ERR_CLIENT_PUBLIC_KEY_NOT_RECEIVED,
-                "Key exchange required",
-            ),
-            "lock-database" => {
-                let Some(vault) = &session.vault else {
-                    return self.handle_lock_database().await;
-                };
-                Self::new(Arc::clone(vault), Arc::clone(&self.approval))
-                    .handle_lock_database()
-                    .await
-            }
             "get-databasehash"
             | "associate"
             | "test-associate"
+            | "lock-database"
             | "get-logins"
             | "set-login"
             | "generate-password"
@@ -461,7 +466,7 @@ impl BrowserProtocolHandler {
                 let response = scoped
                     .handle_encrypted_action(session, action, &envelope)
                     .await;
-                if vault.is_current() {
+                if action == "lock-database" || vault.is_current() {
                     response
                 } else {
                     error_response(action, ERR_DATABASE_NOT_OPENED, "Vault session ended")
@@ -513,27 +518,9 @@ impl BrowserProtocolHandler {
         })
     }
 
-    async fn handle_lock_database(&self) -> Value {
-        if !self.vault.is_unlocked().await {
-            return error_response(
-                "lock-database",
-                ERR_DATABASE_NOT_OPENED,
-                "Database is locked",
-            );
-        }
-        match self.vault.lock_database().await {
-            Ok(()) => json!({
-                "action": "lock-database",
-                "version": PROTOCOL_VERSION,
-                "success": "true"
-            }),
-            Err(e) => error_response("lock-database", ERR_ACTION_DENIED_OR_FAILED, &e.to_string()),
-        }
-    }
-
     async fn handle_encrypted_action(
         &self,
-        session: &BrowserSession,
+        session: &mut BrowserSession,
         action: &str,
         envelope: &Value,
     ) -> Value {
@@ -551,7 +538,14 @@ impl BrowserProtocolHandler {
         let Ok((plaintext, req_nonce)) = session.decrypt_message(ciphertext_b64, nonce_b64) else {
             return error_response(action, ERR_CANNOT_DECRYPT_MESSAGE, "Cannot decrypt message");
         };
-        let Ok(payload) = serde_json::from_str::<Value>(&plaintext) else {
+        let Some(resp_nonce) = session.reserve_nonces(req_nonce) else {
+            return error_response(
+                action,
+                ERR_CANNOT_DECRYPT_MESSAGE,
+                "Nonce already used or key exchange required",
+            );
+        };
+        let Ok(payload) = serde_json::from_str::<Value>(&plaintext).map(SensitiveJson) else {
             return error_response(
                 action,
                 ERR_EMPTY_MESSAGE,
@@ -559,24 +553,53 @@ impl BrowserProtocolHandler {
             );
         };
 
+        let payload = &payload.0;
+        if payload.get("action").and_then(Value::as_str) != Some(action) {
+            return error_response(
+                action,
+                ERR_INCORRECT_ACTION,
+                "Encrypted action does not match the request",
+            );
+        }
+        if !session.associated
+            && !matches!(action, "get-databasehash" | "associate" | "test-associate")
+        {
+            return error_response(
+                action,
+                ERR_ASSOCIATION_FAILED,
+                "Verify the browser association first",
+            );
+        }
+
         let inner_result = match action {
             "get-databasehash" => self.cmd_get_databasehash().await,
-            "associate" => self.cmd_associate(session, &payload).await,
-            "test-associate" => self.cmd_test_associate(&payload).await,
-            "get-logins" => self.cmd_get_logins(&payload).await,
-            "set-login" => self.cmd_set_login(&payload).await,
+            "associate" => self.cmd_associate(session, payload).await,
+            "test-associate" => {
+                let result = self.cmd_test_associate(payload).await;
+                session.associated = result.is_ok();
+                result
+            }
+            "lock-database" => self
+                .vault
+                .lock_database()
+                .await
+                .map(|()| json!({"action": action, "version": PROTOCOL_VERSION, "success": "true"}))
+                .map_err(|error| (ERR_ACTION_DENIED_OR_FAILED, error.to_string())),
+            "get-logins" => self.cmd_get_logins(payload).await,
+            "set-login" => self.cmd_set_login(payload).await,
             "generate-password" => self.cmd_generate_password().await,
             "get-database-groups" => self.cmd_get_database_groups().await,
-            "create-new-group" => self.cmd_create_new_group(&payload).await,
-            "passkeys-register" => self.cmd_passkeys_register(&payload).await,
-            "passkeys-get" => self.cmd_passkeys_get(&payload).await,
+            "create-new-group" => self.cmd_create_new_group(payload).await,
+            "passkeys-register" => self.cmd_passkeys_register(payload).await,
+            "passkeys-get" => self.cmd_passkeys_get(payload).await,
             _ => Err((ERR_INCORRECT_ACTION, "Unsupported action".to_owned())),
         };
 
         match inner_result {
             Ok(inner_json) => {
-                let resp_nonce = increment_nonce(&req_nonce);
-                let Ok(serialized) = serde_json::to_string(&inner_json) else {
+                let inner_json = SensitiveJson(inner_json);
+                let Ok(serialized) = serde_json::to_string(&inner_json.0).map(Zeroizing::new)
+                else {
                     return error_response(
                         action,
                         ERR_ACTION_DENIED_OR_FAILED,
@@ -877,21 +900,13 @@ impl BrowserProtocolHandler {
 
     #[allow(clippy::too_many_lines)]
     async fn cmd_passkeys_register(&self, payload: &Value) -> Result<Value, (u32, String)> {
-        let origin = payload
-            .get("origin")
-            .and_then(Value::as_str)
-            .ok_or_else(|| (ERR_PASSKEY_FAILED, "Missing origin".to_owned()))?;
-        let pk = payload
-            .get("publicKey")
-            .ok_or_else(|| (ERR_PASSKEY_FAILED, "Missing publicKey".to_owned()))?;
+        self.verify_payload_keys(payload).await?;
+        let (pk, origin, rp_id) = passkey_context(
+            payload,
+            "/rp/id",
+            "/authenticatorSelection/userVerification",
+        )?;
 
-        let rp_id = pk
-            .get("rp")
-            .and_then(|rp| rp.get("id"))
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .or_else(|| extract_match_host(origin))
-            .ok_or_else(|| (ERR_PASSKEY_FAILED, "Missing rp.id".to_owned()))?;
         let rp_name = pk
             .get("rp")
             .and_then(|rp| rp.get("name"))
@@ -933,7 +948,7 @@ impl BrowserProtocolHandler {
         let decision = self
             .approval
             .request_approval(ApprovalRequest::PasskeyRegister {
-                origin: origin.to_owned(),
+                origin: origin.clone(),
                 rp_id: rp_id.clone(),
                 username: user_name.clone(),
             })
@@ -946,7 +961,7 @@ impl BrowserProtocolHandler {
         }
 
         let (record, reg_resp) = create_passkey(&RegistrationRequest {
-            origin: origin.to_owned(),
+            origin: origin.clone(),
             rp_id: rp_id.clone(),
             rp_name: rp_name.clone(),
             user_id,
@@ -960,7 +975,7 @@ impl BrowserProtocolHandler {
 
         let title = rp_name.unwrap_or_else(|| rp_id.clone());
         self.vault
-            .save_passkey(record, title, origin.to_owned())
+            .save_passkey(record, title, origin)
             .await
             .map_err(|e| (ERR_PASSKEY_FAILED, e.to_string()))?;
 
@@ -986,35 +1001,31 @@ impl BrowserProtocolHandler {
     }
 
     async fn cmd_passkeys_get(&self, payload: &Value) -> Result<Value, (u32, String)> {
-        let origin = payload
-            .get("origin")
-            .and_then(Value::as_str)
-            .ok_or_else(|| (ERR_PASSKEY_FAILED, "Missing origin".to_owned()))?;
-        let pk = payload
-            .get("publicKey")
-            .ok_or_else(|| (ERR_PASSKEY_FAILED, "Missing publicKey".to_owned()))?;
+        self.verify_payload_keys(payload).await?;
+        let (pk, origin, rp_id) = passkey_context(payload, "/rpId", "/userVerification")?;
 
-        let rp_id = pk
-            .get("rpId")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .or_else(|| extract_match_host(origin))
-            .ok_or_else(|| (ERR_PASSKEY_FAILED, "Missing rpId".to_owned()))?;
         let challenge_b64url = pk
             .get("challenge")
             .and_then(Value::as_str)
             .ok_or_else(|| (ERR_PASSKEY_FAILED, "Missing challenge".to_owned()))?
             .to_owned();
 
-        let allow_ids: Vec<Vec<u8>> = pk
-            .get("allowCredentials")
-            .and_then(Value::as_array)
-            .map_or_default(|arr| {
-                arr.iter()
-                    .filter_map(|item| item.get("id").and_then(Value::as_str))
-                    .filter_map(|id| decode_b64url_any(id).ok())
-                    .collect()
-            });
+        let allow_ids = match pk.get("allowCredentials") {
+            None => Vec::new(),
+            Some(credentials) => credentials
+                .as_array()
+                .ok_or_else(|| (ERR_PASSKEY_FAILED, "Invalid allowCredentials".into()))?
+                .iter()
+                .map(|item| {
+                    let id = item
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| (ERR_PASSKEY_FAILED, "Missing credential ID".into()))?;
+                    decode_b64url_any(id)
+                        .map_err(|_| (ERR_PASSKEY_FAILED, "Invalid credential ID".into()))
+                })
+                .collect::<Result<Vec<_>, (u32, String)>>()?,
+        };
 
         let matches = self
             .vault
@@ -1034,12 +1045,14 @@ impl BrowserProtocolHandler {
                 username: rec.username.clone(),
             })
             .collect();
+        let first_match = matches[0].0;
+        drop(matches);
 
         // Mandatory explicit user consent before signing a WebAuthn assertion.
         let decision = self
             .approval
             .request_approval(ApprovalRequest::PasskeyGet {
-                origin: origin.to_owned(),
+                origin: origin.clone(),
                 rp_id: rp_id.clone(),
                 candidates,
             })
@@ -1047,7 +1060,7 @@ impl BrowserProtocolHandler {
 
         let selected_uuid = match decision {
             ApprovalDecision::ApprovedPasskey { entry_uuid } => entry_uuid,
-            ApprovalDecision::Approved { .. } => matches[0].0,
+            ApprovalDecision::Approved { .. } => first_match,
             ApprovalDecision::Denied => {
                 return Err((
                     ERR_ACTION_DENIED_OR_FAILED,
@@ -1056,15 +1069,19 @@ impl BrowserProtocolHandler {
             }
         };
 
-        let (_, _, record) = matches
-            .iter()
+        let (_, _, record) = self
+            .vault
+            .find_passkeys(&rp_id, &allow_ids)
+            .await
+            .map_err(|e| (ERR_PASSKEY_FAILED, e.to_string()))?
+            .into_iter()
             .find(|(uuid, _, _)| *uuid == selected_uuid)
             .ok_or_else(|| (ERR_PASSKEY_FAILED, "Selected passkey not found".to_owned()))?;
 
         let assertion = sign_assertion(
-            record,
+            &record,
             &AssertionRequest {
-                origin: origin.to_owned(),
+                origin,
                 rp_id,
                 challenge_b64url,
                 cross_origin: false,
@@ -1210,6 +1227,47 @@ fn collect_matching_logins(
     for child in &group.groups {
         collect_matching_logins(child, recycle_uuid, target_url, target_host, out);
     }
+}
+
+fn passkey_context<'a>(
+    payload: &'a Value,
+    rp_field: &str,
+    uv_field: &str,
+) -> Result<(&'a Value, String, String), (u32, String)> {
+    let origin = payload
+        .get("origin")
+        .and_then(Value::as_str)
+        .ok_or_else(|| (ERR_PASSKEY_FAILED, "Missing origin".into()))?;
+    let options = payload
+        .get("publicKey")
+        .filter(|value| value.is_object())
+        .ok_or_else(|| (ERR_PASSKEY_FAILED, "Missing publicKey".into()))?;
+    if options.pointer(uv_field).and_then(Value::as_str) == Some("required") {
+        return Err((
+            ERR_PASSKEY_FAILED,
+            "User verification is unavailable".into(),
+        ));
+    }
+    if payload.get("crossOrigin").and_then(Value::as_bool) == Some(true) {
+        return Err((
+            ERR_PASSKEY_FAILED,
+            "Cross-origin passkey requests are unavailable".into(),
+        ));
+    }
+    let parsed_origin =
+        Url::parse(origin).map_err(|_| (ERR_PASSKEY_FAILED, "Invalid passkey origin".into()))?;
+    let rp_id = match options.pointer(rp_field) {
+        Some(value) => value.as_str(),
+        None => parsed_origin.host_str(),
+    }
+    .ok_or_else(|| (ERR_PASSKEY_FAILED, "Invalid relying party".into()))?;
+    let rp_id = mykeepass_passkey::validate_rp_id_for_origin(origin, rp_id).map_err(|_| {
+        (
+            ERR_PASSKEY_FAILED,
+            "Invalid passkey origin or relying party".into(),
+        )
+    })?;
+    Ok((options, parsed_origin.origin().ascii_serialization(), rp_id))
 }
 
 fn collect_matching_passkeys(

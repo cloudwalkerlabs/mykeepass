@@ -283,7 +283,7 @@ fn reserve_socket_path(path: &Path) -> Result<std::fs::File, BrowserError> {
         Ok(metadata) if metadata.file_type().is_socket() => {
             std::fs::remove_file(path).map_err(|error| {
                 BrowserError::Ipc(format!("cannot remove stale browser socket: {error}"))
-            })?
+            })?;
         }
         Ok(_) => {
             return Err(BrowserError::Ipc(

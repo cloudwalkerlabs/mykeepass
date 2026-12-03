@@ -15,8 +15,6 @@ use crate::crypto::{PasskeyAlgorithm, PasskeyKeyPair};
 
 /// Authenticator data flag: User Present (UP).
 const FLAG_UP: u8 = 0x01;
-/// Authenticator data flag: User Verified (UV).
-const FLAG_UV: u8 = 0x04;
 /// Authenticator data flag: Backup Eligible (BE).
 const FLAG_BE: u8 = 0x08;
 /// Authenticator data flag: Backup State (BS).
@@ -114,51 +112,71 @@ pub struct AssertionResponse {
 ///
 /// Rules:
 /// - `origin` must be `https://...` or loopback `http://localhost` / `http://127.0.0.1` / `http://[::1]`.
-/// - `rp_id` must be non-empty, lowercase ASCII, and either equal to the origin host or
-///   a proper domain suffix of it (separated by `.`, never matching an unrelated prefix like
-///   `evilgithub.com`).
+/// - Domain IDs are canonicalized to ASCII and must be registrable. A parent RP ID
+///   must match a full suffix of the origin host. Loopback addresses require an exact match.
 ///
 /// # Errors
 ///
 /// Returns [`PasskeyError::InvalidOrigin`] or [`PasskeyError::RpIdMismatch`] on failure.
 pub fn validate_rp_id_for_origin(origin: &str, rp_id: &str) -> Result<String, PasskeyError> {
-    let parsed = Url::parse(origin)
-        .map_err(|e| PasskeyError::InvalidOrigin(format!("invalid origin '{origin}': {e}")))?;
-    let host = parsed
-        .host_str()
-        .ok_or_else(|| PasskeyError::InvalidOrigin(format!("origin missing host: '{origin}'")))?
-        .to_ascii_lowercase();
-
-    let scheme = parsed.scheme();
-    let is_loopback = matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]");
-    if scheme != "https" && !(scheme == "http" && is_loopback) {
-        return Err(PasskeyError::InvalidOrigin(format!(
-            "origin scheme '{scheme}' is not allowed for WebAuthn"
-        )));
-    }
-
-    let normalized_rp = rp_id.trim().to_ascii_lowercase();
-    if normalized_rp.is_empty() {
-        return Err(PasskeyError::RpIdMismatch {
-            rp_id: normalized_rp,
-            origin: origin.to_owned(),
-        });
-    }
-
-    if host == normalized_rp {
-        return Ok(normalized_rp);
-    }
-
-    // Domain suffix match: host must end with ".<rp_id>" and rp_id must not be a single bare label
-    // (unless it matched host exactly above, e.g., localhost).
-    if normalized_rp.contains('.') && host.ends_with(&format!(".{normalized_rp}")) {
-        return Ok(normalized_rp);
+    let parsed = parse_origin(origin)?;
+    let host = parsed.host().ok_or_else(invalid_origin)?;
+    let normalized = normalize_rp_id(rp_id);
+    if let Some(normalized) = normalized {
+        let allowed = match host {
+            url::Host::Domain(domain) if domain != "localhost" => {
+                psl::domain_str(&normalized).is_some()
+                    && (domain == normalized
+                        || domain
+                            .strip_suffix(&normalized)
+                            .is_some_and(|prefix| prefix.ends_with('.')))
+            }
+            _ => parsed.host_str() == Some(normalized.as_str()),
+        };
+        if allowed {
+            return Ok(normalized);
+        }
     }
 
     Err(PasskeyError::RpIdMismatch {
-        rp_id: normalized_rp,
+        rp_id: rp_id.to_owned(),
         origin: origin.to_owned(),
     })
+}
+
+fn invalid_origin() -> PasskeyError {
+    PasskeyError::InvalidOrigin(
+        "expected a secure origin without URL credentials, path or query".into(),
+    )
+}
+
+fn parse_origin(origin: &str) -> Result<Url, PasskeyError> {
+    let parsed = Url::parse(origin).map_err(|_| invalid_origin())?;
+    let loopback = matches!(parsed.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    if (parsed.scheme() == "https" || (parsed.scheme() == "http" && loopback))
+        && parsed.host().is_some()
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && parsed.path() == "/"
+        && parsed.query().is_none()
+        && parsed.fragment().is_none()
+    {
+        Ok(parsed)
+    } else {
+        Err(invalid_origin())
+    }
+}
+
+fn normalize_rp_id(rp_id: &str) -> Option<String> {
+    if rp_id.is_empty()
+        || rp_id.ends_with('.')
+        || rp_id.bytes().any(|b| {
+            matches!(b, b'/' | b'\\' | b'@' | b'?' | b'#' | b'%') || b.is_ascii_whitespace()
+        })
+    {
+        return None;
+    }
+    url::Host::parse(rp_id).ok().map(|host| host.to_string())
 }
 
 /// Returns `true` if `record` matches the requested `rp_id` and optional `allow_credential_ids`.
@@ -168,7 +186,10 @@ pub fn matches_passkey(
     rp_id: &str,
     allow_credential_ids: &[Vec<u8>],
 ) -> bool {
-    if !record.relying_party.eq_ignore_ascii_case(rp_id.trim()) {
+    let Some(rp_id) = normalize_rp_id(rp_id) else {
+        return false;
+    };
+    if normalize_rp_id(&record.relying_party).as_deref() != Some(rp_id.as_str()) {
         return false;
     }
     if allow_credential_ids.is_empty() {
@@ -201,7 +222,7 @@ pub fn create_passkey(
     let spki_der = keypair.public_key_spki_der()?;
 
     let backup_eligible = true;
-    let flags = FLAG_UP | FLAG_UV | FLAG_BE | FLAG_BS | FLAG_AT;
+    let flags = FLAG_UP | FLAG_BE | FLAG_BS | FLAG_AT;
     let auth_data = build_registration_auth_data(&rp_id, flags, &credential_id, &cose_pub)?;
 
     // Build attestationObject = { "fmt": "none", "attStmt": {}, "authData": bstr(auth_data) }
@@ -223,10 +244,11 @@ pub fn create_passkey(
     ciborium::into_writer(&att_obj_value, &mut att_obj_cbor)
         .map_err(|e| PasskeyError::Cbor(format!("failed to encode attestationObject: {e}")))?;
 
+    let canonical_origin = parse_origin(&req.origin)?.origin().ascii_serialization();
     let client_data = CollectedClientData {
         kind: "webauthn.create",
         challenge: &req.challenge_b64url,
-        origin: &req.origin,
+        origin: &canonical_origin,
         cross_origin: req.cross_origin,
     };
     let client_data_json = serde_json::to_vec(&client_data)
@@ -265,7 +287,7 @@ pub fn sign_assertion(
     req: &AssertionRequest,
 ) -> Result<AssertionResponse, PasskeyError> {
     let rp_id = validate_rp_id_for_origin(&req.origin, &req.rp_id)?;
-    if !record.relying_party.eq_ignore_ascii_case(&rp_id) {
+    if normalize_rp_id(&record.relying_party).as_deref() != Some(rp_id.as_str()) {
         return Err(PasskeyError::RpIdMismatch {
             rp_id,
             origin: req.origin.clone(),
@@ -274,7 +296,7 @@ pub fn sign_assertion(
 
     let keypair = PasskeyKeyPair::from_pkcs8_pem(&record.private_key_pem)?;
 
-    let mut flags = FLAG_UP | FLAG_UV;
+    let mut flags = FLAG_UP;
     if record.backup_eligible {
         flags |= FLAG_BE | FLAG_BS;
     }
@@ -284,10 +306,11 @@ pub fn sign_assertion(
     auth_data.push(flags);
     auth_data.extend_from_slice(&0u32.to_be_bytes());
 
+    let canonical_origin = parse_origin(&req.origin)?.origin().ascii_serialization();
     let client_data = CollectedClientData {
         kind: "webauthn.get",
         challenge: &req.challenge_b64url,
-        origin: &req.origin,
+        origin: &canonical_origin,
         cross_origin: req.cross_origin,
     };
     let client_data_json = serde_json::to_vec(&client_data)
