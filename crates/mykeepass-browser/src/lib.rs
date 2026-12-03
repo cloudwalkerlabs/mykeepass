@@ -1,10 +1,38 @@
-//! `keepassxc-browser` `NaCl` `crypto_box` protocol server and local IPC bridge.
+//! `keepassxc-browser` `NaCl` `crypto_box` protocol server, local IPC bridge, and
+//! Native Messaging manifest installer.
 //!
 //! Part of the Desktop Shell tier.
+
+pub mod approval;
+pub mod associations;
+pub mod crypto;
+pub mod ipc;
+pub mod manifest;
+pub mod protocol;
 
 use mykeepass_core::APP_ID;
 use mykeepass_passkey::KPEX_PASSKEY_PREFIX;
 use thiserror::Error;
+
+pub use crate::approval::{
+    ApprovalDecision, ApprovalGate, ApprovalRequest, AutoApproveGate, AutoDenyGate,
+    ChannelApprovalGate, PasskeyCandidate, PendingApprovalEnvelope,
+};
+pub use crate::associations::{
+    BrowserAssociation, compute_database_hash, load_associations, remove_association,
+    upsert_association, verify_association,
+};
+pub use crate::crypto::{BrowserClientCrypto, BrowserSession, increment_nonce};
+pub use crate::ipc::{
+    BrowserIpcServer, MAX_FRAME_BYTES, default_socket_path, read_ipc_frame, write_ipc_frame,
+};
+pub use crate::manifest::{
+    BrowserKind, BrowserManifestStatus, ManifestInstaller, ManifestState, build_manifest_json,
+};
+pub use crate::protocol::{
+    BrowserGroupNode, BrowserLoginEntry, BrowserProtocolHandler, BrowserVaultPort,
+    PROTOCOL_VERSION, SetLoginRequest, VaultWorkerBrowserPort,
+};
 
 /// Native messaging host identifier expected by the `keepassxc-browser` extension.
 pub const NATIVE_MESSAGING_HOST_NAME: &str = "org.keepassxc.keepassxc_browser";
@@ -12,12 +40,27 @@ pub const NATIVE_MESSAGING_HOST_NAME: &str = "org.keepassxc.keepassxc_browser";
 /// Root group `CustomData` key storing browser pairing associations.
 pub const BROWSER_SETTINGS_CUSTOM_DATA_KEY: &str = "KeePassXC-Browser Settings";
 
-/// Errors produced by the browser integration IPC server or `NaCl` protocol handler.
+/// Errors produced by the browser integration IPC server, `NaCl` protocol handler, or manifest installer.
 #[derive(Debug, Error)]
 pub enum BrowserError {
     /// No unlocked vault is currently available to serve a browser request.
     #[error("vault is locked")]
     VaultLocked,
+    /// `change-public-keys` has not been completed for this connection.
+    #[error("browser session key exchange not established")]
+    SessionNotEstablished,
+    /// Cryptographic encryption, decryption, or key decoding error.
+    #[error("browser crypto error: {0}")]
+    Crypto(String),
+    /// Protocol framing or JSON serialization error.
+    #[error("browser protocol error: {0}")]
+    Protocol(String),
+    /// Local IPC transport error.
+    #[error("browser IPC error: {0}")]
+    Ipc(String),
+    /// Native Messaging manifest installation/restoration error.
+    #[error("native messaging manifest error: {0}")]
+    Manifest(String),
 }
 
 /// Returns static metadata identifying this browser protocol host.
@@ -28,7 +71,89 @@ pub const fn host_identity() -> (&'static str, &'static str, &'static str) {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use base64::Engine as _;
+    use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+    use interprocess::local_socket::GenericFilePath;
+    use interprocess::local_socket::ToFsName as _;
+    use interprocess::local_socket::tokio::prelude::*;
+    use mykeepass_core::{MasterCredentials, VaultService, VaultWorker};
+    use mykeepass_kdbx::{
+        DatabaseConfig, Entry, FIELD_PASSWORD, FIELD_TITLE, FIELD_URL, FIELD_USERNAME,
+    };
+    use mykeepass_passkey::{COSE_ALG_ES256, PasskeyRecord, verify_assertion};
+    use rand::RngCore as _;
+    use secrecy::SecretString;
+    use serde_json::{Value, json};
+
     use super::*;
+
+    fn temp_test_dir(prefix: &str) -> PathBuf {
+        let mut suffix = [0u8; 6];
+        rand::rngs::OsRng.fill_bytes(&mut suffix);
+        let dir = std::env::temp_dir().join(format!(
+            "mkp-{prefix}-{:02x}{:02x}{:02x}{:02x}",
+            suffix[0], suffix[1], suffix[2], suffix[3]
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    }
+
+    fn make_unlocked_worker(dir: &std::path::Path) -> Arc<VaultWorker> {
+        let mut svc = VaultService::new();
+        let creds = MasterCredentials::from_password("browser-test-pass");
+        svc.create_with_config(
+            "Browser Test Vault",
+            DatabaseConfig::fast_test_v4_1(),
+            creds,
+        );
+        let root_uuid = svc.database().map_or_default(|d| d.root.uuid);
+        let mut entry = Entry::new();
+        entry.set_plain_field(FIELD_TITLE, "Example Login");
+        entry.set_plain_field(FIELD_USERNAME, "alice@example.com");
+        entry.set_protected_field(FIELD_PASSWORD, SecretString::from("s3cr3t-pw"));
+        entry.set_plain_field(FIELD_URL, "https://example.com/login");
+        let _ = svc.add_entry(root_uuid, entry);
+        let _ = svc.save_as(dir.join("vault.kdbx"));
+        Arc::new(VaultWorker::new(Arc::new(tokio::sync::Mutex::new(svc))))
+    }
+
+    async fn send_encrypted(
+        handler: &BrowserProtocolHandler,
+        session: &mut BrowserSession,
+        client: &BrowserClientCrypto,
+        action: &str,
+        payload: &Value,
+    ) -> Result<Value, BrowserError> {
+        let nonce = BrowserClientCrypto::random_nonce();
+        let pt =
+            serde_json::to_string(payload).map_err(|e| BrowserError::Protocol(e.to_string()))?;
+        let ct = client.encrypt(&pt, &nonce)?;
+        let req = json!({
+            "action": action,
+            "message": ct,
+            "nonce": STANDARD.encode(nonce),
+            "clientID": "test-client-01"
+        });
+        let raw_req =
+            serde_json::to_string(&req).map_err(|e| BrowserError::Protocol(e.to_string()))?;
+        let resp = handler.handle_frame(session, &raw_req).await;
+        if let Some(err) = resp.get("error").and_then(Value::as_str) {
+            return Err(BrowserError::Protocol(err.to_owned()));
+        }
+        let resp_msg = resp
+            .get("message")
+            .and_then(Value::as_str)
+            .ok_or_else(|| BrowserError::Protocol("missing encrypted message".into()))?;
+        let resp_nonce = resp
+            .get("nonce")
+            .and_then(Value::as_str)
+            .ok_or_else(|| BrowserError::Protocol("missing response nonce".into()))?;
+        let decrypted = client.decrypt(resp_msg, resp_nonce)?;
+        serde_json::from_str(&decrypted).map_err(|e| BrowserError::Protocol(e.to_string()))
+    }
 
     #[test]
     fn host_name_matches_keepassxc_browser() {
@@ -36,5 +161,377 @@ mod tests {
         assert_eq!(app_id, "dev.fanchao.MyKeePass");
         assert_eq!(host_name, "org.keepassxc.keepassxc_browser");
         assert_eq!(passkey_prefix, "KPEX_PASSKEY_");
+    }
+
+    #[allow(clippy::too_many_lines)]
+    #[tokio::test]
+    async fn full_nacl_handshake_logins_groups_passkeys_and_lock() -> Result<(), BrowserError> {
+        let dir = temp_test_dir("proto");
+        let worker = make_unlocked_worker(&dir);
+        let vault_port = Arc::new(VaultWorkerBrowserPort::new(Arc::clone(&worker)));
+        let handler = BrowserProtocolHandler::new(vault_port, Arc::new(AutoApproveGate));
+        let mut session = BrowserSession::new();
+        let mut client = BrowserClientCrypto::new();
+
+        // 1. change-public-keys
+        let init_nonce = BrowserClientCrypto::random_nonce();
+        let handshake_req = json!({
+            "action": "change-public-keys",
+            "publicKey": client.public_key_b64(),
+            "nonce": STANDARD.encode(init_nonce),
+            "clientID": "test-client-01"
+        });
+        let handshake_resp = handler
+            .handle_frame(&mut session, &handshake_req.to_string())
+            .await;
+        assert_eq!(handshake_resp["success"], "true");
+        let server_pk = handshake_resp["publicKey"]
+            .as_str()
+            .ok_or_else(|| BrowserError::Protocol("missing server pk".into()))?;
+        client.set_server_public_key(server_pk)?;
+
+        // 2. get-databasehash
+        let hash_resp = send_encrypted(
+            &handler,
+            &mut session,
+            &client,
+            "get-databasehash",
+            &json!({"action": "get-databasehash"}),
+        )
+        .await?;
+        assert_eq!(hash_resp["success"], "true");
+        let db_hash = hash_resp["hash"].as_str().unwrap_or_default().to_owned();
+        assert_eq!(db_hash.len(), 64);
+
+        // 3. associate
+        let id_key = STANDARD.encode([0x42u8; 32]);
+        let assoc_resp = send_encrypted(
+            &handler,
+            &mut session,
+            &client,
+            "associate",
+            &json!({
+                "action": "associate",
+                "key": client.public_key_b64(),
+                "idKey": id_key
+            }),
+        )
+        .await?;
+        assert_eq!(assoc_resp["success"], "true");
+        let assoc_id = assoc_resp["id"].as_str().unwrap_or_default().to_owned();
+        assert_ne!(assoc_id, "");
+
+        // 4. test-associate
+        let test_assoc = send_encrypted(
+            &handler,
+            &mut session,
+            &client,
+            "test-associate",
+            &json!({
+                "action": "test-associate",
+                "id": assoc_id,
+                "key": id_key
+            }),
+        )
+        .await?;
+        assert_eq!(test_assoc["success"], "true");
+
+        // 5. get-logins
+        let logins = send_encrypted(
+            &handler,
+            &mut session,
+            &client,
+            "get-logins",
+            &json!({
+                "action": "get-logins",
+                "url": "https://sub.example.com/auth",
+                "keys": [{"id": assoc_id, "key": id_key}]
+            }),
+        )
+        .await?;
+        assert_eq!(logins["count"], 1);
+        assert_eq!(logins["entries"][0]["login"], "alice@example.com");
+        assert_eq!(logins["entries"][0]["password"], "s3cr3t-pw");
+
+        // 6. set-login + verify it can be queried back
+        let saved = send_encrypted(
+            &handler,
+            &mut session,
+            &client,
+            "set-login",
+            &json!({
+                "action": "set-login",
+                "url": "https://newsite.org/login",
+                "login": "bob",
+                "password": "bob-password-123"
+            }),
+        )
+        .await?;
+        assert_eq!(saved["success"], "true");
+
+        let new_logins = send_encrypted(
+            &handler,
+            &mut session,
+            &client,
+            "get-logins",
+            &json!({
+                "action": "get-logins",
+                "url": "https://newsite.org",
+                "keys": [{"id": assoc_id, "key": id_key}]
+            }),
+        )
+        .await?;
+        assert_eq!(new_logins["count"], 1);
+        assert_eq!(new_logins["entries"][0]["login"], "bob");
+
+        // 7. generate-password
+        let gen_pw = send_encrypted(
+            &handler,
+            &mut session,
+            &client,
+            "generate-password",
+            &json!({"action": "generate-password"}),
+        )
+        .await?;
+        assert_eq!(gen_pw["success"], "true");
+        assert_ne!(
+            gen_pw["entries"][0]["password"]
+                .as_str()
+                .unwrap_or_default(),
+            ""
+        );
+
+        // 8. create-new-group & get-database-groups
+        let grp = send_encrypted(
+            &handler,
+            &mut session,
+            &client,
+            "create-new-group",
+            &json!({"action": "create-new-group", "groupName": "Browser Imports"}),
+        )
+        .await?;
+        assert_eq!(grp["name"], "Browser Imports");
+        let groups = send_encrypted(
+            &handler,
+            &mut session,
+            &client,
+            "get-database-groups",
+            &json!({"action": "get-database-groups"}),
+        )
+        .await?;
+        assert_eq!(groups["success"], "true");
+
+        // 9. passkeys-register & passkeys-get
+        let reg = send_encrypted(
+            &handler,
+            &mut session,
+            &client,
+            "passkeys-register",
+            &json!({
+                "action": "passkeys-register",
+                "origin": "https://github.com",
+                "publicKey": {
+                    "rp": {"id": "github.com", "name": "GitHub"},
+                    "user": {
+                        "id": URL_SAFE_NO_PAD.encode(b"octocat-handle"),
+                        "name": "octocat",
+                        "displayName": "Octocat"
+                    },
+                    "challenge": URL_SAFE_NO_PAD.encode(b"reg-challenge-1"),
+                    "pubKeyCredParams": [{"type": "public-key", "alg": COSE_ALG_ES256}]
+                }
+            }),
+        )
+        .await?;
+        assert_eq!(reg["success"], "true");
+        let cred_id = reg["response"]["id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        assert_ne!(cred_id, "");
+
+        let assert_resp = send_encrypted(
+            &handler,
+            &mut session,
+            &client,
+            "passkeys-get",
+            &json!({
+                "action": "passkeys-get",
+                "origin": "https://github.com",
+                "publicKey": {
+                    "rpId": "github.com",
+                    "challenge": URL_SAFE_NO_PAD.encode(b"assert-challenge-2"),
+                    "allowCredentials": [{"type": "public-key", "id": cred_id}]
+                }
+            }),
+        )
+        .await?;
+        assert_eq!(assert_resp["success"], "true");
+
+        // Verify the WebAuthn signature cryptographically against the stored entry!
+        let stored_passkeys = worker
+            .run(|svc| {
+                let db = svc.database()?;
+                let mut found = Vec::new();
+                for entry in &db.root.entries {
+                    if entry.has_passkey()
+                        && let Ok(rec) = PasskeyRecord::from_attributes(|k| {
+                            entry.get_field(k).map(mykeepass_kdbx::EntryValue::expose)
+                        })
+                    {
+                        found.push(rec);
+                    }
+                }
+                Ok(found)
+            })
+            .await
+            .map_err(|e| BrowserError::Protocol(e.to_string()))?;
+        assert_eq!(stored_passkeys.len(), 1);
+        let parsed_assertion = mykeepass_passkey::AssertionResponse {
+            credential_id_b64url: assert_resp["response"]["id"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            client_data_json_b64url: assert_resp["response"]["response"]["clientDataJSON"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            authenticator_data_b64url: assert_resp["response"]["response"]["authenticatorData"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            signature_b64url: assert_resp["response"]["response"]["signature"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            user_handle_b64url: assert_resp["response"]["response"]["userHandle"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+        };
+        verify_assertion(&stored_passkeys[0], &parsed_assertion)
+            .map_err(|e| BrowserError::Protocol(e.to_string()))?;
+
+        // 10. lock-database -> subsequent calls must fail with locked error
+        let lock_resp = handler
+            .handle_frame(
+                &mut session,
+                &json!({"action": "lock-database"}).to_string(),
+            )
+            .await;
+        assert_eq!(lock_resp["success"], "true");
+        let after_lock = send_encrypted(
+            &handler,
+            &mut session,
+            &client,
+            "get-databasehash",
+            &json!({"action": "get-databasehash"}),
+        )
+        .await;
+        assert!(after_lock.is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ipc_server_round_trip_on_isolated_socket() -> Result<(), BrowserError> {
+        let dir = temp_test_dir("ipc");
+        let socket_path = dir.join("b.sock");
+        let worker = make_unlocked_worker(&dir);
+        let vault_port = Arc::new(VaultWorkerBrowserPort::new(worker));
+        let handler = Arc::new(BrowserProtocolHandler::new(
+            vault_port,
+            Arc::new(AutoApproveGate),
+        ));
+
+        let server = BrowserIpcServer::bind(socket_path.clone(), handler)?;
+
+        let name = socket_path
+            .as_os_str()
+            .to_fs_name::<GenericFilePath>()
+            .map_err(|e| BrowserError::Ipc(e.to_string()))?;
+        let stream = interprocess::local_socket::tokio::Stream::connect(name)
+            .await
+            .map_err(|e| BrowserError::Ipc(e.to_string()))?;
+        let mut reader = &stream;
+        let mut writer = &stream;
+
+        let client = BrowserClientCrypto::new();
+        let req = json!({
+            "action": "change-public-keys",
+            "publicKey": client.public_key_b64(),
+            "nonce": STANDARD.encode(BrowserClientCrypto::random_nonce()),
+            "clientID": "ipc-client"
+        });
+        write_ipc_frame(&mut writer, &req.to_string()).await?;
+        let resp_raw = read_ipc_frame(&mut reader)
+            .await?
+            .ok_or_else(|| BrowserError::Ipc("unexpected EOF".into()))?;
+        let resp: Value =
+            serde_json::from_str(&resp_raw).map_err(|e| BrowserError::Protocol(e.to_string()))?;
+        assert_eq!(resp["success"], "true");
+        assert!(resp["publicKey"].as_str().is_some());
+
+        server.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn manifest_installer_detects_keepassxc_and_restores_backup() -> Result<(), BrowserError> {
+        let dir = temp_test_dir("manifest");
+        let home = dir.join("home");
+        let config = dir.join("config");
+        let proxy_bin = PathBuf::from("/usr/bin/mykeepass-proxy");
+        let installer = ManifestInstaller::with_dirs(home, config, proxy_bin);
+
+        // Initially not installed
+        let initial = installer.inspect(BrowserKind::Firefox);
+        assert_eq!(initial.state, ManifestState::NotInstalled);
+
+        // Seed a fake KeePassXC manifest in the isolated temp dir
+        if let Some(parent) = initial.manifest_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let kpxc_manifest = json!({
+            "name": NATIVE_MESSAGING_HOST_NAME,
+            "path": "/usr/bin/keepassxc-proxy",
+            "type": "stdio",
+            "allowed_extensions": ["keepassxc-browser@keepassxc.org"]
+        });
+        let _ = std::fs::write(&initial.manifest_path, kpxc_manifest.to_string());
+
+        // Inspect detects KeePassXC coexistence
+        let detected = installer.inspect(BrowserKind::Firefox);
+        assert!(matches!(
+            detected.state,
+            ManifestState::InstalledOther {
+                is_keepassxc: true,
+                ..
+            }
+        ));
+
+        // Install backs up KeePassXC and writes MyKeePass
+        let after_install = installer.install(BrowserKind::Firefox)?;
+        assert_eq!(
+            after_install.state,
+            ManifestState::InstalledMyKeePass { has_backup: true }
+        );
+        assert!(installer.backup_path(BrowserKind::Firefox).exists());
+
+        // Uninstall restores the backed-up KeePassXC manifest
+        let restored = installer.uninstall_or_restore(BrowserKind::Firefox)?;
+        assert!(matches!(
+            restored.state,
+            ManifestState::InstalledOther {
+                is_keepassxc: true,
+                ..
+            }
+        ));
+        assert!(!installer.backup_path(BrowserKind::Firefox).exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

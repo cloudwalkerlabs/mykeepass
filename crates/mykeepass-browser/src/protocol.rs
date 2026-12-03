@@ -1,0 +1,1212 @@
+//! `keepassxc-browser` protocol v1 handler and vault port abstraction.
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use mykeepass_core::{PasswordConfig, VaultWorker, generate_password};
+use mykeepass_kdbx::{
+    Entry, EntryValue, FIELD_PASSWORD, FIELD_TITLE, FIELD_URL, FIELD_USERNAME, Group,
+};
+use mykeepass_passkey::{
+    AssertionRequest, PasskeyRecord, RegistrationRequest, create_passkey, matches_passkey,
+    sign_assertion,
+};
+use secrecy::{ExposeSecret as _, SecretString};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use url::Url;
+use uuid::Uuid;
+
+use crate::BrowserError;
+use crate::approval::{ApprovalDecision, ApprovalGate, ApprovalRequest, PasskeyCandidate};
+use crate::associations::{
+    BrowserAssociation, compute_database_hash, load_associations, upsert_association,
+    verify_association,
+};
+use crate::crypto::{BrowserSession, decode_nonce, encode_nonce, increment_nonce};
+
+/// Protocol version advertised to `keepassxc-browser` (matches KeePassXC 2.7.9+ passkey support).
+pub const PROTOCOL_VERSION: &str = "2.7.9";
+
+/// KeePassXC-Browser error codes.
+pub const ERR_DATABASE_NOT_OPENED: u32 = 1;
+/// Database hash unavailable.
+pub const ERR_DATABASE_HASH_NOT_RECEIVED: u32 = 2;
+/// Client public key not received.
+pub const ERR_CLIENT_PUBLIC_KEY_NOT_RECEIVED: u32 = 3;
+/// Cannot decrypt message.
+pub const ERR_CANNOT_DECRYPT_MESSAGE: u32 = 4;
+/// Action failed or denied by user.
+pub const ERR_ACTION_DENIED_OR_FAILED: u32 = 5;
+/// Empty or invalid message.
+pub const ERR_EMPTY_MESSAGE: u32 = 6;
+/// Incorrect action.
+pub const ERR_INCORRECT_ACTION: u32 = 7;
+/// Client is not associated / invalid association.
+pub const ERR_ASSOCIATION_FAILED: u32 = 8;
+/// No matching logins found.
+pub const ERR_NO_LOGINS_FOUND: u32 = 15;
+/// Passkey operation error.
+pub const ERR_PASSKEY_FAILED: u32 = 17;
+
+/// Credential entry returned by `get-logins`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserLoginEntry {
+    /// Entry UUID as 32-char lowercase hex (KeePassXC format).
+    pub uuid: String,
+    /// Entry title (`name`).
+    pub name: String,
+    /// Username (`login`).
+    pub login: String,
+    /// Password (serialized only inside encrypted NaCl responses).
+    pub password: String,
+    /// Entry group name.
+    pub group: String,
+    /// Extra custom string fields (`stringFields`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub string_fields: Vec<serde_json::Map<String, Value>>,
+}
+
+/// Request to save or update a login via `set-login`.
+#[derive(Debug, Clone)]
+pub struct SetLoginRequest {
+    /// Target website URL.
+    pub url: String,
+    /// Login username.
+    pub username: String,
+    /// Login password (secret).
+    pub password: SecretString,
+    /// Optional existing entry UUID to update.
+    pub entry_uuid: Option<Uuid>,
+    /// Optional target group name.
+    pub group_name: Option<String>,
+}
+
+/// Group tree node returned by `get-database-groups`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrowserGroupNode {
+    /// Group name.
+    pub name: String,
+    /// Group UUID as 32-char hex.
+    pub uuid: String,
+    /// Child groups.
+    pub children: Vec<Self>,
+}
+
+/// Vault operations required by [`BrowserProtocolHandler`].
+///
+/// Implemented by [`VaultWorkerBrowserPort`] for production vaults and injectable for tests.
+#[async_trait]
+pub trait BrowserVaultPort: Send + Sync {
+    /// Returns `true` if a vault is currently unlocked.
+    async fn is_unlocked(&self) -> bool;
+
+    /// Returns the KeePassXC-compatible database hash for the unlocked vault.
+    async fn database_hash(&self) -> Result<String, BrowserError>;
+
+    /// Lists all browser associations stored in root group `CustomData`.
+    async fn list_associations(&self) -> Result<Vec<BrowserAssociation>, BrowserError>;
+
+    /// Persists a new browser association into root group `CustomData` and saves the vault.
+    async fn save_association(&self, assoc: BrowserAssociation) -> Result<(), BrowserError>;
+
+    /// Finds matching login entries for `url` (excluding Recycle Bin).
+    async fn find_logins(&self, url: &str) -> Result<Vec<BrowserLoginEntry>, BrowserError>;
+
+    /// Creates or updates a login entry and saves the vault.
+    async fn save_login(&self, req: SetLoginRequest) -> Result<Uuid, BrowserError>;
+
+    /// Lists non-recycle-bin groups in the vault.
+    async fn list_groups(&self) -> Result<(String, Vec<BrowserGroupNode>), BrowserError>;
+
+    /// Creates a new group under the root group and saves the vault.
+    async fn create_group(&self, name: &str) -> Result<(String, Uuid), BrowserError>;
+
+    /// Locks the currently active vault.
+    async fn lock_database(&self) -> Result<(), BrowserError>;
+
+    /// Finds matching WebAuthn passkeys for `rp_id` and optional `allow_credential_ids`.
+    async fn find_passkeys(
+        &self,
+        rp_id: &str,
+        allow_credential_ids: &[Vec<u8>],
+    ) -> Result<Vec<(Uuid, String, PasskeyRecord)>, BrowserError>;
+
+    /// Stores a newly registered WebAuthn passkey in the vault and saves it.
+    async fn save_passkey(
+        &self,
+        record: PasskeyRecord,
+        title: String,
+        url: String,
+    ) -> Result<Uuid, BrowserError>;
+}
+
+/// Production [`BrowserVaultPort`] backed by an active [`VaultWorker`].
+pub struct VaultWorkerBrowserPort {
+    worker: Arc<VaultWorker>,
+    on_lock: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl VaultWorkerBrowserPort {
+    /// Wraps an authoritative [`VaultWorker`].
+    #[must_use]
+    pub fn new(worker: Arc<VaultWorker>) -> Self {
+        Self {
+            worker,
+            on_lock: None,
+        }
+    }
+
+    /// Attaches a callback invoked when the browser triggers `lock-database`.
+    #[must_use]
+    pub fn with_lock_callback(mut self, cb: Arc<dyn Fn() + Send + Sync>) -> Self {
+        self.on_lock = Some(cb);
+        self
+    }
+}
+
+#[async_trait]
+impl BrowserVaultPort for VaultWorkerBrowserPort {
+    async fn is_unlocked(&self) -> bool {
+        self.worker
+            .run(|svc| Ok(svc.is_unlocked()))
+            .await
+            .unwrap_or(false)
+    }
+
+    async fn database_hash(&self) -> Result<String, BrowserError> {
+        self.worker
+            .run(|svc| {
+                let db = svc.database()?;
+                Ok(compute_database_hash(db))
+            })
+            .await
+            .map_err(|_| BrowserError::VaultLocked)
+    }
+
+    async fn list_associations(&self) -> Result<Vec<BrowserAssociation>, BrowserError> {
+        self.worker
+            .run(|svc| {
+                let db = svc.database()?;
+                Ok(load_associations(&db.root.custom_data))
+            })
+            .await
+            .map_err(|_| BrowserError::VaultLocked)
+    }
+
+    async fn save_association(&self, assoc: BrowserAssociation) -> Result<(), BrowserError> {
+        self.worker
+            .run(move |svc| {
+                svc.update_root_custom_data(|custom_data| {
+                    upsert_association(custom_data, &assoc).map_err(|e| {
+                        mykeepass_core::VaultError::InvalidGroupOperation(e.to_string())
+                    })
+                })?;
+                svc.save()?;
+                Ok(())
+            })
+            .await
+            .map_err(|e| BrowserError::Protocol(format!("failed to save association: {e}")))
+    }
+
+    async fn find_logins(&self, url: &str) -> Result<Vec<BrowserLoginEntry>, BrowserError> {
+        let target_host = extract_match_host(url);
+        let url_owned = url.to_owned();
+        self.worker
+            .run(move |svc| {
+                let db = svc.database()?;
+                let recycle_uuid = db
+                    .meta
+                    .recycle_bin_enabled
+                    .then_some(db.meta.recycle_bin_uuid);
+                let mut results = Vec::new();
+                collect_matching_logins(
+                    &db.root,
+                    recycle_uuid,
+                    &url_owned,
+                    target_host.as_deref(),
+                    &mut results,
+                );
+                Ok(results)
+            })
+            .await
+            .map_err(|_| BrowserError::VaultLocked)
+    }
+
+    async fn save_login(&self, req: SetLoginRequest) -> Result<Uuid, BrowserError> {
+        self.worker
+            .run(move |svc| {
+                let uuid = if let Some(existing_uuid) = req.entry_uuid {
+                    svc.update_entry(existing_uuid, |entry| {
+                        entry.set_plain_field(FIELD_USERNAME, req.username.clone());
+                        entry.set_protected_field(FIELD_PASSWORD, req.password.clone());
+                        if !req.url.trim().is_empty() {
+                            entry.set_plain_field(FIELD_URL, req.url.clone());
+                        }
+                    })?;
+                    existing_uuid
+                } else {
+                    let db = svc.database()?;
+                    let target_group = req
+                        .group_name
+                        .as_deref()
+                        .and_then(|name| find_group_by_name(&db.root, name))
+                        .unwrap_or(db.root.uuid);
+
+                    let title = extract_match_host(&req.url).unwrap_or_else(|| req.url.clone());
+                    let mut entry = Entry::new();
+                    entry.set_plain_field(FIELD_TITLE, title);
+                    entry.set_plain_field(FIELD_USERNAME, req.username);
+                    entry.set_protected_field(FIELD_PASSWORD, req.password);
+                    entry.set_plain_field(FIELD_URL, req.url);
+                    svc.add_entry(target_group, entry)?
+                };
+                svc.save()?;
+                Ok(uuid)
+            })
+            .await
+            .map_err(|e| BrowserError::Protocol(format!("failed to save login: {e}")))
+    }
+
+    async fn list_groups(&self) -> Result<(String, Vec<BrowserGroupNode>), BrowserError> {
+        self.worker
+            .run(|svc| {
+                let db = svc.database()?;
+                let recycle_uuid = db
+                    .meta
+                    .recycle_bin_enabled
+                    .then_some(db.meta.recycle_bin_uuid);
+                let root_name = db.root.name.clone();
+                let children = build_group_nodes(&db.root, recycle_uuid);
+                Ok((root_name, children))
+            })
+            .await
+            .map_err(|_| BrowserError::VaultLocked)
+    }
+
+    async fn create_group(&self, name: &str) -> Result<(String, Uuid), BrowserError> {
+        let name_owned = name.trim().to_owned();
+        self.worker
+            .run(move |svc| {
+                let root_uuid = svc.database()?.root.uuid;
+                let uuid = svc.create_group(root_uuid, name_owned.clone())?;
+                svc.save()?;
+                Ok((name_owned, uuid))
+            })
+            .await
+            .map_err(|e| BrowserError::Protocol(format!("failed to create group: {e}")))
+    }
+
+    async fn lock_database(&self) -> Result<(), BrowserError> {
+        self.worker
+            .run(|svc| {
+                svc.lock();
+                Ok(())
+            })
+            .await
+            .map_err(|e| BrowserError::Protocol(format!("failed to lock database: {e}")))?;
+        if let Some(cb) = &self.on_lock {
+            cb();
+        }
+        Ok(())
+    }
+
+    async fn find_passkeys(
+        &self,
+        rp_id: &str,
+        allow_credential_ids: &[Vec<u8>],
+    ) -> Result<Vec<(Uuid, String, PasskeyRecord)>, BrowserError> {
+        let rp_owned = rp_id.to_owned();
+        let allow_owned = allow_credential_ids.to_vec();
+        self.worker
+            .run(move |svc| {
+                let db = svc.database()?;
+                let recycle_uuid = db
+                    .meta
+                    .recycle_bin_enabled
+                    .then_some(db.meta.recycle_bin_uuid);
+                let mut out = Vec::new();
+                collect_matching_passkeys(
+                    &db.root,
+                    recycle_uuid,
+                    &rp_owned,
+                    &allow_owned,
+                    &mut out,
+                );
+                Ok(out)
+            })
+            .await
+            .map_err(|_| BrowserError::VaultLocked)
+    }
+
+    async fn save_passkey(
+        &self,
+        record: PasskeyRecord,
+        title: String,
+        url: String,
+    ) -> Result<Uuid, BrowserError> {
+        self.worker
+            .run(move |svc| {
+                let root_uuid = svc.database()?.root.uuid;
+                let attrs = record.to_attributes();
+                let mut entry = Entry::new();
+                entry.set_plain_field(FIELD_TITLE, title);
+                entry.set_plain_field(FIELD_USERNAME, record.username.clone());
+                entry.set_plain_field(FIELD_URL, url);
+                for (k, v) in attrs.plain {
+                    entry.set_plain_field(k, v);
+                }
+                entry.set_protected_field(
+                    attrs.protected_private_key.0,
+                    SecretString::from(attrs.protected_private_key.1.to_string()),
+                );
+                let uuid = svc.add_entry(root_uuid, entry)?;
+                svc.save()?;
+                Ok(uuid)
+            })
+            .await
+            .map_err(|e| BrowserError::Protocol(format!("failed to save passkey: {e}")))
+    }
+}
+
+/// Stateful-per-connection `keepassxc-browser` protocol v1 dispatcher.
+pub struct BrowserProtocolHandler {
+    vault: Arc<dyn BrowserVaultPort>,
+    approval: Arc<dyn ApprovalGate>,
+}
+
+impl BrowserProtocolHandler {
+    /// Creates a new protocol handler wired to `vault` and `approval`.
+    #[must_use]
+    pub fn new(vault: Arc<dyn BrowserVaultPort>, approval: Arc<dyn ApprovalGate>) -> Self {
+        Self { vault, approval }
+    }
+
+    /// Processes a single incoming JSON frame from `keepassxc-browser` and returns the JSON response.
+    pub async fn handle_frame(&self, session: &mut BrowserSession, raw_json: &str) -> Value {
+        let Ok(envelope) = serde_json::from_str::<Value>(raw_json) else {
+            return error_response("", ERR_EMPTY_MESSAGE, "Invalid JSON payload");
+        };
+
+        let Some(action) = envelope.get("action").and_then(Value::as_str) else {
+            return error_response("", ERR_EMPTY_MESSAGE, "Missing action field");
+        };
+
+        match action {
+            "change-public-keys" => Self::handle_change_public_keys(session, &envelope),
+            "lock-database" => self.handle_lock_database().await,
+            "get-databasehash"
+            | "associate"
+            | "test-associate"
+            | "get-logins"
+            | "set-login"
+            | "generate-password"
+            | "get-database-groups"
+            | "create-new-group"
+            | "passkeys-register"
+            | "passkeys-get" => {
+                self.handle_encrypted_action(session, action, &envelope)
+                    .await
+            }
+            other => error_response(other, ERR_INCORRECT_ACTION, "Unsupported action"),
+        }
+    }
+
+    fn handle_change_public_keys(session: &mut BrowserSession, envelope: &Value) -> Value {
+        let Some(client_pk) = envelope.get("publicKey").and_then(Value::as_str) else {
+            return error_response(
+                "change-public-keys",
+                ERR_CLIENT_PUBLIC_KEY_NOT_RECEIVED,
+                "Missing client publicKey",
+            );
+        };
+        let Some(nonce_b64) = envelope.get("nonce").and_then(Value::as_str) else {
+            return error_response("change-public-keys", ERR_EMPTY_MESSAGE, "Missing nonce");
+        };
+        let client_id = envelope
+            .get("clientID")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown-client")
+            .to_owned();
+
+        let Ok(req_nonce) = decode_nonce(nonce_b64) else {
+            return error_response(
+                "change-public-keys",
+                ERR_CANNOT_DECRYPT_MESSAGE,
+                "Invalid nonce",
+            );
+        };
+        if let Err(err) = session.establish_client(client_pk, client_id) {
+            return error_response(
+                "change-public-keys",
+                ERR_CLIENT_PUBLIC_KEY_NOT_RECEIVED,
+                &err.to_string(),
+            );
+        }
+
+        let resp_nonce = increment_nonce(&req_nonce);
+        json!({
+            "action": "change-public-keys",
+            "version": PROTOCOL_VERSION,
+            "publicKey": session.server_public_key_b64(),
+            "nonce": encode_nonce(&resp_nonce),
+            "success": "true"
+        })
+    }
+
+    async fn handle_lock_database(&self) -> Value {
+        if !self.vault.is_unlocked().await {
+            return error_response(
+                "lock-database",
+                ERR_DATABASE_NOT_OPENED,
+                "Database is locked",
+            );
+        }
+        match self.vault.lock_database().await {
+            Ok(()) => json!({
+                "action": "lock-database",
+                "version": PROTOCOL_VERSION,
+                "success": "true"
+            }),
+            Err(e) => error_response("lock-database", ERR_ACTION_DENIED_OR_FAILED, &e.to_string()),
+        }
+    }
+
+    async fn handle_encrypted_action(
+        &self,
+        session: &BrowserSession,
+        action: &str,
+        envelope: &Value,
+    ) -> Value {
+        if !self.vault.is_unlocked().await {
+            return error_response(action, ERR_DATABASE_NOT_OPENED, "Database is locked");
+        }
+
+        let Some(ciphertext_b64) = envelope.get("message").and_then(Value::as_str) else {
+            return error_response(action, ERR_EMPTY_MESSAGE, "Missing encrypted message");
+        };
+        let Some(nonce_b64) = envelope.get("nonce").and_then(Value::as_str) else {
+            return error_response(action, ERR_EMPTY_MESSAGE, "Missing nonce");
+        };
+
+        let Ok((plaintext, req_nonce)) = session.decrypt_message(ciphertext_b64, nonce_b64) else {
+            return error_response(action, ERR_CANNOT_DECRYPT_MESSAGE, "Cannot decrypt message");
+        };
+        let Ok(payload) = serde_json::from_str::<Value>(&plaintext) else {
+            return error_response(
+                action,
+                ERR_EMPTY_MESSAGE,
+                "Decrypted payload is not valid JSON",
+            );
+        };
+
+        let inner_result = match action {
+            "get-databasehash" => self.cmd_get_databasehash().await,
+            "associate" => self.cmd_associate(session, &payload).await,
+            "test-associate" => self.cmd_test_associate(&payload).await,
+            "get-logins" => self.cmd_get_logins(&payload).await,
+            "set-login" => self.cmd_set_login(&payload).await,
+            "generate-password" => self.cmd_generate_password().await,
+            "get-database-groups" => self.cmd_get_database_groups().await,
+            "create-new-group" => self.cmd_create_new_group(&payload).await,
+            "passkeys-register" => self.cmd_passkeys_register(&payload).await,
+            "passkeys-get" => self.cmd_passkeys_get(&payload).await,
+            _ => Err((ERR_INCORRECT_ACTION, "Unsupported action".to_owned())),
+        };
+
+        match inner_result {
+            Ok(inner_json) => {
+                let resp_nonce = increment_nonce(&req_nonce);
+                let Ok(serialized) = serde_json::to_string(&inner_json) else {
+                    return error_response(
+                        action,
+                        ERR_ACTION_DENIED_OR_FAILED,
+                        "Failed to serialize response",
+                    );
+                };
+                match session.encrypt_message(&serialized, &resp_nonce) {
+                    Ok((encrypted_b64, nonce_out)) => json!({
+                        "action": action,
+                        "message": encrypted_b64,
+                        "nonce": nonce_out
+                    }),
+                    Err(e) => error_response(action, ERR_CANNOT_DECRYPT_MESSAGE, &e.to_string()),
+                }
+            }
+            Err((code, msg)) => error_response(action, code, &msg),
+        }
+    }
+
+    async fn cmd_get_databasehash(&self) -> Result<Value, (u32, String)> {
+        let hash = self
+            .vault
+            .database_hash()
+            .await
+            .map_err(|_| (ERR_DATABASE_HASH_NOT_RECEIVED, "Vault locked".to_owned()))?;
+        Ok(json!({
+            "action": "get-databasehash",
+            "hash": hash,
+            "version": PROTOCOL_VERSION,
+            "success": "true"
+        }))
+    }
+
+    async fn cmd_associate(
+        &self,
+        session: &BrowserSession,
+        payload: &Value,
+    ) -> Result<Value, (u32, String)> {
+        let id_key = payload
+            .get("idKey")
+            .and_then(Value::as_str)
+            .or_else(|| payload.get("key").and_then(Value::as_str))
+            .ok_or_else(|| (ERR_EMPTY_MESSAGE, "Missing idKey".to_owned()))?;
+        let client_id = session.client_id().unwrap_or("browser").to_owned();
+        let suggested_name = format!("Browser-{}", &client_id[..client_id.len().min(8)]);
+
+        let decision = self
+            .approval
+            .request_approval(ApprovalRequest::Associate {
+                client_id,
+                suggested_name: suggested_name.clone(),
+            })
+            .await;
+
+        let assoc_name = match decision {
+            ApprovalDecision::Approved { association_name } => association_name
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(suggested_name),
+            ApprovalDecision::ApprovedPasskey { .. } | ApprovalDecision::Denied => {
+                return Err((
+                    ERR_ACTION_DENIED_OR_FAILED,
+                    "Association rejected by user".to_owned(),
+                ));
+            }
+        };
+
+        let assoc = BrowserAssociation {
+            id: assoc_name.clone(),
+            key: id_key.to_owned(),
+        };
+        self.vault
+            .save_association(assoc)
+            .await
+            .map_err(|e| (ERR_ACTION_DENIED_OR_FAILED, e.to_string()))?;
+        let hash = self
+            .vault
+            .database_hash()
+            .await
+            .map_err(|e| (ERR_DATABASE_HASH_NOT_RECEIVED, e.to_string()))?;
+
+        Ok(json!({
+            "action": "associate",
+            "hash": hash,
+            "id": assoc_name,
+            "version": PROTOCOL_VERSION,
+            "success": "true"
+        }))
+    }
+
+    async fn cmd_test_associate(&self, payload: &Value) -> Result<Value, (u32, String)> {
+        let id = payload
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| (ERR_ASSOCIATION_FAILED, "Missing association id".to_owned()))?;
+        let key = payload
+            .get("key")
+            .and_then(Value::as_str)
+            .ok_or_else(|| (ERR_ASSOCIATION_FAILED, "Missing association key".to_owned()))?;
+
+        let associations = self
+            .vault
+            .list_associations()
+            .await
+            .map_err(|e| (ERR_DATABASE_NOT_OPENED, e.to_string()))?;
+        if !verify_association(&associations, id, key) {
+            return Err((ERR_ASSOCIATION_FAILED, "Association not found".to_owned()));
+        }
+
+        let hash = self
+            .vault
+            .database_hash()
+            .await
+            .map_err(|e| (ERR_DATABASE_HASH_NOT_RECEIVED, e.to_string()))?;
+        Ok(json!({
+            "action": "test-associate",
+            "hash": hash,
+            "id": id,
+            "version": PROTOCOL_VERSION,
+            "success": "true"
+        }))
+    }
+
+    async fn cmd_get_logins(&self, payload: &Value) -> Result<Value, (u32, String)> {
+        self.verify_payload_keys(payload).await?;
+
+        let url = payload
+            .get("url")
+            .and_then(Value::as_str)
+            .ok_or_else(|| (ERR_EMPTY_MESSAGE, "Missing url".to_owned()))?;
+        let entries = self
+            .vault
+            .find_logins(url)
+            .await
+            .map_err(|e| (ERR_DATABASE_NOT_OPENED, e.to_string()))?;
+
+        if entries.is_empty() {
+            return Err((ERR_NO_LOGINS_FOUND, "No logins found".to_owned()));
+        }
+
+        let decision = self
+            .approval
+            .request_approval(ApprovalRequest::GetLogins {
+                url: url.to_owned(),
+                match_count: entries.len(),
+            })
+            .await;
+        if !matches!(decision, ApprovalDecision::Approved { .. }) {
+            return Err((
+                ERR_ACTION_DENIED_OR_FAILED,
+                "Login access rejected by user".to_owned(),
+            ));
+        }
+
+        let hash = self
+            .vault
+            .database_hash()
+            .await
+            .map_err(|e| (ERR_DATABASE_HASH_NOT_RECEIVED, e.to_string()))?;
+        Ok(json!({
+            "action": "get-logins",
+            "count": entries.len(),
+            "entries": entries,
+            "hash": hash,
+            "id": first_key_id(payload),
+            "version": PROTOCOL_VERSION,
+            "success": "true"
+        }))
+    }
+
+    async fn cmd_set_login(&self, payload: &Value) -> Result<Value, (u32, String)> {
+        let url = payload
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let username = payload
+            .get("login")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let password = SecretString::from(
+            payload
+                .get("password")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+        );
+        let entry_uuid = payload
+            .get("uuid")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| Uuid::parse_str(s).ok());
+        let group_name = payload
+            .get("group")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+
+        let decision = self
+            .approval
+            .request_approval(ApprovalRequest::SetLogin {
+                url: url.clone(),
+                username: username.clone(),
+                is_update: entry_uuid.is_some(),
+            })
+            .await;
+        if !matches!(decision, ApprovalDecision::Approved { .. }) {
+            return Err((
+                ERR_ACTION_DENIED_OR_FAILED,
+                "Save login rejected by user".to_owned(),
+            ));
+        }
+
+        self.vault
+            .save_login(SetLoginRequest {
+                url,
+                username,
+                password,
+                entry_uuid,
+                group_name,
+            })
+            .await
+            .map_err(|e| (ERR_ACTION_DENIED_OR_FAILED, e.to_string()))?;
+
+        let hash = self
+            .vault
+            .database_hash()
+            .await
+            .map_err(|e| (ERR_DATABASE_HASH_NOT_RECEIVED, e.to_string()))?;
+        Ok(json!({
+            "action": "set-login",
+            "count": Value::Null,
+            "entries": Value::Null,
+            "hash": hash,
+            "version": PROTOCOL_VERSION,
+            "success": "true"
+        }))
+    }
+
+    async fn cmd_generate_password(&self) -> Result<Value, (u32, String)> {
+        let generated = generate_password(&PasswordConfig::default())
+            .map_err(|e| (ERR_ACTION_DENIED_OR_FAILED, e.to_string()))?;
+        let hash = self
+            .vault
+            .database_hash()
+            .await
+            .map_err(|e| (ERR_DATABASE_HASH_NOT_RECEIVED, e.to_string()))?;
+        Ok(json!({
+            "action": "generate-password",
+            "entries": [
+                {
+                    "login": "generated",
+                    "name": "generated",
+                    "password": generated.secret.expose_secret()
+                }
+            ],
+            "hash": hash,
+            "version": PROTOCOL_VERSION,
+            "success": "true"
+        }))
+    }
+
+    async fn cmd_get_database_groups(&self) -> Result<Value, (u32, String)> {
+        let (root_name, groups) = self
+            .vault
+            .list_groups()
+            .await
+            .map_err(|e| (ERR_DATABASE_NOT_OPENED, e.to_string()))?;
+        Ok(json!({
+            "action": "get-database-groups",
+            "defaultGroup": root_name,
+            "groups": {
+                "groups": groups
+            },
+            "version": PROTOCOL_VERSION,
+            "success": "true"
+        }))
+    }
+
+    async fn cmd_create_new_group(&self, payload: &Value) -> Result<Value, (u32, String)> {
+        let group_name = payload
+            .get("groupName")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| (ERR_EMPTY_MESSAGE, "Missing groupName".to_owned()))?;
+        let (name, uuid) = self
+            .vault
+            .create_group(group_name)
+            .await
+            .map_err(|e| (ERR_ACTION_DENIED_OR_FAILED, e.to_string()))?;
+        Ok(json!({
+            "action": "create-new-group",
+            "name": name,
+            "uuid": uuid.simple().to_string(),
+            "version": PROTOCOL_VERSION,
+            "success": "true"
+        }))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn cmd_passkeys_register(&self, payload: &Value) -> Result<Value, (u32, String)> {
+        let origin = payload
+            .get("origin")
+            .and_then(Value::as_str)
+            .ok_or_else(|| (ERR_PASSKEY_FAILED, "Missing origin".to_owned()))?;
+        let pk = payload
+            .get("publicKey")
+            .ok_or_else(|| (ERR_PASSKEY_FAILED, "Missing publicKey".to_owned()))?;
+
+        let rp_id = pk
+            .get("rp")
+            .and_then(|rp| rp.get("id"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| extract_match_host(origin))
+            .ok_or_else(|| (ERR_PASSKEY_FAILED, "Missing rp.id".to_owned()))?;
+        let rp_name = pk
+            .get("rp")
+            .and_then(|rp| rp.get("name"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let user_name = pk
+            .get("user")
+            .and_then(|u| u.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or("passkey-user")
+            .to_owned();
+        let user_display_name = pk
+            .get("user")
+            .and_then(|u| u.get("displayName"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let user_id_b64 = pk
+            .get("user")
+            .and_then(|u| u.get("id"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let user_id = decode_b64url_any(user_id_b64)
+            .map_err(|e| (ERR_PASSKEY_FAILED, format!("invalid user.id: {e}")))?;
+        let challenge_b64url = pk
+            .get("challenge")
+            .and_then(Value::as_str)
+            .ok_or_else(|| (ERR_PASSKEY_FAILED, "Missing challenge".to_owned()))?
+            .to_owned();
+        let pub_key_cred_params: Vec<i64> = pk
+            .get("pubKeyCredParams")
+            .and_then(Value::as_array)
+            .map_or_default(|arr| {
+                arr.iter()
+                    .filter_map(|item| item.get("alg").and_then(Value::as_i64))
+                    .collect()
+            });
+
+        // Mandatory explicit user consent before generating & storing a passkey.
+        let decision = self
+            .approval
+            .request_approval(ApprovalRequest::PasskeyRegister {
+                origin: origin.to_owned(),
+                rp_id: rp_id.clone(),
+                username: user_name.clone(),
+            })
+            .await;
+        if !matches!(decision, ApprovalDecision::Approved { .. }) {
+            return Err((
+                ERR_ACTION_DENIED_OR_FAILED,
+                "Passkey registration rejected by user".to_owned(),
+            ));
+        }
+
+        let (record, reg_resp) = create_passkey(&RegistrationRequest {
+            origin: origin.to_owned(),
+            rp_id: rp_id.clone(),
+            rp_name: rp_name.clone(),
+            user_id,
+            user_name: user_name.clone(),
+            user_display_name,
+            challenge_b64url,
+            pub_key_cred_params,
+            cross_origin: false,
+        })
+        .map_err(|e| (ERR_PASSKEY_FAILED, e.to_string()))?;
+
+        let title = rp_name.unwrap_or_else(|| rp_id.clone());
+        self.vault
+            .save_passkey(record, title, origin.to_owned())
+            .await
+            .map_err(|e| (ERR_PASSKEY_FAILED, e.to_string()))?;
+
+        Ok(json!({
+            "action": "passkeys-register",
+            "response": {
+                "authenticatorAttachment": "platform",
+                "id": reg_resp.credential_id_b64url,
+                "rawId": reg_resp.credential_id_b64url,
+                "type": "public-key",
+                "response": {
+                    "attestationObject": reg_resp.attestation_object_b64url,
+                    "authenticatorData": reg_resp.authenticator_data_b64url,
+                    "clientDataJSON": reg_resp.client_data_json_b64url,
+                    "publicKey": reg_resp.public_key_spki_b64url,
+                    "publicKeyAlgorithm": reg_resp.public_key_algorithm,
+                    "transports": reg_resp.transports
+                }
+            },
+            "version": PROTOCOL_VERSION,
+            "success": "true"
+        }))
+    }
+
+    async fn cmd_passkeys_get(&self, payload: &Value) -> Result<Value, (u32, String)> {
+        let origin = payload
+            .get("origin")
+            .and_then(Value::as_str)
+            .ok_or_else(|| (ERR_PASSKEY_FAILED, "Missing origin".to_owned()))?;
+        let pk = payload
+            .get("publicKey")
+            .ok_or_else(|| (ERR_PASSKEY_FAILED, "Missing publicKey".to_owned()))?;
+
+        let rp_id = pk
+            .get("rpId")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| extract_match_host(origin))
+            .ok_or_else(|| (ERR_PASSKEY_FAILED, "Missing rpId".to_owned()))?;
+        let challenge_b64url = pk
+            .get("challenge")
+            .and_then(Value::as_str)
+            .ok_or_else(|| (ERR_PASSKEY_FAILED, "Missing challenge".to_owned()))?
+            .to_owned();
+
+        let allow_ids: Vec<Vec<u8>> = pk
+            .get("allowCredentials")
+            .and_then(Value::as_array)
+            .map_or_default(|arr| {
+                arr.iter()
+                    .filter_map(|item| item.get("id").and_then(Value::as_str))
+                    .filter_map(|id| decode_b64url_any(id).ok())
+                    .collect()
+            });
+
+        let matches = self
+            .vault
+            .find_passkeys(&rp_id, &allow_ids)
+            .await
+            .map_err(|e| (ERR_PASSKEY_FAILED, e.to_string()))?;
+        if matches.is_empty() {
+            return Err((ERR_NO_LOGINS_FOUND, "No matching passkeys found".to_owned()));
+        }
+
+        let candidates: Vec<PasskeyCandidate> = matches
+            .iter()
+            .map(|(uuid, title, rec)| PasskeyCandidate {
+                entry_uuid: *uuid,
+                title: title.clone(),
+                relying_party: rec.relying_party.clone(),
+                username: rec.username.clone(),
+            })
+            .collect();
+
+        // Mandatory explicit user consent before signing a WebAuthn assertion.
+        let decision = self
+            .approval
+            .request_approval(ApprovalRequest::PasskeyGet {
+                origin: origin.to_owned(),
+                rp_id: rp_id.clone(),
+                candidates,
+            })
+            .await;
+
+        let selected_uuid = match decision {
+            ApprovalDecision::ApprovedPasskey { entry_uuid } => entry_uuid,
+            ApprovalDecision::Approved { .. } => matches[0].0,
+            ApprovalDecision::Denied => {
+                return Err((
+                    ERR_ACTION_DENIED_OR_FAILED,
+                    "Passkey sign-in rejected by user".to_owned(),
+                ));
+            }
+        };
+
+        let (_, _, record) = matches
+            .iter()
+            .find(|(uuid, _, _)| *uuid == selected_uuid)
+            .ok_or_else(|| (ERR_PASSKEY_FAILED, "Selected passkey not found".to_owned()))?;
+
+        let assertion = sign_assertion(
+            record,
+            &AssertionRequest {
+                origin: origin.to_owned(),
+                rp_id,
+                challenge_b64url,
+                cross_origin: false,
+            },
+        )
+        .map_err(|e| (ERR_PASSKEY_FAILED, e.to_string()))?;
+
+        Ok(json!({
+            "action": "passkeys-get",
+            "response": {
+                "authenticatorAttachment": "platform",
+                "id": assertion.credential_id_b64url,
+                "rawId": assertion.credential_id_b64url,
+                "type": "public-key",
+                "response": {
+                    "authenticatorData": assertion.authenticator_data_b64url,
+                    "clientDataJSON": assertion.client_data_json_b64url,
+                    "signature": assertion.signature_b64url,
+                    "userHandle": assertion.user_handle_b64url
+                }
+            },
+            "version": PROTOCOL_VERSION,
+            "success": "true"
+        }))
+    }
+
+    async fn verify_payload_keys(&self, payload: &Value) -> Result<(), (u32, String)> {
+        let Some(keys) = payload.get("keys").and_then(Value::as_array) else {
+            return Err((
+                ERR_ASSOCIATION_FAILED,
+                "Missing keys array in request".to_owned(),
+            ));
+        };
+        let associations = self
+            .vault
+            .list_associations()
+            .await
+            .map_err(|e| (ERR_DATABASE_NOT_OPENED, e.to_string()))?;
+
+        let valid = keys.iter().any(|item| {
+            let id = item.get("id").and_then(Value::as_str);
+            let key = item.get("key").and_then(Value::as_str);
+            matches!((id, key), (Some(i), Some(k)) if verify_association(&associations, i, k))
+        });
+
+        if valid {
+            Ok(())
+        } else {
+            Err((
+                ERR_ASSOCIATION_FAILED,
+                "No valid browser association in keys".to_owned(),
+            ))
+        }
+    }
+}
+
+fn error_response(action: &str, code: u32, message: &str) -> Value {
+    json!({
+        "action": action,
+        "error": message,
+        "errorCode": code.to_string(),
+        "version": PROTOCOL_VERSION
+    })
+}
+
+fn first_key_id(payload: &Value) -> String {
+    payload
+        .get("keys")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|item| item.get("id"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned()
+}
+
+fn decode_b64url_any(input: &str) -> Result<Vec<u8>, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let normalized = trimmed.replace('+', "-").replace('/', "_");
+    let no_pad = normalized.trim_end_matches('=');
+    URL_SAFE_NO_PAD
+        .decode(no_pad)
+        .map_err(|e| format!("base64url decode error: {e}"))
+}
+
+fn extract_match_host(raw_url: &str) -> Option<String> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(parsed) = Url::parse(trimmed) {
+        return parsed.host_str().map(str::to_ascii_lowercase);
+    }
+    Url::parse(&format!("https://{trimmed}"))
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+}
+
+fn urls_match(entry_url: &str, target_url: &str, target_host: Option<&str>) -> bool {
+    if entry_url.trim().is_empty() {
+        return false;
+    }
+    if entry_url.eq_ignore_ascii_case(target_url.trim()) {
+        return true;
+    }
+    let Some(t_host) = target_host else {
+        return false;
+    };
+    let Some(e_host) = extract_match_host(entry_url) else {
+        return false;
+    };
+    e_host == t_host
+        || e_host.ends_with(&format!(".{t_host}"))
+        || t_host.ends_with(&format!(".{e_host}"))
+}
+
+fn collect_matching_logins(
+    group: &Group,
+    recycle_uuid: Option<Uuid>,
+    target_url: &str,
+    target_host: Option<&str>,
+    out: &mut Vec<BrowserLoginEntry>,
+) {
+    if Some(group.uuid) == recycle_uuid {
+        return;
+    }
+    for entry in &group.entries {
+        let entry_url = entry.url().unwrap_or_default();
+        if urls_match(entry_url, target_url, target_host) {
+            out.push(BrowserLoginEntry {
+                uuid: entry.uuid.simple().to_string(),
+                name: entry.title().unwrap_or_default().to_owned(),
+                login: entry.username().unwrap_or_default().to_owned(),
+                password: entry.password().unwrap_or_default().to_owned(),
+                group: group.name.clone(),
+                string_fields: Vec::new(),
+            });
+        }
+    }
+    for child in &group.groups {
+        collect_matching_logins(child, recycle_uuid, target_url, target_host, out);
+    }
+}
+
+fn collect_matching_passkeys(
+    group: &Group,
+    recycle_uuid: Option<Uuid>,
+    rp_id: &str,
+    allow_ids: &[Vec<u8>],
+    out: &mut Vec<(Uuid, String, PasskeyRecord)>,
+) {
+    if Some(group.uuid) == recycle_uuid {
+        return;
+    }
+    for entry in &group.entries {
+        if !entry.has_passkey() {
+            continue;
+        }
+        if let Ok(record) =
+            PasskeyRecord::from_attributes(|k| entry.get_field(k).map(EntryValue::expose))
+            && matches_passkey(&record, rp_id, allow_ids)
+        {
+            out.push((
+                entry.uuid,
+                entry.title().unwrap_or(&record.relying_party).to_owned(),
+                record,
+            ));
+        }
+    }
+    for child in &group.groups {
+        collect_matching_passkeys(child, recycle_uuid, rp_id, allow_ids, out);
+    }
+}
+
+fn build_group_nodes(group: &Group, recycle_uuid: Option<Uuid>) -> Vec<BrowserGroupNode> {
+    group
+        .groups
+        .iter()
+        .filter(|g| Some(g.uuid) != recycle_uuid)
+        .map(|g| BrowserGroupNode {
+            name: g.name.clone(),
+            uuid: g.uuid.simple().to_string(),
+            children: build_group_nodes(g, recycle_uuid),
+        })
+        .collect()
+}
+
+fn find_group_by_name(group: &Group, name: &str) -> Option<Uuid> {
+    if group.name.eq_ignore_ascii_case(name) {
+        return Some(group.uuid);
+    }
+    for child in &group.groups {
+        if let Some(found) = find_group_by_name(child, name) {
+            return Some(found);
+        }
+    }
+    None
+}

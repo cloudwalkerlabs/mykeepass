@@ -231,6 +231,8 @@ pub struct AppConfig {
     pub clipboard_clear_seconds: u64,
     /// Preferred UI color theme.
     pub theme: ThemePreference,
+    /// Whether the `keepassxc-browser` local IPC host is enabled.
+    pub browser_integration_enabled: bool,
     /// WebDAV background sync settings.
     #[serde(skip)]
     pub webdav: WebDavSyncSettings,
@@ -244,6 +246,7 @@ impl Default for AppConfig {
             auto_lock_minutes: DEFAULT_AUTO_LOCK_MINUTES,
             clipboard_clear_seconds: DEFAULT_CLIPBOARD_CLEAR_SECONDS,
             theme: ThemePreference::System,
+            browser_integration_enabled: false,
             webdav: WebDavSyncSettings::default(),
         }
     }

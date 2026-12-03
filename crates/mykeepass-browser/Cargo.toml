@@ -8,9 +8,29 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+async-trait.workspace = true
+base64.workspace = true
+chrono.workspace = true
+crypto_secretbox.workspace = true
+dirs.workspace = true
+hex.workspace = true
+interprocess.workspace = true
 mykeepass-core.workspace = true
+mykeepass-kdbx.workspace = true
 mykeepass-passkey.workspace = true
+rand.workspace = true
+salsa20.workspace = true
+secrecy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "net", "rt-multi-thread"] }
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true
+x25519-dalek.workspace = true
+zeroize.workspace = true
 
 [lints]
 workspace = true
