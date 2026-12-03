@@ -34,5 +34,8 @@ test -s /usr/share/doc/mykeepass/copyright
 mykeepass --version
 mykeepass-proxy --version
 "$(dirname "$0")/check_gui.sh" /usr/bin/mykeepass
+apt-get remove -y -qq mykeepass >/dev/null
+test ! -e /usr/bin/mykeepass
+test ! -e /usr/bin/mykeepass-proxy
 
-echo "check_deb.sh: $package installs and passes smoke checks"
+echo "check_deb.sh: $package installs, passes smoke checks, and uninstalls"

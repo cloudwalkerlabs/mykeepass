@@ -574,6 +574,7 @@ impl KdfConfig {
                 let params = params_builder
                     .build()
                     .map_err(|e| KdbxError::InvalidKdf(format!("invalid Argon2 params: {e}")))?;
+                let block_count = params.block_count();
 
                 let argon2 = match secret_key.as_deref() {
                     Some(secret) if !secret.is_empty() => {
@@ -588,8 +589,13 @@ impl KdfConfig {
                 let _worker = KDF_WORKER
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut blocks = Zeroizing::new(Vec::new());
+                blocks
+                    .try_reserve_exact(block_count)
+                    .map_err(|_| KdbxError::ResourceLimit("Argon2 memory allocation"))?;
+                blocks.resize(block_count, argon2::Block::default());
                 argon2
-                    .hash_password_into(composite_key, salt, &mut *out)
+                    .hash_password_into_with_memory(composite_key, salt, &mut *out, &mut *blocks)
                     .map_err(|e| KdbxError::InvalidKdf(format!("Argon2 derivation failed: {e}")))?;
                 Ok(out)
             }

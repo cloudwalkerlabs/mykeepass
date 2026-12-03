@@ -321,6 +321,16 @@ async fn handle_connection(
         match read_ipc_frame(&mut reader).await {
             Ok(Some(raw_json)) => {
                 let response = handler.handle_frame(&mut session, &raw_json).await;
+                if response.get("message").is_some()
+                    && response.get("action").and_then(serde_json::Value::as_str)
+                        != Some("lock-database")
+                    && session
+                        .vault
+                        .as_ref()
+                        .is_some_and(|vault| !vault.is_current())
+                {
+                    break;
+                }
                 let Ok(resp_str) = serde_json::to_string(&response) else {
                     break;
                 };
