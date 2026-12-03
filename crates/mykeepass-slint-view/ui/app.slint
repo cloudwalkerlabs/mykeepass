@@ -80,6 +80,9 @@ export component SettingsDialog inherits Dialog {
     in-out property <string> settings-idle-mins: "15";
     in-out property <string> settings-new-storage-path;
     in property <string> vault-provider-label;
+    in property <string> sync-state: "synced"; // "synced" | "pending" | "syncing" | "error"
+    in property <string> sync-label: "Synced";
+    in property <string> sync-detail;
     in property <string> biometric-status: "Checking biometric availability…";
     in property <bool> biometric-available: false;
     in property <bool> biometric-enrolled: false;
@@ -200,17 +203,40 @@ export component SettingsDialog inherits Dialog {
                 HorizontalLayout {
                     padding: 12px; spacing: 10px;
                     VerticalLayout {
-                        horizontal-stretch: 1; spacing: 3px;
+                        horizontal-stretch: 1; spacing: 4px;
                         Text { text: @tr("Managed Storage Binding"); color: root.ink; font-weight: 600; }
                         Text { text: root.vault-provider-label; color: root.muted; font-size: 12px; }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            if root.sync-state == "syncing": Spinner {
+                                width: 13px; height: 13px;
+                                y: (parent.height - self.height) / 2;
+                            }
+                            if root.sync-state != "syncing": Rectangle {
+                                width: 8px; height: 8px; border-radius: 4px;
+                                y: (parent.height - self.height) / 2;
+                                background: root.sync-state == "error" ? (root.dark ? #e57373 : #b3261e)
+                                    : root.sync-state == "pending" ? #d99226
+                                    : #2e9e5b;
+                            }
+                            Text {
+                                text: root.sync-detail != "" ? root.sync-label + " · " + root.sync-detail : root.sync-label;
+                                color: root.sync-state == "error" ? (root.dark ? #e57373 : #b3261e) : root.ink;
+                                font-size: 12px;
+                                wrap: word-wrap;
+                                horizontal-stretch: 1;
+                            }
+                        }
                     }
                     VerticalLayout {
                         alignment: center;
                         Button {
-                            text: @tr("Sync Now");
+                            text: root.sync-state == "syncing" ? @tr("Syncing…")
+                                : root.sync-state == "error" ? @tr("Retry Sync") : @tr("Sync Now");
                             icon: @image-url("icons/sync.svg");
                             colorize-icon: true;
                             primary: true;
+                            enabled: root.sync-state != "syncing";
                             clicked => { root.sync-now(); }
                         }
                     }
@@ -561,7 +587,7 @@ export component AppWindow inherits Window {
     in-out property <bool> dark: false;
     in property <bool> busy: true;
     in property <string> busy-message: "Loading your vault registry…";
-    in property <string> error;
+    in-out property <string> error;
     in property <string> notice;
 
     // Startup registry state
@@ -598,6 +624,9 @@ export component AppWindow inherits Window {
     in property <string> vault-format;
     in property <bool> vault-is-legacy: false;
     in property <string> vault-provider-label;
+    in property <string> sync-state: "synced"; // "synced" | "pending" | "syncing" | "error"
+    in property <string> sync-label: "Synced";
+    in property <string> sync-detail;
     in-out property <string> search-query;
     in-out property <int> active-filter: 0; // 0=All, 1=Passkeys, 2=Attachments, 3=RecycleBin
     in property <int> total-entry-count: 0;
@@ -704,9 +733,36 @@ export component AppWindow inherits Window {
         Menu {
             title: @tr("Vault");
             MenuItem {
+                title: @tr("New Entry");
+                enabled: root.screen == "workspace";
+                activated => { root.start-new-entry(); }
+            }
+            MenuItem {
+                title: @tr("Sync Now");
+                enabled: root.screen == "workspace" && root.sync-state != "syncing";
+                activated => { root.sync-now(); }
+            }
+            MenuItem {
+                title: @tr("Password Generator…");
+                enabled: root.screen == "workspace";
+                activated => { root.open-generator(); }
+            }
+            MenuItem {
+                title: @tr("Settings…");
+                enabled: root.screen == "workspace";
+                activated => { root.open-settings(); }
+            }
+            MenuItem {
                 title: @tr("Lock Vault");
                 enabled: root.screen == "workspace";
                 activated => { root.lock-vault(); }
+            }
+        }
+        Menu {
+            title: @tr("View");
+            MenuItem {
+                title: root.dark ? @tr("Switch to Light Theme") : @tr("Switch to Dark Theme");
+                activated => { root.dark = !root.dark; }
             }
         }
         Menu {
@@ -1263,44 +1319,43 @@ export component AppWindow inherits Window {
 
     // ==================== UNLOCKED WORKSPACE SCREEN ====================
     if root.screen == "workspace": VerticalLayout {
-        padding-top: root.macos-titlebar ? 12px : 14px;
+        padding-top: root.macos-titlebar ? 10px : 12px;
         padding-left: 16px;
         padding-right: 16px;
-        padding-bottom: 16px;
-        spacing: 12px;
+        padding-bottom: 10px;
+        spacing: 10px;
 
-        // Top workspace header / unified titlebar
+        // Top workspace header / unified titlebar (focused, calm toolbar)
         HorizontalLayout {
             spacing: 10px;
             if root.macos-titlebar: Rectangle { width: 68px; background: transparent; }
             Rectangle {
-                width: 34px; height: 34px; border-radius: 9px; clip: true; background: root.accent;
+                width: 30px; height: 30px; border-radius: 8px; clip: true; background: root.accent;
                 y: (parent.height - self.height) / 2;
                 Image {
                     source: @image-url("../../../assets/window_icon.png");
-                    width: 34px; height: 34px;
+                    width: 30px; height: 30px;
                     image-fit: cover;
                 }
             }
-            VerticalLayout {
-                alignment: center;
-                HorizontalLayout {
-                    spacing: 8px;
-                    Text { text: root.vault-name; color: root.ink; font-size: 16px; font-weight: 700; vertical-alignment: center; }
-                    Rectangle {
-                        background: root.vault-is-legacy ? root.warn-bg : root.accent-soft;
-                        border-radius: 6px;
-                        HorizontalLayout {
-                            padding-left: 7px; padding-right: 7px; padding-top: 2px; padding-bottom: 2px;
-                            Text {
-                                text: root.vault-format;
-                                color: root.vault-is-legacy ? root.warn-fg : (root.dark ? #9cd4b3 : root.accent);
-                                font-size: 11px; font-weight: 700;
-                            }
+            HorizontalLayout {
+                spacing: 8px;
+                Text { text: root.vault-name; color: root.ink; font-size: 16px; font-weight: 700; vertical-alignment: center; }
+                if root.vault-is-legacy: Rectangle {
+                    height: 20px;
+                    y: (parent.height - self.height) / 2;
+                    background: root.warn-bg;
+                    border-radius: 5px;
+                    HorizontalLayout {
+                        padding-left: 6px; padding-right: 6px;
+                        Text {
+                            text: root.vault-format;
+                            color: root.warn-fg;
+                            font-size: 11px; font-weight: 700;
+                            vertical-alignment: center;
                         }
                     }
                 }
-                Text { text: root.vault-provider-label; color: root.muted; font-size: 12px; }
             }
             Rectangle {
                 horizontal-stretch: 1;
@@ -1314,9 +1369,6 @@ export component AppWindow inherits Window {
                     double-clicked => { root.toggle-window-maximize(); }
                 }
             }
-            if root.notice != "": Text {
-                text: root.notice; color: root.muted; font-size: 12px; vertical-alignment: center;
-            }
             VerticalLayout {
                 alignment: center;
                 HorizontalLayout {
@@ -1329,32 +1381,17 @@ export component AppWindow inherits Window {
                         clicked => { root.start-new-entry(); }
                     }
                     Button {
-                        text: @tr("Sync");
+                        text: root.sync-state == "syncing" ? @tr("Syncing…")
+                            : root.sync-state == "error" ? @tr("Retry Sync") : @tr("Sync");
                         icon: @image-url("icons/sync.svg");
                         colorize-icon: true;
+                        enabled: root.sync-state != "syncing";
                         clicked => { root.sync-now(); }
                     }
                     Button {
-                        text: @tr("Generator");
-                        icon: @image-url("icons/key.svg");
-                        colorize-icon: true;
-                        clicked => { root.open-generator(); }
-                    }
-                    Button {
-                        text: @tr("Settings");
                         icon: @image-url("icons/settings.svg");
                         colorize-icon: true;
                         clicked => { root.open-settings(); }
-                    }
-                    Button {
-                        icon: root.dark ? @image-url("icons/sun.svg") : @image-url("icons/moon.svg");
-                        colorize-icon: true;
-                        clicked => { root.dark = !root.dark; }
-                    }
-                    Button {
-                        icon: @image-url("icons/info.svg");
-                        colorize-icon: true;
-                        clicked => { root.open-about(); }
                     }
                     Button {
                         text: @tr("Lock");
@@ -1362,6 +1399,32 @@ export component AppWindow inherits Window {
                         colorize-icon: true;
                         clicked => { root.lock-vault(); }
                     }
+                }
+            }
+        }
+
+        // Workspace error banner (sync or mutation failures remain clearly visible)
+        if root.error != "" && !root.editing-entry: Rectangle {
+            background: root.warn-bg;
+            border-color: root.danger; border-width: 1px; border-radius: 8px;
+            HorizontalLayout {
+                padding: 8px; spacing: 10px;
+                Text {
+                    text: root.error;
+                    color: root.danger;
+                    font-size: 13px; wrap: word-wrap;
+                    vertical-alignment: center; horizontal-stretch: 1;
+                }
+                if root.sync-state == "error": Button {
+                    text: @tr("Retry Sync");
+                    icon: @image-url("icons/sync.svg");
+                    colorize-icon: true;
+                    clicked => { root.sync-now(); }
+                }
+                Button {
+                    icon: @image-url("icons/close.svg");
+                    colorize-icon: true;
+                    clicked => { root.error = ""; }
                 }
             }
         }
@@ -1411,81 +1474,171 @@ export component AppWindow inherits Window {
             }
         }
 
-        // Dedicated search & quick-filter toolbar row
-        HorizontalLayout {
-            spacing: 8px;
-            LineEdit {
-                horizontal-stretch: 1;
-                text <=> root.search-query;
-                placeholder-text: "Search entries by title, username, URL, or tags…";
-                edited(val) => { root.search-changed(val); }
-            }
-            Button {
-                text: "All (" + root.total-entry-count + ")";
-                icon: @image-url("icons/database.svg");
-                colorize-icon: true;
-                primary: root.active-filter == 0;
-                clicked => { root.select-filter(0); }
-            }
-            Button {
-                text: "Passkeys (" + root.passkey-count + ")";
-                icon: @image-url("icons/shield.svg");
-                colorize-icon: true;
-                primary: root.active-filter == 1;
-                clicked => { root.select-filter(1); }
-            }
-            Button {
-                text: "Files (" + root.attachment-count + ")";
-                icon: @image-url("icons/paperclip.svg");
-                colorize-icon: true;
-                primary: root.active-filter == 2;
-                clicked => { root.select-filter(2); }
-            }
-            Button {
-                text: "Trash (" + root.recycle-bin-count + ")";
-                icon: @image-url("icons/trash.svg");
-                colorize-icon: true;
-                primary: root.active-filter == 3;
-                clicked => { root.select-filter(3); }
-            }
-        }
-
         // 3-pane workspace body
         HorizontalLayout {
             spacing: 12px;
             vertical-stretch: 1;
 
-            // Left pane: Group tree
+            // Left pane: Smart Views + Group tree
             Rectangle {
-                width: 224px;
+                width: 216px;
                 background: root.surface;
                 border-color: root.line;
                 border-width: 1px;
                 border-radius: 10px;
                 VerticalLayout {
                     padding: 10px;
-                    spacing: 8px;
-                    HorizontalLayout {
-                        padding-left: 4px;
-                        spacing: 6px;
-                        Image {
-                            source: @image-url("icons/folder.svg");
-                            width: 13px; height: 13px;
-                            y: (parent.height - self.height) / 2;
-                            colorize: root.muted;
+                    spacing: 6px;
+
+                    // Smart filter views (replaces heavy toolbar filter buttons)
+                    VerticalLayout {
+                        spacing: 2px;
+
+                        // All Entries
+                        Rectangle {
+                            height: 32px;
+                            border-radius: 7px;
+                            background: root.active-filter == 0 ? root.accent-soft
+                                : f0-ta.has-hover ? root.surface-hover : transparent;
+                            f0-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.select-filter(0); }
+                            }
+                            HorizontalLayout {
+                                padding-left: 8px; padding-right: 8px; spacing: 8px;
+                                Image {
+                                    source: @image-url("icons/database.svg");
+                                    width: 14px; height: 14px;
+                                    y: (parent.height - self.height) / 2;
+                                    colorize: root.active-filter == 0 ? (root.dark ? #9cd4b3 : root.accent) : root.muted;
+                                }
+                                Text {
+                                    text: @tr("All Entries");
+                                    color: root.active-filter == 0 ? (root.dark ? #edf0e9 : root.accent) : root.ink;
+                                    font-weight: root.active-filter == 0 ? 600 : 500;
+                                    font-size: 13px;
+                                    vertical-alignment: center; horizontal-stretch: 1;
+                                }
+                                Text {
+                                    text: root.total-entry-count;
+                                    color: root.muted; font-size: 12px; vertical-alignment: center;
+                                }
+                            }
                         }
+
+                        // Passkeys
+                        Rectangle {
+                            height: 32px;
+                            border-radius: 7px;
+                            background: root.active-filter == 1 ? root.accent-soft
+                                : f1-ta.has-hover ? root.surface-hover : transparent;
+                            f1-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.select-filter(1); }
+                            }
+                            HorizontalLayout {
+                                padding-left: 8px; padding-right: 8px; spacing: 8px;
+                                Image {
+                                    source: @image-url("icons/shield.svg");
+                                    width: 14px; height: 14px;
+                                    y: (parent.height - self.height) / 2;
+                                    colorize: root.active-filter == 1 ? (root.dark ? #9cd4b3 : root.accent) : root.muted;
+                                }
+                                Text {
+                                    text: @tr("Passkeys");
+                                    color: root.active-filter == 1 ? (root.dark ? #edf0e9 : root.accent) : root.ink;
+                                    font-weight: root.active-filter == 1 ? 600 : 500;
+                                    font-size: 13px;
+                                    vertical-alignment: center; horizontal-stretch: 1;
+                                }
+                                Text {
+                                    text: root.passkey-count;
+                                    color: root.muted; font-size: 12px; vertical-alignment: center;
+                                }
+                            }
+                        }
+
+                        // Files / Attachments
+                        Rectangle {
+                            height: 32px;
+                            border-radius: 7px;
+                            background: root.active-filter == 2 ? root.accent-soft
+                                : f2-ta.has-hover ? root.surface-hover : transparent;
+                            f2-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.select-filter(2); }
+                            }
+                            HorizontalLayout {
+                                padding-left: 8px; padding-right: 8px; spacing: 8px;
+                                Image {
+                                    source: @image-url("icons/paperclip.svg");
+                                    width: 14px; height: 14px;
+                                    y: (parent.height - self.height) / 2;
+                                    colorize: root.active-filter == 2 ? (root.dark ? #9cd4b3 : root.accent) : root.muted;
+                                }
+                                Text {
+                                    text: @tr("Files");
+                                    color: root.active-filter == 2 ? (root.dark ? #edf0e9 : root.accent) : root.ink;
+                                    font-weight: root.active-filter == 2 ? 600 : 500;
+                                    font-size: 13px;
+                                    vertical-alignment: center; horizontal-stretch: 1;
+                                }
+                                Text {
+                                    text: root.attachment-count;
+                                    color: root.muted; font-size: 12px; vertical-alignment: center;
+                                }
+                            }
+                        }
+
+                        // Trash
+                        Rectangle {
+                            height: 32px;
+                            border-radius: 7px;
+                            background: root.active-filter == 3 ? root.accent-soft
+                                : f3-ta.has-hover ? root.surface-hover : transparent;
+                            f3-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.select-filter(3); }
+                            }
+                            HorizontalLayout {
+                                padding-left: 8px; padding-right: 8px; spacing: 8px;
+                                Image {
+                                    source: @image-url("icons/trash.svg");
+                                    width: 14px; height: 14px;
+                                    y: (parent.height - self.height) / 2;
+                                    colorize: root.active-filter == 3 ? (root.dark ? #9cd4b3 : root.accent) : root.muted;
+                                }
+                                Text {
+                                    text: @tr("Trash");
+                                    color: root.active-filter == 3 ? (root.dark ? #edf0e9 : root.accent) : root.ink;
+                                    font-weight: root.active-filter == 3 ? 600 : 500;
+                                    font-size: 13px;
+                                    vertical-alignment: center; horizontal-stretch: 1;
+                                }
+                                Text {
+                                    text: root.recycle-bin-count;
+                                    color: root.muted; font-size: 12px; vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+
+                    Rectangle { height: 1px; background: root.line; }
+
+                    HorizontalLayout {
+                        padding-left: 6px; padding-top: 2px;
                         Text { text: @tr("GROUPS"); color: root.muted; font-size: 11px; font-weight: 700; vertical-alignment: center; }
                     }
                     ListView {
                         vertical-stretch: 1;
                         for grp in root.groups: Rectangle {
-                            height: 38px;
+                            height: 34px;
                             background: transparent;
                             Rectangle {
                                 x: 0px;
-                                y: 2px;
+                                y: 1px;
                                 width: parent.width - 4px;
-                                height: parent.height - 4px;
+                                height: parent.height - 2px;
                                 background: grp.selected ? root.accent-soft
                                     : grp-ta.has-hover ? root.surface-hover : transparent;
                                 border-radius: 7px;
@@ -1506,7 +1659,8 @@ export component AppWindow inherits Window {
                                     Text {
                                         text: grp.name;
                                         color: grp.selected ? (root.dark ? #edf0e9 : root.accent) : root.ink;
-                                        font-weight: grp.selected ? 700 : 500;
+                                        font-weight: grp.selected ? 600 : 500;
+                                        font-size: 13px;
                                         vertical-alignment: center;
                                         horizontal-stretch: 1;
                                         overflow: elide;
@@ -1538,7 +1692,7 @@ export component AppWindow inherits Window {
                 }
             }
 
-            // Middle pane: Continuously virtualized entry list (no Prev/Next pagination!)
+            // Middle pane: Search + flat virtualized entry list
             Rectangle {
                 min-width: 280px;
                 horizontal-stretch: 1;
@@ -1549,18 +1703,18 @@ export component AppWindow inherits Window {
                 VerticalLayout {
                     padding: 10px;
                     spacing: 8px;
+
+                    LineEdit {
+                        text <=> root.search-query;
+                        placeholder-text: "Search entries…";
+                        edited(val) => { root.search-changed(val); }
+                    }
+
                     HorizontalLayout {
                         padding-left: 4px;
-                        spacing: 6px;
-                        Image {
-                            source: @image-url("icons/key.svg");
-                            width: 13px; height: 13px;
-                            y: (parent.height - self.height) / 2;
-                            colorize: root.muted;
-                        }
                         Text {
-                            text: root.matching-count == 1 ? "1 ENTRY" : root.matching-count + " ENTRIES";
-                            color: root.muted; font-size: 11px; font-weight: 700;
+                            text: root.matching-count == 1 ? "1 entry" : root.matching-count + " entries";
+                            color: root.muted; font-size: 12px; font-weight: 500;
                             horizontal-stretch: 1;
                             vertical-alignment: center;
                         }
@@ -1574,7 +1728,7 @@ export component AppWindow inherits Window {
                             alignment: center;
                             Image {
                                 source: @image-url("icons/search.svg");
-                                width: 26px; height: 26px;
+                                width: 24px; height: 24px;
                                 colorize: root.muted;
                             }
                         }
@@ -1588,29 +1742,27 @@ export component AppWindow inherits Window {
                     if root.entries.length > 0: ListView {
                         vertical-stretch: 1;
                         for item in root.entries: Rectangle {
-                            height: 74px;
+                            height: 60px;
                             background: transparent;
                             Rectangle {
-                                x: 2px;
-                                y: 4px;
-                                width: parent.width - 10px;
-                                height: parent.height - 8px;
+                                x: 0px;
+                                y: 2px;
+                                width: parent.width - 6px;
+                                height: parent.height - 4px;
                                 background: item.selected ? root.accent-soft
-                                    : row-ta.has-hover ? root.surface-hover : root.surface-alt;
-                                border-color: item.selected ? root.accent : root.line;
-                                border-width: item.selected ? 1.5px : 1px;
-                                border-radius: 9px;
+                                    : row-ta.has-hover ? root.surface-hover : transparent;
+                                border-radius: 8px;
                                 row-ta := TouchArea {
                                     mouse-cursor: pointer;
                                     clicked => { root.select-entry(item.uuid); }
                                 }
                                 HorizontalLayout {
-                                    padding-left: 11px;
-                                    padding-right: 12px;
-                                    spacing: 11px;
+                                    padding-left: 10px;
+                                    padding-right: 10px;
+                                    spacing: 10px;
 
                                     Rectangle {
-                                        width: 34px; height: 34px;
+                                        width: 32px; height: 32px;
                                         y: (parent.height - self.height) / 2;
                                         border-radius: 8px;
                                         background: item.selected
@@ -1618,7 +1770,7 @@ export component AppWindow inherits Window {
                                             : (root.dark ? #2a332d : #eef2ee);
                                         Image {
                                             source: item.has-passkey ? @image-url("icons/shield.svg") : @image-url("icons/key.svg");
-                                            width: 16px; height: 16px;
+                                            width: 15px; height: 15px;
                                             x: (parent.width - self.width) / 2;
                                             y: (parent.height - self.height) / 2;
                                             colorize: item.has-passkey || item.selected
@@ -1629,7 +1781,7 @@ export component AppWindow inherits Window {
 
                                     VerticalLayout {
                                         horizontal-stretch: 1;
-                                        spacing: 3px;
+                                        spacing: 2px;
                                         alignment: center;
                                         HorizontalLayout {
                                             spacing: 6px;
@@ -2049,6 +2201,80 @@ export component AppWindow inherits Window {
                         }
                     }
                 }
+            }
+        }
+
+        // Slim bottom status bar: transparent sync state + storage provider + transient notice
+        HorizontalLayout {
+            padding-left: 4px;
+            padding-right: 4px;
+            padding-top: 2px;
+            spacing: 8px;
+
+            Rectangle {
+                height: 22px;
+                horizontal-stretch: 0;
+                border-radius: 6px;
+                background: sync-pill-ta.has-hover ? root.surface-hover : transparent;
+                sync-pill-ta := TouchArea {
+                    mouse-cursor: root.sync-state == "syncing" ? default : pointer;
+                    clicked => {
+                        if (root.sync-state != "syncing") {
+                            root.sync-now();
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    padding-left: 4px;
+                    padding-right: 6px;
+                    spacing: 6px;
+                    if root.sync-state == "syncing": Spinner {
+                        width: 13px; height: 13px;
+                        y: (parent.height - self.height) / 2;
+                    }
+                    if root.sync-state != "syncing": Rectangle {
+                        width: 8px; height: 8px; border-radius: 4px;
+                        y: (parent.height - self.height) / 2;
+                        background: root.sync-state == "error" ? root.danger
+                            : root.sync-state == "pending" ? #d99226
+                            : #2e9e5b;
+                    }
+                    Text {
+                        text: root.sync-label;
+                        color: root.sync-state == "error" ? root.danger
+                            : root.sync-state == "pending" ? root.warn-fg
+                            : root.ink;
+                        font-size: 12px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            if root.sync-detail != "": Text {
+                text: "·  " + root.sync-detail;
+                color: root.sync-state == "error" ? root.danger : root.muted;
+                font-size: 12px;
+                horizontal-alignment: left;
+                vertical-alignment: center;
+                overflow: elide;
+                horizontal-stretch: 1;
+            }
+
+            if root.sync-detail == "": Rectangle { horizontal-stretch: 1; background: transparent; }
+
+            if root.notice != "": Text {
+                text: root.notice;
+                color: root.muted;
+                font-size: 12px;
+                vertical-alignment: center;
+            }
+
+            if root.vault-provider-label != "": Text {
+                text: root.notice != "" ? "·  " + root.vault-provider-label : root.vault-provider-label;
+                color: root.muted;
+                font-size: 12px;
+                vertical-alignment: center;
             }
         }
     }

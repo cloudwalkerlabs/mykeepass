@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use i_slint_backend_winit::WinitWindowAccessor;
 use mykeepass_app_model::{
     AppCommand, AppController, AppEvent, EntryDraftInput, EntryFilter, OpenedVaultSummary,
-    StartupSnapshot, StorageDestination, WorkspacePage,
+    StartupSnapshot, StorageDestination, SyncStatusInfo, WorkspacePage,
 };
 use mykeepass_core::{PassphraseConfig, PasswordConfig, PlatformError, SearchHit, SecretStore};
 use mykeepass_desktop_config::{
@@ -342,6 +342,9 @@ pub fn clear_workspace_secrets(ui: &AppWindow) {
     ui.set_editor_tags("".into());
     ui.set_editor_notes("".into());
     ui.set_new_group_name("".into());
+    ui.set_sync_state("synced".into());
+    ui.set_sync_label("".into());
+    ui.set_sync_detail("".into());
     clear_entry_detail(ui);
 }
 
@@ -380,14 +383,31 @@ fn format_bytes(bytes: usize) -> String {
     }
 }
 
+/// Applies a [`SyncStatusInfo`] onto the main window and, if open, the Settings dialog.
+pub fn apply_sync_status(ui: &AppWindow, dialogs: Option<&DialogWindows>, status: &SyncStatusInfo) {
+    let state = status.kind.as_str();
+    ui.set_sync_state(state.into());
+    ui.set_sync_label(status.label.clone().into());
+    ui.set_sync_detail(status.detail.clone().into());
+    if let Some(dialogs) = dialogs
+        && let Some(settings) = dialogs.settings.borrow().as_ref()
+    {
+        settings.set_sync_state(state.into());
+        settings.set_sync_label(status.label.clone().into());
+        settings.set_sync_detail(status.detail.clone().into());
+    }
+}
+
 /// Applies an [`OpenedVaultSummary`] onto the Slint UI and transitions to the workspace screen.
 pub fn apply_opened_vault(ui: &AppWindow, summary: &OpenedVaultSummary) {
     ui.set_form_password("".into());
     ui.set_form_webdav_secret("".into());
     ui.set_unlock_password("".into());
     ui.set_unlock_webdav_secret("".into());
+    ui.set_error("".into());
     ui.set_vault_provider_label(summary.provider_label.clone().into());
     ui.set_notice(summary.notice.clone().into());
+    apply_sync_status(ui, None, &summary.sync_status);
     apply_workspace_page(ui, &summary.workspace);
     ui.set_screen("workspace".into());
 }
@@ -702,6 +722,7 @@ pub fn wire_callbacks(
         let qs = Rc::clone(&query_state);
         ui.on_select_filter(move |idx| {
             let mut st = qs.borrow_mut();
+            st.group = None;
             st.filter = EntryFilter::from_index(idx);
             st.page = 0;
             ctrl.submit(AppCommand::QueryWorkspace {
@@ -1001,8 +1022,12 @@ pub fn wire_callbacks(
 
     // S3: Sync Now
     {
+        let weak = ui.as_weak();
         let ctrl = Arc::clone(controller);
         ui.on_sync_now(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_error("".into());
+            }
             ctrl.submit(AppCommand::SyncNow {
                 webdav_secret: SecretString::from(String::new()),
             });
@@ -1182,6 +1207,9 @@ pub fn wire_callbacks(
                 dialog.set_settings_tab(0);
                 dialog.set_settings_show_advanced(false);
                 dialog.set_vault_provider_label(ui.get_vault_provider_label());
+                dialog.set_sync_state(ui.get_sync_state());
+                dialog.set_sync_label(ui.get_sync_label());
+                dialog.set_sync_detail(ui.get_sync_detail());
                 dialog.set_settings_clipboard_secs(ui.get_settings_clipboard_secs());
                 dialog.set_settings_idle_mins(ui.get_settings_idle_mins());
                 dialog.set_settings_browser_enabled(ui.get_settings_browser_enabled());
@@ -1253,7 +1281,13 @@ pub fn handle_event(
             }
             ui.set_editing_entry(false);
             ui.set_editor_password("".into());
+            ui.set_error("".into());
             ui.set_notice(notice.into());
+            apply_sync_status(
+                ui,
+                Some(dialogs),
+                &SyncStatusInfo::pending("Local changes waiting to sync"),
+            );
             apply_workspace_page(ui, &page);
         }
         AppEvent::MutationFailed { epoch, error, .. } => {
@@ -1288,12 +1322,25 @@ pub fn handle_event(
                 Err(error) => ui.set_error(error.into()),
             }
         }
-        AppEvent::StorageSynced { epoch, result, .. } => {
+        AppEvent::SyncStatusChanged { epoch, status, .. } => {
             if epoch != controller.session_epoch() || ui.get_screen() != "workspace" {
                 return;
             }
+            apply_sync_status(ui, Some(dialogs), &status);
+        }
+        AppEvent::StorageSynced {
+            epoch,
+            sync_status,
+            result,
+            ..
+        } => {
+            if epoch != controller.session_epoch() || ui.get_screen() != "workspace" {
+                return;
+            }
+            apply_sync_status(ui, Some(dialogs), &sync_status);
             match result {
                 Ok((notice, page)) => {
+                    ui.set_error("".into());
                     ui.set_notice(notice.into());
                     apply_workspace_page(ui, &page);
                 }
@@ -1306,14 +1353,23 @@ pub fn handle_event(
             }
             match result {
                 Ok((label, notice, page)) => {
+                    ui.set_error("".into());
                     ui.set_vault_provider_label(label.clone().into());
                     if let Some(settings) = dialogs.settings.borrow().as_ref() {
                         settings.set_vault_provider_label(label.into());
                     }
+                    apply_sync_status(
+                        ui,
+                        Some(dialogs),
+                        &SyncStatusInfo::synced("Switched & synchronized"),
+                    );
                     ui.set_notice(notice.into());
                     apply_workspace_page(ui, &page);
                 }
-                Err(error) => ui.set_error(error.into()),
+                Err(error) => {
+                    apply_sync_status(ui, Some(dialogs), &SyncStatusInfo::error(error.clone()));
+                    ui.set_error(error.into());
+                }
             }
         }
         AppEvent::VaultRemoved { result, .. } => match result {

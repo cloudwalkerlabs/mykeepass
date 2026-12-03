@@ -15,6 +15,7 @@ use secrecy::SecretString;
 use zeroize::Zeroizing;
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn persisted_pre_cutover_managed_state_with_pending_offline_changes_opens_and_syncs()
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
@@ -108,17 +109,34 @@ async fn persisted_pre_cutover_managed_state_with_pending_offline_changes_opens_
     controller.submit(AppCommand::SyncNow {
         webdav_secret: SecretString::from(String::new()),
     });
-    match tokio::time::timeout(Duration::from_secs(10), rx.recv())
-        .await?
-        .ok_or("Channel closed")?
-    {
-        AppEvent::StorageSynced { result: Ok(_), .. } => {
-            assert!(
-                external_kdbx.is_file(),
-                "Pending offline vault must publish to user storage"
-            );
+    let mut saw_syncing = false;
+    loop {
+        match tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await?
+            .ok_or("Channel closed")?
+        {
+            AppEvent::SyncStatusChanged { status, .. } => {
+                assert_eq!(status.kind, mykeepass_app_model::SyncStatusKind::Syncing);
+                saw_syncing = true;
+            }
+            AppEvent::StorageSynced {
+                sync_status,
+                result: Ok(_),
+                ..
+            } => {
+                assert!(saw_syncing);
+                assert_eq!(
+                    sync_status.kind,
+                    mykeepass_app_model::SyncStatusKind::Synced
+                );
+                assert!(
+                    external_kdbx.is_file(),
+                    "Pending offline vault must publish to user storage"
+                );
+                break;
+            }
+            other => return Err(format!("Unexpected sync: {other:?}").into()),
         }
-        other => return Err(format!("Unexpected sync: {other:?}").into()),
     }
 
     Ok(())

@@ -171,18 +171,32 @@ async fn managed_sync_change_storage_and_unsynced_removal_warning()
         other => return Err(format!("Expected unsynced warning, got {other:?}").into()),
     }
 
-    // SyncNow publishes the local mutation to vault_a.
+    // SyncNow emits live SyncStatusChanged(Syncing) progress before publishing to vault_a.
     controller.submit(AppCommand::SyncNow {
         webdav_secret: SecretString::from(String::new()),
     });
-    match recv_timeout(&mut rx).await? {
-        AppEvent::StorageSynced {
-            result: Ok((_, page)),
-            ..
-        } => {
-            assert_eq!(page.total_entry_count, 1);
+    let mut saw_syncing = false;
+    loop {
+        match recv_timeout(&mut rx).await? {
+            AppEvent::SyncStatusChanged { status, .. } => {
+                assert_eq!(status.kind, mykeepass_app_model::SyncStatusKind::Syncing);
+                saw_syncing = true;
+            }
+            AppEvent::StorageSynced {
+                sync_status,
+                result: Ok((_, page)),
+                ..
+            } => {
+                assert!(saw_syncing, "SyncNow must report live Syncing status");
+                assert_eq!(
+                    sync_status.kind,
+                    mykeepass_app_model::SyncStatusKind::Synced
+                );
+                assert_eq!(page.total_entry_count, 1);
+                break;
+            }
+            other => return Err(format!("Unexpected sync result: {other:?}").into()),
         }
-        other => return Err(format!("Unexpected sync result: {other:?}").into()),
     }
 
     // ChangeStorageBinding reconciles and publishes to vault_b BEFORE switching!
@@ -190,16 +204,25 @@ async fn managed_sync_change_storage_and_unsynced_removal_warning()
         destination: StorageDestination::LocalFile(vault_b.clone()),
         webdav_secret: SecretString::from(String::new()),
     });
-    match recv_timeout(&mut rx).await? {
-        AppEvent::StorageChanged {
-            result: Ok((label, _, page)),
-            ..
-        } => {
-            assert_eq!(label, "Local file · offline copy");
-            assert_eq!(page.total_entry_count, 1);
-            assert!(vault_b.is_file());
+    let mut saw_switching_sync = false;
+    loop {
+        match recv_timeout(&mut rx).await? {
+            AppEvent::SyncStatusChanged { status, .. } => {
+                assert_eq!(status.kind, mykeepass_app_model::SyncStatusKind::Syncing);
+                saw_switching_sync = true;
+            }
+            AppEvent::StorageChanged {
+                result: Ok((label, _, page)),
+                ..
+            } => {
+                assert!(saw_switching_sync);
+                assert_eq!(label, "Local file · offline copy");
+                assert_eq!(page.total_entry_count, 1);
+                assert!(vault_b.is_file());
+                break;
+            }
+            other => return Err(format!("Unexpected change storage result: {other:?}").into()),
         }
-        other => return Err(format!("Unexpected change storage result: {other:?}").into()),
     }
 
     // Lock and remove the synced vault — succeeds without force and preserves BOTH user files!

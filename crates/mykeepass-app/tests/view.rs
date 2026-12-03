@@ -259,7 +259,10 @@ fn software_layouts_about_and_s1_workspace() -> Result<(), Box<dyn std::error::E
     let mut cache = ProjectionCache::default();
     let page = ProjectionRequest::initial().build_page(&vault, &mut cache)?;
 
-    ui.set_vault_provider_label("Local file · offline copy".into());
+    ui.set_vault_provider_label("Local file".into());
+    ui.set_sync_state("synced".into());
+    ui.set_sync_label("Synced".into());
+    ui.set_sync_detail("Up to date · 14:32".into());
     ui.set_notice("Vault unlocked".into());
     apply_workspace_page(&ui, &page);
     ui.set_screen("workspace".into());
@@ -273,6 +276,26 @@ fn software_layouts_about_and_s1_workspace() -> Result<(), Box<dyn std::error::E
 
     let ws_light = render(&window, 1160, 760);
     capture("s1-workspace-light", &ws_light)?;
+
+    ui.set_sync_state("syncing".into());
+    ui.set_sync_label("Syncing…".into());
+    ui.set_sync_detail("Checking & reconciling with storage…".into());
+    let ws_syncing = render(&window, 1160, 760);
+    assert_ne!(ws_light.as_bytes(), ws_syncing.as_bytes());
+    capture("s1-workspace-syncing", &ws_syncing)?;
+
+    ui.set_sync_state("error".into());
+    ui.set_sync_label("Sync failed".into());
+    ui.set_sync_detail("WebDAV server unreachable (connection refused)".into());
+    ui.set_error("Sync failed: WebDAV server unreachable (connection refused)".into());
+    let ws_sync_err = render(&window, 1160, 760);
+    assert_ne!(ws_syncing.as_bytes(), ws_sync_err.as_bytes());
+    capture("s1-workspace-sync-error", &ws_sync_err)?;
+
+    ui.set_error("".into());
+    ui.set_sync_state("synced".into());
+    ui.set_sync_label("Synced".into());
+    ui.set_sync_detail("Up to date · 14:32".into());
 
     ui.set_dark(true);
     let ws_dark = render(&window, 1160, 760);
@@ -334,6 +357,9 @@ fn software_layouts_about_and_s1_workspace() -> Result<(), Box<dyn std::error::E
     settings_dlg.set_biometric_enrolled(false);
     settings_dlg.set_biometric_status("Biometrics available · not enrolled for this vault".into());
     settings_dlg.set_vault_provider_label("Local file · offline copy".into());
+    settings_dlg.set_sync_state("pending".into());
+    settings_dlg.set_sync_label("Pending sync".into());
+    settings_dlg.set_sync_detail("Local changes waiting to sync".into());
     settings_dlg.show()?;
     let settings_gen = render(&settings_win, 640, 500);
     capture("s3-settings-general", &settings_gen)?;
