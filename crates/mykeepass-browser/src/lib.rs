@@ -437,7 +437,11 @@ mod tests {
     #[tokio::test]
     async fn ipc_server_round_trip_on_isolated_socket() -> Result<(), BrowserError> {
         let dir = temp_test_dir("ipc");
-        let socket_path = dir.join("b.sock");
+        #[cfg(unix)]
+        let socket_path = dir.join("ipc").join("b.sock");
+        #[cfg(windows)]
+        let socket_path =
+            PathBuf::from(format!(r"\\.\pipe\mykeepass-test-{}", uuid::Uuid::new_v4()));
         let worker = make_unlocked_worker(&dir);
         let vault_port = Arc::new(VaultWorkerBrowserPort::new(worker));
         let handler = Arc::new(BrowserProtocolHandler::new(
@@ -445,7 +449,8 @@ mod tests {
             Arc::new(AutoApproveGate),
         ));
 
-        let server = BrowserIpcServer::bind(socket_path.clone(), handler)?;
+        let server = BrowserIpcServer::bind(socket_path.clone(), Arc::clone(&handler))?;
+        assert!(BrowserIpcServer::bind(socket_path.clone(), handler).is_err());
 
         let name = socket_path
             .as_os_str()
@@ -474,6 +479,14 @@ mod tests {
         assert!(resp["publicKey"].as_str().is_some());
 
         server.shutdown().await;
+        assert!(matches!(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                read_ipc_frame(&mut reader)
+            )
+            .await,
+            Ok(Ok(None) | Err(_))
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }

@@ -101,6 +101,16 @@ pub struct BrowserGroupNode {
 /// Implemented by [`VaultWorkerBrowserPort`] for production vaults and injectable for tests.
 #[async_trait]
 pub trait BrowserVaultPort: Send + Sync {
+    /// Captures the active vault for the lifetime of a browser session.
+    fn pin_session(&self) -> Option<Arc<dyn BrowserVaultPort>> {
+        None
+    }
+
+    /// Returns whether a captured session may still serve requests.
+    fn is_current(&self) -> bool {
+        true
+    }
+
     /// Returns `true` if a vault is currently unlocked.
     async fn is_unlocked(&self) -> bool;
 
@@ -148,6 +158,7 @@ pub trait BrowserVaultPort: Send + Sync {
 pub struct VaultWorkerBrowserPort {
     worker: Arc<VaultWorker>,
     on_lock: Option<Arc<dyn Fn() + Send + Sync>>,
+    is_current: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
 impl VaultWorkerBrowserPort {
@@ -157,6 +168,7 @@ impl VaultWorkerBrowserPort {
         Self {
             worker,
             on_lock: None,
+            is_current: None,
         }
     }
 
@@ -166,151 +178,168 @@ impl VaultWorkerBrowserPort {
         self.on_lock = Some(cb);
         self
     }
+
+    /// Checks session validity inside the serialized worker before touching the vault.
+    #[must_use]
+    pub fn with_session_guard(mut self, is_current: Arc<dyn Fn() -> bool + Send + Sync>) -> Self {
+        self.is_current = Some(is_current);
+        self
+    }
+
+    async fn run<T, F>(&self, operation: F) -> Result<T, mykeepass_core::VaultError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut mykeepass_core::VaultService) -> Result<T, mykeepass_core::VaultError>
+            + Send
+            + 'static,
+    {
+        let is_current = self.is_current.clone();
+        self.worker
+            .run(move |vault| {
+                if is_current.is_some_and(|check| !check()) {
+                    return Err(mykeepass_core::VaultError::Locked);
+                }
+                operation(vault)
+            })
+            .await
+    }
 }
 
 #[async_trait]
 impl BrowserVaultPort for VaultWorkerBrowserPort {
     async fn is_unlocked(&self) -> bool {
-        self.worker
-            .run(|svc| Ok(svc.is_unlocked()))
-            .await
-            .unwrap_or(false)
+        self.run(|svc| Ok(svc.is_unlocked())).await.unwrap_or(false)
     }
 
     async fn database_hash(&self) -> Result<String, BrowserError> {
-        self.worker
-            .run(|svc| {
-                let db = svc.database()?;
-                Ok(compute_database_hash(db))
-            })
-            .await
-            .map_err(|_| BrowserError::VaultLocked)
+        self.run(|svc| {
+            let db = svc.database()?;
+            Ok(compute_database_hash(db))
+        })
+        .await
+        .map_err(|_| BrowserError::VaultLocked)
     }
 
     async fn list_associations(&self) -> Result<Vec<BrowserAssociation>, BrowserError> {
-        self.worker
-            .run(|svc| {
-                let db = svc.database()?;
-                Ok(load_associations(&db.root.custom_data))
-            })
-            .await
-            .map_err(|_| BrowserError::VaultLocked)
+        self.run(|svc| {
+            let db = svc.database()?;
+            Ok(load_associations(&db.root.custom_data))
+        })
+        .await
+        .map_err(|_| BrowserError::VaultLocked)
     }
 
     async fn save_association(&self, assoc: BrowserAssociation) -> Result<(), BrowserError> {
-        self.worker
-            .run(move |svc| {
-                svc.update_root_custom_data(|custom_data| {
-                    upsert_association(custom_data, &assoc).map_err(|e| {
-                        mykeepass_core::VaultError::InvalidGroupOperation(e.to_string())
-                    })
-                })?;
-                svc.save()?;
-                Ok(())
-            })
-            .await
-            .map_err(|e| BrowserError::Protocol(format!("failed to save association: {e}")))
+        self.run(move |svc| {
+            svc.update_root_custom_data(|custom_data| {
+                upsert_association(custom_data, &assoc)
+                    .map_err(|e| mykeepass_core::VaultError::InvalidGroupOperation(e.to_string()))
+            })?;
+            svc.save()?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| BrowserError::Protocol(format!("failed to save association: {e}")))
     }
 
     async fn find_logins(&self, url: &str) -> Result<Vec<BrowserLoginEntry>, BrowserError> {
         let target_host = extract_match_host(url);
         let url_owned = url.to_owned();
-        self.worker
-            .run(move |svc| {
-                let db = svc.database()?;
-                let recycle_uuid = db
-                    .meta
-                    .recycle_bin_enabled
-                    .then_some(db.meta.recycle_bin_uuid);
-                let mut results = Vec::new();
-                collect_matching_logins(
-                    &db.root,
-                    recycle_uuid,
-                    &url_owned,
-                    target_host.as_deref(),
-                    &mut results,
-                );
-                Ok(results)
-            })
-            .await
-            .map_err(|_| BrowserError::VaultLocked)
+        self.run(move |svc| {
+            let db = svc.database()?;
+            let recycle_uuid = db
+                .meta
+                .recycle_bin_enabled
+                .then_some(db.meta.recycle_bin_uuid);
+            let mut results = Vec::new();
+            collect_matching_logins(
+                &db.root,
+                recycle_uuid,
+                &url_owned,
+                target_host.as_deref(),
+                &mut results,
+            );
+            Ok(results)
+        })
+        .await
+        .map_err(|_| BrowserError::VaultLocked)
     }
 
     async fn save_login(&self, req: SetLoginRequest) -> Result<Uuid, BrowserError> {
-        self.worker
-            .run(move |svc| {
-                let uuid = if let Some(existing_uuid) = req.entry_uuid {
-                    svc.update_entry(existing_uuid, |entry| {
-                        entry.set_plain_field(FIELD_USERNAME, req.username.clone());
-                        entry.set_protected_field(FIELD_PASSWORD, req.password.clone());
-                        if !req.url.trim().is_empty() {
-                            entry.set_plain_field(FIELD_URL, req.url.clone());
-                        }
-                    })?;
-                    existing_uuid
-                } else {
-                    let db = svc.database()?;
-                    let target_group = req
-                        .group_name
-                        .as_deref()
-                        .and_then(|name| find_group_by_name(&db.root, name))
-                        .unwrap_or(db.root.uuid);
+        self.run(move |svc| {
+            let uuid = if let Some(existing_uuid) = req.entry_uuid {
+                svc.update_entry(existing_uuid, |entry| {
+                    entry.set_plain_field(FIELD_USERNAME, req.username.clone());
+                    entry.set_protected_field(FIELD_PASSWORD, req.password.clone());
+                    if !req.url.trim().is_empty() {
+                        entry.set_plain_field(FIELD_URL, req.url.clone());
+                    }
+                })?;
+                existing_uuid
+            } else {
+                let db = svc.database()?;
+                let target_group = req
+                    .group_name
+                    .as_deref()
+                    .and_then(|name| find_group_by_name(&db.root, name))
+                    .unwrap_or(db.root.uuid);
 
-                    let title = extract_match_host(&req.url).unwrap_or_else(|| req.url.clone());
-                    let mut entry = Entry::new();
-                    entry.set_plain_field(FIELD_TITLE, title);
-                    entry.set_plain_field(FIELD_USERNAME, req.username);
-                    entry.set_protected_field(FIELD_PASSWORD, req.password);
-                    entry.set_plain_field(FIELD_URL, req.url);
-                    svc.add_entry(target_group, entry)?
-                };
-                svc.save()?;
-                Ok(uuid)
-            })
-            .await
-            .map_err(|e| BrowserError::Protocol(format!("failed to save login: {e}")))
+                let title = extract_match_host(&req.url).unwrap_or_else(|| req.url.clone());
+                let mut entry = Entry::new();
+                entry.set_plain_field(FIELD_TITLE, title);
+                entry.set_plain_field(FIELD_USERNAME, req.username);
+                entry.set_protected_field(FIELD_PASSWORD, req.password);
+                entry.set_plain_field(FIELD_URL, req.url);
+                svc.add_entry(target_group, entry)?
+            };
+            svc.save()?;
+            Ok(uuid)
+        })
+        .await
+        .map_err(|e| BrowserError::Protocol(format!("failed to save login: {e}")))
     }
 
     async fn list_groups(&self) -> Result<(String, Vec<BrowserGroupNode>), BrowserError> {
-        self.worker
-            .run(|svc| {
-                let db = svc.database()?;
-                let recycle_uuid = db
-                    .meta
-                    .recycle_bin_enabled
-                    .then_some(db.meta.recycle_bin_uuid);
-                let root_name = db.root.name.clone();
-                let children = build_group_nodes(&db.root, recycle_uuid);
-                Ok((root_name, children))
-            })
-            .await
-            .map_err(|_| BrowserError::VaultLocked)
+        self.run(|svc| {
+            let db = svc.database()?;
+            let recycle_uuid = db
+                .meta
+                .recycle_bin_enabled
+                .then_some(db.meta.recycle_bin_uuid);
+            let root_name = db.root.name.clone();
+            let children = build_group_nodes(&db.root, recycle_uuid);
+            Ok((root_name, children))
+        })
+        .await
+        .map_err(|_| BrowserError::VaultLocked)
     }
 
     async fn create_group(&self, name: &str) -> Result<(String, Uuid), BrowserError> {
         let name_owned = name.trim().to_owned();
-        self.worker
-            .run(move |svc| {
-                let root_uuid = svc.database()?.root.uuid;
-                let uuid = svc.create_group(root_uuid, name_owned.clone())?;
-                svc.save()?;
-                Ok((name_owned, uuid))
-            })
-            .await
-            .map_err(|e| BrowserError::Protocol(format!("failed to create group: {e}")))
+        self.run(move |svc| {
+            let root_uuid = svc.database()?.root.uuid;
+            let uuid = svc.create_group(root_uuid, name_owned.clone())?;
+            svc.save()?;
+            Ok((name_owned, uuid))
+        })
+        .await
+        .map_err(|e| BrowserError::Protocol(format!("failed to create group: {e}")))
     }
 
     async fn lock_database(&self) -> Result<(), BrowserError> {
-        self.worker
-            .run(|svc| {
-                svc.lock();
-                Ok(())
-            })
-            .await
-            .map_err(|e| BrowserError::Protocol(format!("failed to lock database: {e}")))?;
         if let Some(cb) = &self.on_lock {
+            if self.is_current.as_ref().is_some_and(|check| !check()) {
+                return Err(BrowserError::VaultLocked);
+            }
             cb();
+            return Ok(());
         }
+        self.run(|svc| {
+            svc.lock();
+            Ok(())
+        })
+        .await
+        .map_err(|e| BrowserError::Protocol(format!("failed to lock database: {e}")))?;
         Ok(())
     }
 
@@ -321,25 +350,18 @@ impl BrowserVaultPort for VaultWorkerBrowserPort {
     ) -> Result<Vec<(Uuid, String, PasskeyRecord)>, BrowserError> {
         let rp_owned = rp_id.to_owned();
         let allow_owned = allow_credential_ids.to_vec();
-        self.worker
-            .run(move |svc| {
-                let db = svc.database()?;
-                let recycle_uuid = db
-                    .meta
-                    .recycle_bin_enabled
-                    .then_some(db.meta.recycle_bin_uuid);
-                let mut out = Vec::new();
-                collect_matching_passkeys(
-                    &db.root,
-                    recycle_uuid,
-                    &rp_owned,
-                    &allow_owned,
-                    &mut out,
-                );
-                Ok(out)
-            })
-            .await
-            .map_err(|_| BrowserError::VaultLocked)
+        self.run(move |svc| {
+            let db = svc.database()?;
+            let recycle_uuid = db
+                .meta
+                .recycle_bin_enabled
+                .then_some(db.meta.recycle_bin_uuid);
+            let mut out = Vec::new();
+            collect_matching_passkeys(&db.root, recycle_uuid, &rp_owned, &allow_owned, &mut out);
+            Ok(out)
+        })
+        .await
+        .map_err(|_| BrowserError::VaultLocked)
     }
 
     async fn save_passkey(
@@ -348,27 +370,26 @@ impl BrowserVaultPort for VaultWorkerBrowserPort {
         title: String,
         url: String,
     ) -> Result<Uuid, BrowserError> {
-        self.worker
-            .run(move |svc| {
-                let root_uuid = svc.database()?.root.uuid;
-                let attrs = record.to_attributes();
-                let mut entry = Entry::new();
-                entry.set_plain_field(FIELD_TITLE, title);
-                entry.set_plain_field(FIELD_USERNAME, record.username.clone());
-                entry.set_plain_field(FIELD_URL, url);
-                for (k, v) in attrs.plain {
-                    entry.set_plain_field(k, v);
-                }
-                entry.set_protected_field(
-                    attrs.protected_private_key.0,
-                    SecretString::from(attrs.protected_private_key.1.to_string()),
-                );
-                let uuid = svc.add_entry(root_uuid, entry)?;
-                svc.save()?;
-                Ok(uuid)
-            })
-            .await
-            .map_err(|e| BrowserError::Protocol(format!("failed to save passkey: {e}")))
+        self.run(move |svc| {
+            let root_uuid = svc.database()?.root.uuid;
+            let attrs = record.to_attributes();
+            let mut entry = Entry::new();
+            entry.set_plain_field(FIELD_TITLE, title);
+            entry.set_plain_field(FIELD_USERNAME, record.username.clone());
+            entry.set_plain_field(FIELD_URL, url);
+            for (k, v) in attrs.plain {
+                entry.set_plain_field(k, v);
+            }
+            entry.set_protected_field(
+                attrs.protected_private_key.0,
+                SecretString::from(attrs.protected_private_key.1.to_string()),
+            );
+            let uuid = svc.add_entry(root_uuid, entry)?;
+            svc.save()?;
+            Ok(uuid)
+        })
+        .await
+        .map_err(|e| BrowserError::Protocol(format!("failed to save passkey: {e}")))
     }
 }
 
@@ -396,8 +417,25 @@ impl BrowserProtocolHandler {
         };
 
         match action {
-            "change-public-keys" => Self::handle_change_public_keys(session, &envelope),
-            "lock-database" => self.handle_lock_database().await,
+            "change-public-keys" => {
+                *session = BrowserSession::new();
+                let response = Self::handle_change_public_keys(session, &envelope);
+                session.vault = self.vault.pin_session();
+                response
+            }
+            "lock-database" if session.client_id().is_none() => error_response(
+                action,
+                ERR_CLIENT_PUBLIC_KEY_NOT_RECEIVED,
+                "Key exchange required",
+            ),
+            "lock-database" => {
+                let Some(vault) = &session.vault else {
+                    return self.handle_lock_database().await;
+                };
+                Self::new(Arc::clone(vault), Arc::clone(&self.approval))
+                    .handle_lock_database()
+                    .await
+            }
             "get-databasehash"
             | "associate"
             | "test-associate"
@@ -408,8 +446,26 @@ impl BrowserProtocolHandler {
             | "create-new-group"
             | "passkeys-register"
             | "passkeys-get" => {
-                self.handle_encrypted_action(session, action, &envelope)
-                    .await
+                if session.vault.is_none() {
+                    session.vault = self.vault.pin_session();
+                }
+                let Some(vault) = session.vault.clone() else {
+                    return self
+                        .handle_encrypted_action(session, action, &envelope)
+                        .await;
+                };
+                if !vault.is_current() {
+                    return error_response(action, ERR_DATABASE_NOT_OPENED, "Vault session ended");
+                }
+                let scoped = Self::new(Arc::clone(&vault), Arc::clone(&self.approval));
+                let response = scoped
+                    .handle_encrypted_action(session, action, &envelope)
+                    .await;
+                if vault.is_current() {
+                    response
+                } else {
+                    error_response(action, ERR_DATABASE_NOT_OPENED, "Vault session ended")
+                }
             }
             other => error_response(other, ERR_INCORRECT_ACTION, "Unsupported action"),
         }

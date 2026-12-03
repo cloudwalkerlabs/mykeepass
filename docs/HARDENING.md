@@ -8,6 +8,8 @@ Protect decrypted vault contents, passkey private keys, WebDAV credentials, and 
 
 ### 1. Revoke sessions on lock, quit, and browser disable
 
+**Browser IPC implemented.** Connections are tracked and revoked during listener shutdown. Each browser session pins a vault, and the worker rejects admissions after revocation. IPC now limits connections, incomplete frames, writes, and outstanding approvals. Unix endpoints live in private directories protected by a per-endpoint lock. Windows uses an owner-only pipe ACL. Local IPC and protocol tests passed in isolation. Native macOS and Windows verification and the desktop lifecycle work remain open.
+
 The IPC listener enforces a 4 MiB frame limit. Accepted connections run in detached tasks beyond listener shutdown. Unix socket permission setup logs a warning on failure and continues. The controller already advances the session epoch on lock. The parity checklist still records gaps around admitted saves, mutations, and clipboard cleanup. [IPC listener](../crates/mykeepass-browser/src/ipc.rs) · [Controller](../crates/mykeepass-app-model/src/controller.rs) · [Slint parity](SLINT_PARITY.md)
 
 - Track and cancel accepted connections on disable and quit. Bind each authorized vault operation and approval to its vault session, checking again at the point of secret delivery or mutation admission. Bound concurrent connections and pending approvals, and apply deadlines to incomplete frames while preserving normal extension reconnects.

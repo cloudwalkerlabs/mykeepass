@@ -7,7 +7,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash as _, Hasher as _};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
 use mykeepass_app_model::{AppCommand, AppController};
@@ -18,7 +18,7 @@ use mykeepass_browser::{
     ManifestState, PendingApprovalEnvelope, SetLoginRequest, VaultWorkerBrowserPort,
     default_socket_path,
 };
-use mykeepass_core::VaultWorker;
+use mykeepass_core::{VaultService, VaultWorker};
 use mykeepass_desktop_config::AppPaths;
 use mykeepass_passkey::PasskeyRecord;
 use mykeepass_slint_view::{
@@ -71,21 +71,15 @@ pub fn socket_path_for_paths(paths: &AppPaths) -> PathBuf {
         return default_socket_path();
     }
 
-    #[cfg(unix)]
-    {
-        let candidate = paths.config_dir.join("browser.sock");
-        if candidate.as_os_str().len() < 96 {
-            return candidate;
-        }
-    }
-
     let mut hasher = DefaultHasher::new();
     paths.config_dir.hash(&mut hasher);
     let id = hasher.finish();
 
     #[cfg(unix)]
     {
-        std::env::temp_dir().join(format!("mkp-b-{id:016x}.sock"))
+        std::env::temp_dir()
+            .join(format!("mkp-b-{id:016x}"))
+            .join("browser.sock")
     }
     #[cfg(windows)]
     {
@@ -97,33 +91,64 @@ pub fn socket_path_for_paths(paths: &AppPaths) -> PathBuf {
 /// vault session and notifies background sync + UI projection on browser mutations.
 pub struct ControllerBrowserVaultPort {
     controller: Arc<AppController>,
+    session: Option<(u64, Weak<tokio::sync::Mutex<VaultService>>)>,
 }
 
 impl ControllerBrowserVaultPort {
     /// Wraps `controller` for browser IPC handling across lock/unlock transitions.
     #[must_use]
     pub const fn new(controller: Arc<AppController>) -> Self {
-        Self { controller }
+        Self {
+            controller,
+            session: None,
+        }
     }
 
     fn active_port(&self) -> Result<VaultWorkerBrowserPort, BrowserError> {
-        let vault = self
-            .controller
-            .active_vault()
-            .ok_or(BrowserError::VaultLocked)?;
+        let (epoch, vault) = self.session.clone().ok_or(BrowserError::VaultLocked)?;
+        let active = vault.upgrade().ok_or(BrowserError::VaultLocked)?;
         let ctrl = Arc::clone(&self.controller);
+        let guard_ctrl = Arc::clone(&ctrl);
         Ok(
-            VaultWorkerBrowserPort::new(Arc::new(VaultWorker::new(vault))).with_lock_callback(
-                Arc::new(move || {
+            VaultWorkerBrowserPort::new(Arc::new(VaultWorker::new(active)))
+                .with_session_guard(Arc::new(move || {
+                    session_is_current(&guard_ctrl, epoch, &vault)
+                }))
+                .with_lock_callback(Arc::new(move || {
                     ctrl.submit(AppCommand::LockVault);
-                }),
-            ),
+                })),
         )
     }
 }
 
+fn session_is_current(
+    controller: &AppController,
+    epoch: u64,
+    vault: &Weak<tokio::sync::Mutex<VaultService>>,
+) -> bool {
+    controller.session_epoch() == epoch
+        && controller
+            .active_vault()
+            .is_some_and(|current| Weak::ptr_eq(&Arc::downgrade(&current), vault))
+}
+
 #[async_trait]
 impl BrowserVaultPort for ControllerBrowserVaultPort {
+    fn pin_session(&self) -> Option<Arc<dyn BrowserVaultPort>> {
+        let epoch = self.controller.session_epoch();
+        let vault = self.controller.active_vault()?;
+        Some(Arc::new(Self {
+            controller: Arc::clone(&self.controller),
+            session: Some((epoch, Arc::downgrade(&vault))),
+        }))
+    }
+
+    fn is_current(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|(epoch, vault)| session_is_current(&self.controller, *epoch, vault))
+    }
+
     async fn is_unlocked(&self) -> bool {
         let Ok(port) = self.active_port() else {
             return false;
@@ -141,7 +166,9 @@ impl BrowserVaultPort for ControllerBrowserVaultPort {
 
     async fn save_association(&self, assoc: BrowserAssociation) -> Result<(), BrowserError> {
         self.active_port()?.save_association(assoc).await?;
-        self.controller.notify_external_vault_change();
+        if self.is_current() {
+            self.controller.notify_external_vault_change();
+        }
         Ok(())
     }
 
@@ -151,7 +178,9 @@ impl BrowserVaultPort for ControllerBrowserVaultPort {
 
     async fn save_login(&self, req: SetLoginRequest) -> Result<Uuid, BrowserError> {
         let uuid = self.active_port()?.save_login(req).await?;
-        self.controller.notify_external_vault_change();
+        if self.is_current() {
+            self.controller.notify_external_vault_change();
+        }
         Ok(uuid)
     }
 
@@ -161,7 +190,9 @@ impl BrowserVaultPort for ControllerBrowserVaultPort {
 
     async fn create_group(&self, name: &str) -> Result<(String, Uuid), BrowserError> {
         let created = self.active_port()?.create_group(name).await?;
-        self.controller.notify_external_vault_change();
+        if self.is_current() {
+            self.controller.notify_external_vault_change();
+        }
         Ok(created)
     }
 
@@ -186,7 +217,9 @@ impl BrowserVaultPort for ControllerBrowserVaultPort {
         url: String,
     ) -> Result<Uuid, BrowserError> {
         let uuid = self.active_port()?.save_passkey(record, title, url).await?;
-        self.controller.notify_external_vault_change();
+        if self.is_current() {
+            self.controller.notify_external_vault_change();
+        }
         Ok(uuid)
     }
 }
@@ -444,6 +477,16 @@ impl BrowserApprovalQueue {
     /// Enqueues an incoming browser approval request and displays it in a native dialog if idle.
     pub fn enqueue(queue: &Rc<RefCell<Self>>, ui: &AppWindow, envelope: PendingApprovalEnvelope) {
         let mut this = queue.borrow_mut();
+        if envelope.respond.is_closed() || this.pending.len() >= 15 {
+            return;
+        }
+        if this
+            .active
+            .as_ref()
+            .is_some_and(|active| active.respond.is_closed())
+        {
+            this.deny_all();
+        }
         if this.active.is_none() {
             let dialog = this.ensure_dialog(queue, ui);
             if let Some(dialog) = dialog {

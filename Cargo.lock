@@ -3764,6 +3764,7 @@ dependencies = [
  "mykeepass-kdbx",
  "mykeepass-passkey",
  "rand 0.8.8",
+ "rustix 1.1.6",
  "salsa20",
  "secrecy",
  "serde",
@@ -3774,6 +3775,7 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
+ "widestring",
  "x25519-dalek",
  "zeroize",
 ]
@@ -3899,6 +3901,7 @@ name = "mykeepass-proxy"
 version = "0.1.0"
 dependencies = [
  "interprocess",
+ "rustix 1.1.6",
 ]
 
 [[package]]

@@ -88,6 +88,7 @@ pub struct BrowserSession {
     server_public: PublicKey,
     client_public: Option<PublicKey>,
     client_id: Option<String>,
+    pub(crate) vault: Option<std::sync::Arc<dyn crate::protocol::BrowserVaultPort>>,
 }
 
 impl std::fmt::Debug for BrowserSession {
@@ -118,6 +119,7 @@ impl BrowserSession {
             server_public,
             client_public: None,
             client_id: None,
+            vault: None,
         }
     }
 

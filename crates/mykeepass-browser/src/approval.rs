@@ -116,13 +116,16 @@ impl ApprovalGate for ChannelApprovalGate {
         let (respond, rx) = oneshot::channel();
         if self
             .tx
-            .send(PendingApprovalEnvelope { request, respond })
-            .await
+            .try_send(PendingApprovalEnvelope { request, respond })
             .is_err()
         {
             return ApprovalDecision::Denied;
         }
-        rx.await.unwrap_or(ApprovalDecision::Denied)
+        tokio::time::timeout(std::time::Duration::from_secs(60), rx)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or(ApprovalDecision::Denied)
     }
 }
 

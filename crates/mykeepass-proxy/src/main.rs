@@ -66,9 +66,14 @@ fn default_socket_path() -> PathBuf {
         if let Ok(runtime) = std::env::var("XDG_RUNTIME_DIR")
             && !runtime.is_empty()
         {
-            return PathBuf::from(runtime).join("mykeepass-browser.sock");
+            return PathBuf::from(runtime)
+                .join("mykeepass-browser")
+                .join("browser.sock");
         }
-        std::env::temp_dir().join("mykeepass-browser.sock")
+        let uid = rustix::process::geteuid().as_raw();
+        std::env::temp_dir()
+            .join(format!("mkp-browser-{uid}"))
+            .join("browser.sock")
     }
     #[cfg(windows)]
     {
