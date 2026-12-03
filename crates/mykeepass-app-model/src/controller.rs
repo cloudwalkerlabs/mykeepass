@@ -56,6 +56,8 @@ pub struct RegistryVaultSummary {
 pub struct StartupSnapshot {
     /// Configured dark theme preference.
     pub dark: bool,
+    /// Whether browser Native Messaging IPC integration is enabled in config.
+    pub browser_integration_enabled: bool,
     /// Zero-based registry page, clamped after removals.
     pub page: i32,
     /// Total registry pages (at least 1).
@@ -448,6 +450,8 @@ pub enum AppEvent {
         op_id: u64,
         /// `true` when triggered automatically in the background rather than by a manual click.
         is_background: bool,
+        /// `true` when reconciliation modified the local vault database (pulled or merged).
+        workspace_changed: bool,
         /// Updated sync status after reconciliation.
         sync_status: SyncStatusInfo,
         /// Updated notice + workspace page, or user-facing error.
@@ -577,6 +581,7 @@ struct ActiveSession {
     cache: Arc<StdMutex<ProjectionCache>>,
     last_query: Arc<StdMutex<ProjectionRequest>>,
     managed: Arc<StdMutex<ManagedSync>>,
+    sync_session: Arc<StdMutex<mykeepass_sync::SyncSessionState>>,
     sync_lock: Arc<AsyncMutex<()>>,
     local_change_notify: Arc<Notify>,
     shutdown_tx: watch::Sender<bool>,
@@ -620,6 +625,7 @@ pub struct AppController {
     use_fast_test_kdf: bool,
     session_epoch: Arc<AtomicU64>,
     next_op_id: Arc<AtomicU64>,
+    latest_query_id: Arc<AtomicU64>,
     unlock_in_flight: Arc<AtomicBool>,
     unlock_cancelled: Arc<AtomicBool>,
     active_session: Arc<StdMutex<Option<ActiveSession>>>,
@@ -665,6 +671,7 @@ impl AppController {
             use_fast_test_kdf: config.use_fast_test_kdf,
             session_epoch: Arc::new(AtomicU64::new(1)),
             next_op_id: Arc::new(AtomicU64::new(1)),
+            latest_query_id: Arc::new(AtomicU64::new(0)),
             unlock_in_flight: Arc::new(AtomicBool::new(false)),
             unlock_cancelled: Arc::new(AtomicBool::new(false)),
             active_session: Arc::new(StdMutex::new(None)),
@@ -693,6 +700,42 @@ impl AppController {
     #[must_use]
     pub fn session_epoch(&self) -> u64 {
         self.session_epoch.load(Ordering::Acquire)
+    }
+
+    /// Returns a handle to the controller's Tokio runtime, if still active.
+    #[must_use]
+    pub fn runtime_handle(&self) -> Option<tokio::runtime::Handle> {
+        self.runtime.as_ref().map(|rt| rt.handle().clone())
+    }
+
+    /// Returns the authoritative unlocked [`VaultService`] mutex for the active
+    /// session, or `None` when the vault is locked.
+    #[must_use]
+    pub fn active_vault(&self) -> Option<Arc<AsyncMutex<VaultService>>> {
+        self.active_session
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|s| Arc::clone(&s.vault)))
+    }
+
+    /// Notifies background sync and refreshes the active workspace projection
+    /// after an external component (such as browser integration) mutates the vault.
+    pub fn notify_external_vault_change(&self) {
+        let req = {
+            let Ok(guard) = self.active_session.lock() else {
+                return;
+            };
+            let Some(session) = guard.as_ref() else {
+                return;
+            };
+            session.local_change_notify.notify_one();
+            session
+                .last_query
+                .lock()
+                .map_or_else(|_| ProjectionRequest::initial(), |q| q.clone())
+        };
+        let op_id = self.next_op_id.fetch_add(1, Ordering::AcqRel);
+        self.spawn_query(op_id, req);
     }
 
     /// Submits a typed [`AppCommand`] without blocking the calling thread.
@@ -1050,6 +1093,7 @@ impl AppController {
                         cache: Arc::clone(&session.cache),
                         last_query: Arc::clone(&session.last_query),
                         managed: Arc::clone(&session.managed),
+                        sync_session: Arc::clone(&session.sync_session),
                         sync_lock: Arc::clone(&session.sync_lock),
                         local_change_notify: Arc::clone(&session.local_change_notify),
                         shutdown_rx: session.shutdown_tx.subscribe(),
@@ -1101,24 +1145,41 @@ impl AppController {
         if let Ok(mut q) = last_query.lock() {
             *q = request.clone();
         }
+        self.latest_query_id.store(op_id, Ordering::Release);
+        let latest_query_id = Arc::clone(&self.latest_query_id);
         let session_epoch = Arc::clone(&self.session_epoch);
         let sink = Arc::clone(&self.sink);
 
         self.spawn_task(async move {
+            // Skip superseded queries before acquiring the vault lock.
+            if latest_query_id.load(Ordering::Acquire) != op_id
+                || session_epoch.load(Ordering::Acquire) != epoch
+            {
+                return;
+            }
+            let latest_in_worker = Arc::clone(&latest_query_id);
+            let epoch_in_worker = Arc::clone(&session_epoch);
             let result = VaultWorker::new(vault)
                 .run(move |service| {
+                    if latest_in_worker.load(Ordering::Acquire) != op_id
+                        || epoch_in_worker.load(Ordering::Acquire) != epoch
+                    {
+                        return Ok(None);
+                    }
                     let mut cache_guard = cache
                         .lock()
                         .map_err(|_| mykeepass_core::VaultError::WorkerFailed)?;
-                    request.build_page(service, &mut cache_guard)
+                    request.build_page(service, &mut cache_guard).map(Some)
                 })
                 .await;
 
-            // Reject late projection results after lock or session change.
-            if session_epoch.load(Ordering::Acquire) != epoch {
+            // Reject late or superseded projection results after lock or newer query.
+            if session_epoch.load(Ordering::Acquire) != epoch
+                || latest_query_id.load(Ordering::Acquire) != op_id
+            {
                 return;
             }
-            if let Ok(page) = result {
+            if let Ok(Some(page)) = result {
                 sink(AppEvent::WorkspaceProjected { epoch, op_id, page });
             }
         });
@@ -1494,7 +1555,7 @@ impl AppController {
     #[allow(clippy::too_many_lines)]
     fn spawn_sync_now(&self, op_id: u64, webdav_secret: SecretString) {
         let epoch = self.session_epoch();
-        let (vault, cache, last_query, managed_arc, sync_lock) = {
+        let (vault, cache, last_query, managed_arc, sync_session, sync_lock) = {
             let Ok(guard) = self.active_session.lock() else {
                 return;
             };
@@ -1504,6 +1565,7 @@ impl AppController {
                     epoch,
                     op_id,
                     is_background: false,
+                    workspace_changed: false,
                     sync_status: SyncStatusInfo::error(err.clone()),
                     result: Err(err),
                 });
@@ -1514,6 +1576,7 @@ impl AppController {
                 Arc::clone(&session.cache),
                 Arc::clone(&session.last_query),
                 Arc::clone(&session.managed),
+                Arc::clone(&session.sync_session),
                 Arc::clone(&session.sync_lock),
             )
         };
@@ -1531,6 +1594,7 @@ impl AppController {
                 cache,
                 last_query,
                 managed: managed_arc,
+                sync_session,
                 sync_lock,
                 secrets,
                 session_epoch,
@@ -1548,7 +1612,7 @@ impl AppController {
         webdav_secret: SecretString,
     ) {
         let epoch = self.session_epoch();
-        let (vault, cache, last_query, managed_arc, sync_lock) = {
+        let (vault, cache, last_query, managed_arc, sync_session_arc, sync_lock) = {
             let Ok(guard) = self.active_session.lock() else {
                 return;
             };
@@ -1566,6 +1630,7 @@ impl AppController {
                 Arc::clone(&session.cache),
                 Arc::clone(&session.last_query),
                 Arc::clone(&session.managed),
+                Arc::clone(&session.sync_session),
                 Arc::clone(&session.sync_lock),
             )
         };
@@ -1652,12 +1717,13 @@ impl AppController {
             candidate.record.acknowledged_digest = None;
             candidate.record.initial_publication = true;
 
+            let mut next_sync_session = mykeepass_sync::SyncSessionState::default();
             let reconcile_res = candidate
                 .reconcile(
                     &vault,
                     provider.as_ref(),
                     &remote_path,
-                    &mut mykeepass_sync::SyncSessionState::default(),
+                    &mut next_sync_session,
                     None,
                     mykeepass_sync::SyncCycleOptions::default(),
                 )
@@ -1678,6 +1744,10 @@ impl AppController {
                     )),
                 });
                 return;
+            }
+
+            if let Ok(mut guard) = sync_session_arc.lock() {
+                *guard = next_sync_session;
             }
 
             // Updated destination reconciled cleanly — refresh active managed record.
@@ -2069,6 +2139,7 @@ pub fn load_startup_page(paths: &AppPaths, page: i32) -> Result<StartupSnapshot,
 
     Ok(StartupSnapshot {
         dark: config.theme == ThemePreference::Dark,
+        browser_integration_enabled: config.browser_integration_enabled,
         page: page_number,
         pages: page_count,
         vaults,
@@ -2329,12 +2400,32 @@ async fn run_open_managed(
         workspace: initial_page,
     };
 
+    let initial_vault_rev = vault_arc.lock().await.revision();
+    let initial_pending = final_managed.record.initial_publication
+        || final_managed
+            .store
+            .pending(&final_managed.record)
+            .unwrap_or(true);
+    let seeded_sync_session = mykeepass_sync::SyncSessionState {
+        last_synced_etag: final_managed.record.storage_revision.clone(),
+        last_synced_local_revision: (!initial_pending).then_some(initial_vault_rev).flatten(),
+        last_synced_at: final_managed
+            .record
+            .last_success
+            .as_deref()
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.with_timezone(&chrono::Utc)),
+        pending_upload: initial_pending,
+        target_registered: !final_managed.record.initial_publication,
+    };
+
     let (shutdown_tx, _shutdown_rx) = watch::channel(false);
     let session = ActiveSession {
         vault: vault_arc,
         cache: cache_arc,
         last_query: Arc::new(StdMutex::new(ProjectionRequest::initial())),
         managed: Arc::new(StdMutex::new(final_managed)),
+        sync_session: Arc::new(StdMutex::new(seeded_sync_session)),
         sync_lock: Arc::new(AsyncMutex::new(())),
         local_change_notify: Arc::new(Notify::new()),
         shutdown_tx,
@@ -2353,6 +2444,7 @@ struct ReconcileParams {
     cache: Arc<StdMutex<ProjectionCache>>,
     last_query: Arc<StdMutex<ProjectionRequest>>,
     managed: Arc<StdMutex<ManagedSync>>,
+    sync_session: Arc<StdMutex<mykeepass_sync::SyncSessionState>>,
     sync_lock: Arc<AsyncMutex<()>>,
     secrets: Arc<dyn SecretStore>,
     session_epoch: Arc<AtomicU64>,
@@ -2395,6 +2487,7 @@ async fn execute_reconcile_cycle(params: ReconcileParams) -> Result<(), String> 
                     epoch: params.epoch,
                     op_id: params.op_id,
                     is_background: params.is_background,
+                    workspace_changed: false,
                     sync_status: SyncStatusInfo::error(err.clone()),
                     result: Err(err.clone()),
                 });
@@ -2413,7 +2506,10 @@ async fn execute_reconcile_cycle(params: ReconcileParams) -> Result<(), String> 
         status: SyncStatusInfo::syncing("Checking & reconciling with storage…"),
     });
 
-    let mut sync_session = mykeepass_sync::SyncSessionState::default();
+    let mut sync_session = params.sync_session.lock().map_or_else(
+        |_| mykeepass_sync::SyncSessionState::default(),
+        |g| g.clone(),
+    );
     let reconcile_res = managed_copy
         .reconcile(
             &params.vault,
@@ -2426,6 +2522,10 @@ async fn execute_reconcile_cycle(params: ReconcileParams) -> Result<(), String> 
         .await
         .map_err(|e| e.to_string());
 
+    if let Ok(mut g) = params.sync_session.lock() {
+        *g = sync_session.clone();
+    }
+
     if params.session_epoch.load(Ordering::Acquire) != params.epoch {
         return Ok(());
     }
@@ -2437,6 +2537,7 @@ async fn execute_reconcile_cycle(params: ReconcileParams) -> Result<(), String> 
                 epoch: params.epoch,
                 op_id: params.op_id,
                 is_background: params.is_background,
+                workspace_changed: false,
                 sync_status: SyncStatusInfo::error(err.clone()),
                 result: Err(err.clone()),
             });
@@ -2463,6 +2564,11 @@ async fn execute_reconcile_cycle(params: ReconcileParams) -> Result<(), String> 
             g.record = updated;
         }
     }
+
+    let workspace_changed = matches!(
+        outcome.action,
+        mykeepass_sync::SyncAction::PulledRemote | mykeepass_sync::SyncAction::MergedAndUploaded
+    );
 
     let (sync_status, notice) = sync_status_for_outcome(
         &outcome,
@@ -2495,6 +2601,7 @@ async fn execute_reconcile_cycle(params: ReconcileParams) -> Result<(), String> 
             epoch: params.epoch,
             op_id: params.op_id,
             is_background: params.is_background,
+            workspace_changed,
             sync_status: final_status,
             result: page_res.map(|p| (notice, p)),
         });
@@ -2509,6 +2616,7 @@ struct BackgroundSyncContext {
     cache: Arc<StdMutex<ProjectionCache>>,
     last_query: Arc<StdMutex<ProjectionRequest>>,
     managed: Arc<StdMutex<ManagedSync>>,
+    sync_session: Arc<StdMutex<mykeepass_sync::SyncSessionState>>,
     sync_lock: Arc<AsyncMutex<()>>,
     local_change_notify: Arc<Notify>,
     shutdown_rx: watch::Receiver<bool>,
@@ -2618,6 +2726,7 @@ async fn run_background_sync_loop(mut ctx: BackgroundSyncContext) {
             cache: Arc::clone(&ctx.cache),
             last_query: Arc::clone(&ctx.last_query),
             managed: Arc::clone(&ctx.managed),
+            sync_session: Arc::clone(&ctx.sync_session),
             sync_lock: Arc::clone(&ctx.sync_lock),
             secrets: Arc::clone(&ctx.secrets),
             session_epoch: Arc::clone(&ctx.session_epoch),

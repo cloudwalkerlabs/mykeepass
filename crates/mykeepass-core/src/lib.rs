@@ -25,7 +25,7 @@ pub use crate::platform::{
     DEFAULT_MAX_BACKUPS, LocalBackupStore, SecretStore,
 };
 pub use crate::search::{SearchHit, SearchOptions, search_database};
-pub use crate::vault::{MasterCredentials, VaultService};
+pub use crate::vault::{MasterCredentials, VaultCryptoContext, VaultService};
 pub use crate::worker::{SavedRevision, VaultWorker};
 
 /// Canonical application identifier shared across desktop and packaging layers.

@@ -255,13 +255,10 @@ export component SettingsDialog inherits Dialog {
                                     spacing: 6px;
                                     VerticalLayout {
                                         alignment: center;
-                                        if root.sync-state == "syncing": Spinner {
-                                            width: 13px; height: 13px;
-                                            indeterminate: true;
-                                        }
-                                        if root.sync-state != "syncing": Rectangle {
+                                        Rectangle {
                                             width: 8px; height: 8px; border-radius: 4px;
                                             background: root.sync-state == "error" ? (root.dark ? #e57373 : #b3261e)
+                                                : root.sync-state == "syncing" ? root.accent
                                                 : root.sync-state == "pending" ? #d99226
                                                 : #2e9e5b;
                                         }
@@ -3005,13 +3002,10 @@ export component AppWindow inherits Window {
                     spacing: 6px;
                     VerticalLayout {
                         alignment: center;
-                        if root.sync-state == "syncing": Spinner {
-                            width: 13px; height: 13px;
-                            indeterminate: true;
-                        }
-                        if root.sync-state != "syncing": Rectangle {
+                        Rectangle {
                             width: 8px; height: 8px; border-radius: 4px;
                             background: root.sync-state == "error" ? root.danger
+                                : root.sync-state == "syncing" ? root.accent
                                 : root.sync-state == "pending" ? #d99226
                                 : #2e9e5b;
                         }

@@ -20,7 +20,7 @@ use crate::platform::{BackupStore, ChallengeResponseAdapter, ChallengeResponsePr
 use crate::search::{SearchHit, SearchOptions, search_database};
 
 /// Owned master credentials held only while a vault is unlocked (zeroized on drop).
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct MasterCredentials {
     password: Option<SecretString>,
     key_file: Option<KeyFile>,
@@ -90,6 +90,48 @@ impl MasterCredentials {
             key = key.with_challenge_response(cr);
         }
         key
+    }
+}
+
+/// Detached snapshot of an unlocked vault's credentials and optional
+/// challenge-response provider, allowing off-lock KDF/decrypt/encrypt
+/// without holding the authoritative [`VaultService`] mutex.
+///
+/// Drops and zeroizes all cloned secret material when the detached operation finishes.
+pub struct VaultCryptoContext {
+    credentials: MasterCredentials,
+    challenge_response: Option<Arc<dyn ChallengeResponseProvider>>,
+}
+
+impl std::fmt::Debug for VaultCryptoContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VaultCryptoContext")
+            .field("credentials", &self.credentials)
+            .field("has_challenge_response", &self.challenge_response.is_some())
+            .finish()
+    }
+}
+
+impl VaultCryptoContext {
+    /// Decrypts raw KDBX bytes using the snapshotted master credentials.
+    ///
+    /// # Errors
+    /// Returns [`VaultError::Kdbx`] (including `KdbxError::InvalidCredentials`)
+    /// or a challenge-response platform error.
+    pub fn decrypt_bytes(&self, bytes: &[u8]) -> Result<Database, VaultError> {
+        let adapter = build_cr_adapter(self.challenge_response.as_ref(), &self.credentials)?;
+        let composite = self.credentials.build_composite(adapter.as_ref());
+        Ok(Database::open_bytes(bytes, &composite)?)
+    }
+
+    /// Encrypts `database` to KDBX 4.x bytes using the snapshotted master credentials.
+    ///
+    /// # Errors
+    /// Returns [`VaultError::Kdbx`] or a challenge-response platform error.
+    pub fn encrypt_database(&self, database: &mut Database) -> Result<Vec<u8>, VaultError> {
+        let adapter = build_cr_adapter(self.challenge_response.as_ref(), &self.credentials)?;
+        let composite = self.credentials.build_composite(adapter.as_ref());
+        Ok(database.to_bytes(&composite)?)
     }
 }
 
@@ -350,6 +392,21 @@ impl VaultService {
         unlocked.database.meta.master_key_changed = Some(Utc::now());
         unlocked.mark_dirty();
         Ok(())
+    }
+
+    /// Snapshots the active unlocked master credentials into a detached
+    /// [`VaultCryptoContext`] so callers (such as background sync) can run
+    /// Argon2id KDF and KDBX decryption/encryption without holding the
+    /// authoritative vault mutex.
+    ///
+    /// # Errors
+    /// Returns [`VaultError::Locked`] if the vault is locked.
+    pub fn crypto_context(&self) -> Result<VaultCryptoContext, VaultError> {
+        let unlocked = self.state.as_ref().ok_or(VaultError::Locked)?;
+        Ok(VaultCryptoContext {
+            credentials: unlocked.credentials.clone(),
+            challenge_response: self.challenge_response.clone(),
+        })
     }
 
     /// Decrypts raw KDBX bytes (e.g., downloaded from a remote sync backend)
