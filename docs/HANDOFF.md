@@ -163,6 +163,11 @@ previews with the ignored `capture_managed_storage` test and an isolated
 
 ## Desktop UI polish
 
+The Slint desktop toolbar has a More menu on Linux, Windows, and macOS. It
+contains theme switching, About, and Quit on every screen, with New Group and
+Password Generator available in the unlocked workspace. macOS also retains its
+native menu bar.
+
 The default Iced shell uses warmer neutral surfaces, native sans-serif faces
 (Helvetica Neue on macOS, Segoe UI on Windows, system sans-serif elsewhere)
 with medium weight, larger text, roomier virtualized rows, and slim rounded

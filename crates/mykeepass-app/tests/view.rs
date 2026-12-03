@@ -18,7 +18,7 @@ use mykeepass_slint_view::{
 };
 use secrecy::SecretString;
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
-use slint::platform::{Platform, WindowAdapter};
+use slint::platform::{Key, Platform, WindowAdapter, WindowEvent};
 use slint::{ComponentHandle, PhysicalSize, Rgb8Pixel, SharedPixelBuffer};
 use zeroize::Zeroizing;
 
@@ -84,17 +84,25 @@ fn capture(
 fn click(ui: &AppWindow, x: f32, y: f32) {
     let position = slint::LogicalPosition::new(x, y);
     for event in [
-        slint::platform::WindowEvent::PointerPressed {
+        WindowEvent::PointerMoved { position },
+        WindowEvent::PointerPressed {
             position,
             button: slint::platform::PointerEventButton::Left,
         },
-        slint::platform::WindowEvent::PointerReleased {
+        WindowEvent::PointerReleased {
             position,
             button: slint::platform::PointerEventButton::Left,
         },
     ] {
         ui.window().dispatch_event(event);
     }
+}
+
+fn press(ui: &AppWindow, key: Key) {
+    ui.window()
+        .dispatch_event(WindowEvent::KeyPressed { text: key.into() });
+    ui.window()
+        .dispatch_event(WindowEvent::KeyReleased { text: key.into() });
 }
 
 fn plain(value: &str) -> EntryValue {
@@ -121,15 +129,32 @@ fn software_layouts_about_and_s1_workspace() -> Result<(), Box<dyn std::error::E
     assert_ne!(loading.as_bytes(), welcome.as_bytes());
     capture("welcome", &welcome)?;
 
-    // Top toolbar About button invokes open-about callback (which opens native AboutDialog)
+    // The software backend draws the macOS-only menu in the client area.
+    let native_menu_offset = if cfg!(target_os = "macos") { 40.0 } else { 0.0 };
+    let startup_more = (1040.0, 45.0 + native_menu_offset);
+    let about_y = 120.0 + native_menu_offset;
     let about_opened = Rc::new(Cell::new(false));
     let about_flag = Rc::clone(&about_opened);
     ui.on_open_about(move || about_flag.set(true));
-    click(&ui, 1020.0, 94.0);
-    assert!(
-        about_opened.get(),
-        "About button must be reachable by pointer"
-    );
+
+    click(&ui, startup_more.0, startup_more.1);
+    let welcome_menu = render(&window, 1100, 740);
+    assert_ne!(welcome.as_bytes(), welcome_menu.as_bytes());
+    capture("more-actions-startup", &welcome_menu)?;
+
+    press(&ui, Key::Escape);
+    click(&ui, 940.0, about_y);
+    assert!(!about_opened.get(), "Escape must dismiss More actions");
+
+    click(&ui, startup_more.0, startup_more.1);
+    press(&ui, Key::Tab);
+    press(&ui, Key::Return);
+    assert!(ui.get_dark(), "Theme switching must work from the keyboard");
+    ui.set_dark(false);
+
+    click(&ui, startup_more.0, startup_more.1);
+    click(&ui, 940.0, about_y);
+    assert!(about_opened.get(), "About must be reachable from More");
 
     // Native AboutDialog renders cleanly as its own Dialog window
     let about_dlg = AboutDialog::new()?;
@@ -286,6 +311,26 @@ fn software_layouts_about_and_s1_workspace() -> Result<(), Box<dyn std::error::E
     assert_eq!(tray_unlocked.sync_label, "Synced");
     capture("s1-workspace-light", &ws_light)?;
 
+    let generator_opened = Rc::new(Cell::new(false));
+    let generator_flag = Rc::clone(&generator_opened);
+    ui.on_open_generator(move || generator_flag.set(true));
+    click(&ui, 1110.0, 28.0 + native_menu_offset);
+    let ws_menu = render(&window, 1160, 760);
+    assert_ne!(ws_light.as_bytes(), ws_menu.as_bytes());
+    capture("more-actions-workspace-light", &ws_menu)?;
+    click(&ui, 1000.0, 103.0 + native_menu_offset);
+    assert!(generator_opened.get(), "More must open the generator");
+
+    // A lock or navigation must dismiss the open workspace popup.
+    generator_opened.set(false);
+    click(&ui, 1110.0, 28.0 + native_menu_offset);
+    ui.set_screen("unlock".into());
+    let _ = render(&window, 1160, 760);
+    ui.set_screen("workspace".into());
+    let _ = render(&window, 1160, 760);
+    click(&ui, 1000.0, 103.0 + native_menu_offset);
+    assert!(!generator_opened.get());
+
     ui.set_mutating(true);
     let ws_deleting = render(&window, 1160, 760);
     assert_ne!(ws_light.as_bytes(), ws_deleting.as_bytes());
@@ -374,6 +419,18 @@ fn software_layouts_about_and_s1_workspace() -> Result<(), Box<dyn std::error::E
     let ws_compact_dark = render(&window, 600, 680);
     assert_ne!(ws_compact_detail.as_bytes(), ws_compact_dark.as_bytes());
     capture("responsive-compact-dark", &ws_compact_dark)?;
+    click(&ui, 550.0, 28.0 + native_menu_offset);
+    let compact_menu = render(&window, 600, 680);
+    assert_ne!(ws_compact_dark.as_bytes(), compact_menu.as_bytes());
+    capture("more-actions-workspace-dark", &compact_menu)?;
+    click(&ui, 440.0, 71.0 + native_menu_offset);
+    assert!(ui.get_show_new_group_input());
+    assert!(
+        ui.get_sidebar_drawer_open(),
+        "New Group must reveal the sidebar on narrow windows"
+    );
+    ui.set_show_new_group_input(false);
+    ui.set_sidebar_drawer_open(false);
     ui.set_dark(false);
     ui.set_compact_show_detail(false);
 
