@@ -71,7 +71,7 @@ export component SettingsDialog inherits Dialog {
     min-height: 460px;
     background: root.dark ? #191c1b : #f5f4f0;
     default-font-family: "sans-serif";
-    default-font-size: 14px;
+    default-font-size: 12px;
 
     in-out property <bool> dark: false;
     in-out property <int> settings-tab: 0; // 0 = General, 1 = Storage & Sync, 2 = Browser
@@ -487,7 +487,7 @@ export component GeneratorDialog inherits Dialog {
     min-height: 260px;
     background: root.dark ? #191c1b : #f5f4f0;
     default-font-family: "sans-serif";
-    default-font-size: 14px;
+    default-font-size: 12px;
 
     in-out property <bool> dark: false;
     in-out property <bool> generator-passphrase: false;
@@ -574,7 +574,7 @@ export component BrowserApprovalDialog inherits Dialog {
     min-height: 300px;
     background: root.dark ? #191c1b : #f5f4f0;
     default-font-family: "sans-serif";
-    default-font-size: 14px;
+    default-font-size: 12px;
 
     in-out property <bool> dark: false;
     in property <string> approval-title;
@@ -623,7 +623,7 @@ export component BrowserApprovalDialog inherits Dialog {
 
         Text {
             text: root.approval-detail;
-            color: root.muted; wrap: word-wrap;
+            color: root.muted; font-size: 13.5px; wrap: word-wrap;
         }
 
         if root.approval-show-name: VerticalLayout {
@@ -678,7 +678,7 @@ export component AboutDialog inherits Dialog {
     min-height: 300px;
     background: root.dark ? #191c1b : #f5f4f0;
     default-font-family: "sans-serif";
-    default-font-size: 14px;
+    default-font-size: 12px;
 
     in-out property <bool> dark: false;
     callback close-about();
@@ -990,7 +990,7 @@ component WorkspaceSidebar inherits Rectangle {
                     }
                     Button {
                         primary: true;
-                        text: @tr("Add");
+                        text: root.mutating ? @tr("Adding…") : @tr("Add");
                         enabled: !root.mutating && root.new-group-name != "";
                         clicked => {
                             root.create-group(root.new-group-name);
@@ -1061,7 +1061,7 @@ export component AppWindow inherits Window {
     min-height: 520px;
     background: root.dark ? #191c1b : #f5f4f0;
     default-font-family: "sans-serif";
-    default-font-size: 14px;
+    default-font-size: 12px;
 
     // Platform window integration
     in-out property <bool> macos-titlebar: false;
@@ -1391,8 +1391,8 @@ export component AppWindow inherits Window {
                     Text {
                         text: root.vaults.length == 0
                             ? @tr("Create a new KDBX 4.1 vault or open an existing vault from local files or WebDAV.")
-                            : @tr("Encrypted working copies are kept on this device for offline access.");
-                        color: root.muted; wrap: word-wrap;
+                            : @tr("Select a vault to unlock, or add a new one.");
+                        color: root.muted; font-size: 13.5px; wrap: word-wrap;
                     }
                 }
                 VerticalLayout {
@@ -1499,7 +1499,7 @@ export component AppWindow inherits Window {
                                 alignment: center;
                                 Text { text: vault.name; color: root.ink; font-size: 16px; font-weight: 600; }
                                 Text {
-                                    text: vault.offline-present ? vault.provider : vault.provider + " · offline copy missing";
+                                    text: vault.offline-present ? vault.provider : vault.provider + " · recovery needed";
                                     color: vault.offline-present ? root.muted : root.warn-fg;
                                     font-size: 13px;
                                 }
@@ -1864,7 +1864,7 @@ export component AppWindow inherits Window {
                                 padding: 12px;
                                 spacing: 8px;
                                 Text {
-                                    text: @tr("The private offline copy is missing. Enable recovery to download and validate it from storage.");
+                                    text: @tr("Local vault data is missing on this device. Enable recovery to download and validate it from storage.");
                                     color: root.warn-fg;
                                     font-size: 12.5px;
                                     wrap: word-wrap;
@@ -2101,34 +2101,7 @@ export component AppWindow inherits Window {
             }
         }
 
-        // Active mutation progress banner (e.g. Deleting entry…, Saving entry…, Creating group…)
-        if root.mutating: Rectangle {
-            background: root.accent-soft;
-            border-color: root.line;
-            border-width: 1px;
-            border-radius: 8px;
-            HorizontalLayout {
-                padding-left: 12px;
-                padding-right: 12px;
-                padding-top: 8px;
-                padding-bottom: 8px;
-                spacing: 10px;
-                VerticalLayout {
-                    alignment: center;
-                    Spinner { width: 15px; height: 15px; indeterminate: true; }
-                }
-                Text {
-                    text: root.mutating-label != "" ? root.mutating-label : @tr("Saving vault…");
-                    color: root.ink;
-                    font-size: 13px;
-                    font-weight: 500;
-                    vertical-alignment: center;
-                    horizontal-stretch: 1;
-                }
-            }
-        }
-
-        // Workspace success feedback banner (e.g. Entry moved to Recycle Bin, Created group…)
+        // Workspace completion feedback banner (auto-dismisses after a short delay)
         if !root.mutating && root.workspace-feedback != "" && root.error == "": Rectangle {
             background: root.accent-soft;
             border-color: root.line;
@@ -2242,7 +2215,7 @@ export component AppWindow inherits Window {
                     color: root.warn-fg; font-size: 12.5px; wrap: word-wrap; vertical-alignment: center; horizontal-stretch: 1;
                 }
                 Button {
-                    text: @tr("Upgrade to KDBX 4.1");
+                    text: root.mutating ? @tr("Upgrading…") : @tr("Upgrade to KDBX 4.1");
                     icon: @image-url("icons/shield.svg");
                     colorize-icon: true;
                     primary: true;
@@ -2701,7 +2674,7 @@ export component AppWindow inherits Window {
                                     }
                                     HorizontalLayout {
                                         spacing: 8px;
-                                        Text { text: root.detail-username; color: root.ink; wrap: word-wrap; horizontal-stretch: 1; vertical-alignment: center; }
+                                        Text { text: root.detail-username; color: root.ink; font-size: 14px; wrap: word-wrap; horizontal-stretch: 1; vertical-alignment: center; }
                                         Button {
                                             text: @tr("Copy");
                                             icon: @image-url("icons/copy.svg");
@@ -2732,6 +2705,7 @@ export component AppWindow inherits Window {
                                         Text {
                                             text: root.detail-password-revealed ? root.detail-password : "••••••••••••";
                                             color: root.ink;
+                                            font-size: 14px;
                                             vertical-alignment: center;
                                             horizontal-stretch: 1;
                                             wrap: word-wrap;
@@ -2767,13 +2741,13 @@ export component AppWindow inherits Window {
                                 }
                                 Text { text: @tr("URL"); color: root.muted; font-size: 12px; font-weight: 600; vertical-alignment: center; }
                             }
-                            Text { text: root.detail-url; color: root.ink; wrap: char-wrap; }
+                            Text { text: root.detail-url; color: root.ink; font-size: 13.5px; wrap: char-wrap; }
                         }
 
                         if root.detail-tags != "": VerticalLayout {
                             spacing: 6px;
                             Text { text: @tr("Tags"); color: root.muted; font-size: 12px; font-weight: 600; }
-                            Text { text: root.detail-tags; color: root.ink; wrap: word-wrap; }
+                            Text { text: root.detail-tags; color: root.ink; font-size: 13.5px; wrap: word-wrap; }
                         }
 
                         if root.detail-has-passkey: Rectangle {
@@ -2806,7 +2780,7 @@ export component AppWindow inherits Window {
                                 Text { text: cf.key; color: root.muted; font-size: 12px; }
                                 Text {
                                     text: cf.is-protected ? "••••••••" : cf.value;
-                                    color: root.ink; wrap: char-wrap;
+                                    color: root.ink; font-size: 13.5px; wrap: char-wrap;
                                 }
                             }
                         }
@@ -2830,7 +2804,7 @@ export component AppWindow inherits Window {
                                 HorizontalLayout {
                                     padding-left: 10px; padding-right: 8px; padding-top: 7px; padding-bottom: 7px;
                                     spacing: 8px;
-                                    Text { text: att.name; color: root.ink; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
+                                    Text { text: att.name; color: root.ink; font-size: 13.5px; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
                                     Text { text: att.size-label; color: root.muted; font-size: 12px; vertical-alignment: center; }
                                     Button {
                                         text: @tr("Remove");
@@ -2850,7 +2824,7 @@ export component AppWindow inherits Window {
                                 background: root.surface-alt; border-color: root.line; border-width: 1px; border-radius: 8px;
                                 VerticalLayout {
                                     padding: 12px;
-                                    Text { text: root.detail-notes; color: root.ink; wrap: word-wrap; }
+                                    Text { text: root.detail-notes; color: root.ink; font-size: 13.5px; wrap: word-wrap; }
                                 }
                             }
                         }
@@ -2957,7 +2931,7 @@ export component AppWindow inherits Window {
             }
         }
 
-        // Slim bottom status bar: transparent sync state + storage provider + transient notice
+        // Slim bottom status bar: live sync state only
         HorizontalLayout {
             padding-left: 4px;
             padding-right: 4px;
@@ -3017,20 +2991,6 @@ export component AppWindow inherits Window {
             }
 
             if root.sync-detail == "": Rectangle { horizontal-stretch: 1; background: transparent; }
-
-            if root.notice != "": Text {
-                text: root.notice;
-                color: root.muted;
-                font-size: 12px;
-                vertical-alignment: center;
-            }
-
-            if root.vault-provider-label != "": Text {
-                text: root.notice != "" ? "·  " + root.vault-provider-label : root.vault-provider-label;
-                color: root.muted;
-                font-size: 12px;
-                vertical-alignment: center;
-            }
         }
     }
 }

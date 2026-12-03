@@ -37,6 +37,9 @@ use zeroize::Zeroizing;
 /// Maximum registry rows sent in one event-loop update.
 pub const REGISTRY_PAGE_SIZE: usize = mykeepass_app_model::REGISTRY_PAGE_SIZE;
 
+/// Duration before transient workspace completion notices auto-dismiss.
+pub const FEEDBACK_AUTO_DISMISS_DURATION: std::time::Duration = std::time::Duration::from_secs(4);
+
 /// Isolated in-memory secret store for disposable preview sessions so the
 /// opt-in launcher never touches the owner's real OS Keychain.
 #[derive(Default)]
@@ -129,11 +132,13 @@ pub struct DialogWindows {
     generator: RefCell<Option<GeneratorDialog>>,
     about: RefCell<Option<AboutDialog>>,
     active_storage: RefCell<Option<StorageBinding>>,
+    feedback_timer: slint::Timer,
 }
 
 impl DialogWindows {
     /// Hides all open secondary dialog windows and clears any generated secret text.
     pub fn hide_all(&self) {
+        self.feedback_timer.stop();
         if let Some(settings) = self.settings.borrow().as_ref() {
             settings.set_settings_webdav_secret("".into());
             settings.set_settings_webdav_show_secret(false);
@@ -148,6 +153,31 @@ impl DialogWindows {
             let _ = about.hide();
         }
     }
+}
+
+/// Displays a transient workspace completion banner that automatically clears
+/// after [`FEEDBACK_AUTO_DISMISS_DURATION`].
+pub fn show_transient_feedback(
+    ui: &AppWindow,
+    dialogs: &DialogWindows,
+    message: impl Into<slint::SharedString>,
+) {
+    let text = message.into();
+    ui.set_workspace_feedback(text.clone());
+    if text.is_empty() {
+        dialogs.feedback_timer.stop();
+        return;
+    }
+    let weak = ui.as_weak();
+    dialogs.feedback_timer.start(
+        slint::TimerMode::SingleShot,
+        FEEDBACK_AUTO_DISMISS_DURATION,
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_workspace_feedback("".into());
+            }
+        },
+    );
 }
 
 fn apply_storage_to_settings_dialog(dialog: &SettingsDialog, storage: Option<&StorageBinding>) {
@@ -885,7 +915,9 @@ pub fn wire_callbacks(
     }
     {
         let weak = ui.as_weak();
+        let dialogs_ref = Rc::clone(dialogs);
         ui.on_dismiss_feedback(move || {
+            dialogs_ref.feedback_timer.stop();
             let weak = weak.clone();
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(ui) = weak.upgrade() {
@@ -1433,15 +1465,48 @@ pub fn tray_status_from_ui(ui: &AppWindow) -> TrayStatus {
 pub fn show_and_focus_window(ui: &AppWindow) {
     let _ = ui.show();
     let _ = ui.window().with_winit_window(|window| {
+        window.set_visible(true);
         window.set_minimized(false);
         window.focus_window();
     });
+    // On macOS, AppKit deminiaturize/orderFront transitions can finish
+    // asynchronously, causing an immediate focus_window() check on
+    // isMiniaturized()/isVisible() to be skipped. Re-focus after a brief tick
+    // so the window reliably activates to the foreground.
+    let weak = ui.as_weak();
+    slint::Timer::single_shot(std::time::Duration::from_millis(60), move || {
+        if let Some(ui) = weak.upgrade() {
+            let _ = ui.window().with_winit_window(|window| {
+                window.focus_window();
+            });
+        }
+    });
+}
+
+/// Toggles the main window from a system tray tap: hides it to the tray when
+/// already visible and frontmost, otherwise shows, unminimizes, and focuses it.
+pub fn toggle_window_visibility(ui: &AppWindow) {
+    let is_frontmost = ui.window().is_visible()
+        && ui
+            .window()
+            .with_winit_window(|window| {
+                let minimized = window.is_minimized().unwrap_or(false);
+                let visible = window.is_visible().unwrap_or(true);
+                visible && !minimized && window.has_focus()
+            })
+            .unwrap_or(false);
+    if is_frontmost {
+        let _ = ui.hide();
+    } else {
+        show_and_focus_window(ui);
+    }
 }
 
 /// Dispatches a [`TrayAction`] on the UI thread.
 pub fn handle_tray_action(ui: &AppWindow, controller: &AppController, action: TrayAction) {
     match action {
         TrayAction::ShowWindow => show_and_focus_window(ui),
+        TrayAction::ToggleWindow => toggle_window_visibility(ui),
         TrayAction::LockVault => {
             if ui.get_screen().as_str() == "workspace" {
                 controller.submit(AppCommand::LockVault);
@@ -1525,7 +1590,7 @@ pub fn handle_event(
             ui.set_editing_entry(false);
             ui.set_editor_password("".into());
             ui.set_error("".into());
-            ui.set_workspace_feedback(notice.clone().into());
+            show_transient_feedback(ui, dialogs, notice.clone());
             ui.set_notice(notice.into());
             apply_sync_status(
                 ui,
@@ -1540,6 +1605,7 @@ pub fn handle_event(
             }
             ui.set_mutating(false);
             ui.set_mutating_label("".into());
+            dialogs.feedback_timer.stop();
             ui.set_workspace_feedback("".into());
             ui.set_error(error.into());
         }
@@ -1590,9 +1656,10 @@ pub fn handle_event(
                 Ok((notice, page)) => {
                     if !is_background {
                         ui.set_error("".into());
-                        ui.set_workspace_feedback(notice.clone().into());
+                        show_transient_feedback(ui, dialogs, notice.clone());
                         ui.set_notice(notice.into());
                     } else if notice.contains("Pulled") || notice.contains("Merged") {
+                        show_transient_feedback(ui, dialogs, notice.clone());
                         ui.set_notice(notice.into());
                     }
                     apply_workspace_page(ui, &page);
@@ -1741,10 +1808,7 @@ mod tests {
         let snapshot = load_startup(dir.path().to_owned())?;
         assert_eq!(snapshot.vaults.len(), 1);
         assert_eq!(snapshot.vaults[0].name, "Disposable vault");
-        assert_eq!(
-            snapshot.vaults[0].provider_label,
-            "Local file · offline copy"
-        );
+        assert_eq!(snapshot.vaults[0].provider_label, "Local file");
         assert!(!snapshot.vaults[0].offline_copy_present);
         Ok(())
     }

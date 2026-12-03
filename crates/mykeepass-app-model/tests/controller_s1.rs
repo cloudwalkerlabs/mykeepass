@@ -184,7 +184,7 @@ async fn local_create_lock_and_offline_reopen_with_production_kdf()
         AppEvent::VaultOpened {
             result: Err(err), ..
         } => {
-            assert!(err.contains("offline copy is missing"), "got: {err}");
+            assert!(err.contains("Local vault data is missing"), "got: {err}");
         }
         other => return Err(format!("Expected missing-copy error, got {other:?}").into()),
     }
@@ -371,7 +371,7 @@ async fn loopback_webdav_open_and_offline_return() -> Result<(), Box<dyn std::er
             ..
         } => {
             assert_eq!(summary.vault_name, "RemoteVault");
-            assert_eq!(summary.provider_label, "WebDAV · offline copy");
+            assert_eq!(summary.provider_label, "WebDAV");
             assert_eq!(summary.workspace.entries.len(), 1);
             assert_eq!(summary.workspace.entries[0].title, "Cloud Login");
             summary.vault_id

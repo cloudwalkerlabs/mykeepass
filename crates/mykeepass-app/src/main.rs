@@ -112,6 +112,22 @@ fn spawn_tray_async(
                 ACTIVE_TRAY.with(|slot| {
                     *slot.borrow_mut() = controller;
                 });
+                if has_tray {
+                    // Refresh status once after the native status bar finishes
+                    // initial layout so macOS NSStatusItem's TrayTarget subview
+                    // updates its frame from any initial 0x0 size.
+                    let weak_refresh = ui.as_weak();
+                    Timer::single_shot(Duration::from_millis(250), move || {
+                        if let Some(ui) = weak_refresh.upgrade() {
+                            let status = tray_status_from_ui(&ui);
+                            ACTIVE_TRAY.with(|slot| {
+                                if let Some(tray) = slot.borrow().as_ref() {
+                                    tray.update_status(&status);
+                                }
+                            });
+                        }
+                    });
+                }
                 if !has_tray && start_hidden {
                     show_and_focus_window(&ui);
                 }

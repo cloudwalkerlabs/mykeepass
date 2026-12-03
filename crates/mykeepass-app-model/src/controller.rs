@@ -2027,8 +2027,8 @@ fn is_cancelled(params: &OpenManagedParams) -> bool {
 
 fn provider_label_for(binding: &StorageBinding) -> String {
     match binding {
-        StorageBinding::LocalFile(_) => "Local file · offline copy".into(),
-        StorageBinding::WebDav { .. } => "WebDAV · offline copy".into(),
+        StorageBinding::LocalFile(_) => "Local file".into(),
+        StorageBinding::WebDav { .. } => "WebDAV".into(),
     }
 }
 
@@ -2147,7 +2147,7 @@ async fn run_open_managed(
 
     if existing_flag && missing_copy && !recover {
         return Err(
-            "The offline copy is missing. Choose Recover from storage to download it again.".into(),
+            "Local vault data is missing on this device. Choose Recover from storage to download it again.".into(),
         );
     }
 

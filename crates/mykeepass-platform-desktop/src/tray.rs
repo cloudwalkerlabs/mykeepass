@@ -19,6 +19,9 @@ pub const TRAY_ICON_TEMPLATE_PNG: &[u8] = include_bytes!("../../../assets/tray_i
 pub enum TrayAction {
     /// Bring the main window to the foreground / unhide it.
     ShowWindow,
+    /// Toggle the main window: bring to front if hidden/minimized/unfocused, or
+    /// hide to the tray if already visible and focused.
+    ToggleWindow,
     /// Immediately lock the currently unlocked vault.
     LockVault,
     /// Trigger an immediate WebDAV sync cycle.
@@ -223,17 +226,33 @@ impl TrayController {
     /// Polls for any pending [`TrayAction`] without blocking.
     #[must_use]
     pub fn try_recv(&self) -> Option<TrayAction> {
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        #[cfg(target_os = "macos")]
         {
             while let Ok(event) = tray_icon::TrayIconEvent::receiver().try_recv() {
                 if matches!(
                     event,
                     tray_icon::TrayIconEvent::Click {
+                        button: tray_icon::MouseButton::Left | tray_icon::MouseButton::Right,
+                        button_state: tray_icon::MouseButtonState::Down,
+                        ..
+                    }
+                ) {
+                    return Some(TrayAction::ToggleWindow);
+                }
+            }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            while let Ok(event) = tray_icon::TrayIconEvent::receiver().try_recv() {
+                if matches!(
+                    event,
+                    tray_icon::TrayIconEvent::Click {
+                        button: tray_icon::MouseButton::Left,
                         button_state: tray_icon::MouseButtonState::Up,
                         ..
                     }
                 ) {
-                    return Some(TrayAction::ShowWindow);
+                    return Some(TrayAction::ToggleWindow);
                 }
             }
         }
@@ -284,7 +303,7 @@ impl ksni::Tray for LinuxTray {
     }
 
     fn activate(&mut self, _x: i32, _y: i32) {
-        let _ = self.tx.send(TrayAction::ShowWindow);
+        let _ = self.tx.send(TrayAction::ToggleWindow);
     }
 
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
@@ -426,7 +445,9 @@ fn spawn_desktop_tray(
 
     #[cfg(target_os = "macos")]
     {
-        builder = builder.with_icon_as_template(true);
+        builder = builder
+            .with_icon_as_template(true)
+            .with_menu_on_left_click(false);
     }
 
     let (_tx, rx) = mpsc::channel();

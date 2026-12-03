@@ -217,7 +217,7 @@ async fn managed_sync_change_storage_and_unsynced_removal_warning()
                 ..
             } => {
                 assert!(saw_switching_sync);
-                assert_eq!(label, "Local file · offline copy");
+                assert_eq!(label, "Local file");
                 assert_eq!(page.total_entry_count, 1);
                 assert!(vault_b.is_file());
                 break;
