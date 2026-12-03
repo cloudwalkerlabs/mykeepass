@@ -192,6 +192,8 @@ pub struct WebDavSyncSettings {
     pub custom_ca_path: Option<PathBuf>,
     /// Trust ONLY the configured custom root CA certificate.
     pub pin_custom_ca_only: bool,
+    /// Trust self-signed or otherwise unverified HTTPS certificates.
+    pub accept_invalid_certs: bool,
     /// Periodic background polling interval in seconds (default 300s = 5m).
     pub poll_interval_secs: u64,
     /// Logical key inside [`mykeepass_core::SecretStore`] holding the WebDAV password/token.
@@ -209,6 +211,7 @@ impl Default for WebDavSyncSettings {
             upload_strategy: WebDavUploadMode::DirectPut,
             custom_ca_path: None,
             pin_custom_ca_only: false,
+            accept_invalid_certs: false,
             poll_interval_secs: 300,
             credential_key: "webdav:primary".to_owned(),
         }

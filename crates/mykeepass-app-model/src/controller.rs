@@ -151,6 +151,8 @@ pub struct OpenedVaultSummary {
     pub vault_name: String,
     /// Storage provider label.
     pub provider_label: String,
+    /// Persisted non-secret storage binding for the active vault.
+    pub storage: StorageBinding,
     /// Initial synchronization status for the unlocked vault.
     pub sync_status: SyncStatusInfo,
     /// Whether this operation created a new registry entry.
@@ -454,6 +456,8 @@ pub enum AppEvent {
         epoch: u64,
         /// Operation ID.
         op_id: u64,
+        /// Updated storage binding when switching succeeded.
+        storage: Option<StorageBinding>,
         /// Updated provider label + notice + workspace page, or error.
         result: Result<(String, String, WorkspacePage), String>,
     },
@@ -1588,6 +1592,7 @@ impl AppController {
                 (self.sink)(AppEvent::StorageChanged {
                     epoch,
                     op_id,
+                    storage: None,
                     result: Err("Vault is locked".into()),
                 });
                 return;
@@ -1616,6 +1621,7 @@ impl AppController {
                     sink(AppEvent::StorageChanged {
                         epoch,
                         op_id,
+                        storage: None,
                         result: Err(err),
                     });
                     return;
@@ -1641,6 +1647,7 @@ impl AppController {
                         sink(AppEvent::StorageChanged {
                             epoch,
                             op_id,
+                            storage: None,
                             result: Err(err),
                         });
                     }
@@ -1675,6 +1682,7 @@ impl AppController {
                 sink(AppEvent::StorageChanged {
                     epoch,
                     op_id,
+                    storage: None,
                     result: Err(format!(
                         "Destination reconciliation failed; previous storage kept: {err}"
                     )),
@@ -1715,10 +1723,11 @@ impl AppController {
                 sink(AppEvent::StorageChanged {
                     epoch,
                     op_id,
+                    storage: Some(new_binding),
                     result: page_res.map(|p| {
                         (
                             provider_label,
-                            "Storage destination switched and synchronized".to_owned(),
+                            "Storage settings updated and synchronized".to_owned(),
                             p,
                         )
                     }),
@@ -2323,6 +2332,7 @@ async fn run_open_managed(
         vault_id: final_managed.record.id.clone(),
         vault_name: initial_page.vault_name.clone(),
         provider_label: provider_label_for(&final_managed.record.storage),
+        storage: final_managed.record.storage.clone(),
         sync_status,
         new_registration: !existing_flag,
         notice,

@@ -8,11 +8,10 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use mykeepass_app::cli::{CliCommand, VERSION, help_text, parse_args};
-use mykeepass_app::{
-    DialogWindows, IsolatedMemorySecrets, handle_event, native_window, wire_callbacks,
-};
+use mykeepass_app::{DialogWindows, handle_event, native_window, wire_callbacks};
 use mykeepass_app_model::{AppCommand, AppController, ControllerConfig};
 use mykeepass_desktop_config::AppPaths;
+use mykeepass_platform_desktop::build_secret_store;
 use slint::ComponentHandle;
 
 thread_local! {
@@ -61,7 +60,7 @@ fn run_gui(launch: mykeepass_app::cli::LaunchOptions) -> Result<(), Box<dyn std:
 
     let paths = AppPaths::resolve(launch.data_dir);
     let paths_for_ui = paths.clone();
-    let secrets = Arc::new(IsolatedMemorySecrets::default());
+    let secrets = build_secret_store(&paths);
     let controller = Arc::new(AppController::new(
         ControllerConfig::new(paths, secrets),
         Arc::new(move |event| {
