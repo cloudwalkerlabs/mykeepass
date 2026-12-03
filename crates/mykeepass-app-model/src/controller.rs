@@ -63,6 +63,85 @@ pub struct StartupSnapshot {
     pub vaults: Vec<RegistryVaultSummary>,
 }
 
+/// High-level synchronization state for the active managed vault.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncStatusKind {
+    /// Private working copy matches the last acknowledged external storage state.
+    Synced,
+    /// Local edits exist in the private copy and have not yet been published.
+    Pending,
+    /// Actively connecting to or reconciling with external storage.
+    Syncing,
+    /// The last synchronization attempt failed; local changes stay safely saved.
+    Error,
+}
+
+impl SyncStatusKind {
+    /// Stable lowercase state token for UI presentation bindings.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Synced => "synced",
+            Self::Pending => "pending",
+            Self::Syncing => "syncing",
+            Self::Error => "error",
+        }
+    }
+}
+
+/// User-facing synchronization state summary for the workspace and settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncStatusInfo {
+    /// High-level state category.
+    pub kind: SyncStatusKind,
+    /// Short badge label (e.g. `"Synced"`, `"Pending sync"`, `"Syncing…"`, `"Sync failed"`).
+    pub label: String,
+    /// Concise detail explaining what happened or what is currently happening.
+    pub detail: String,
+}
+
+impl SyncStatusInfo {
+    /// Vault is synchronized with external storage.
+    #[must_use]
+    pub fn synced(detail: impl Into<String>) -> Self {
+        Self {
+            kind: SyncStatusKind::Synced,
+            label: "Synced".to_owned(),
+            detail: detail.into(),
+        }
+    }
+
+    /// Vault has unacknowledged local changes waiting to sync.
+    #[must_use]
+    pub fn pending(detail: impl Into<String>) -> Self {
+        Self {
+            kind: SyncStatusKind::Pending,
+            label: "Pending sync".to_owned(),
+            detail: detail.into(),
+        }
+    }
+
+    /// Sync is currently running.
+    #[must_use]
+    pub fn syncing(detail: impl Into<String>) -> Self {
+        Self {
+            kind: SyncStatusKind::Syncing,
+            label: "Syncing…".to_owned(),
+            detail: detail.into(),
+        }
+    }
+
+    /// Last sync attempt failed.
+    #[must_use]
+    pub fn error(detail: impl Into<String>) -> Self {
+        Self {
+            kind: SyncStatusKind::Error,
+            label: "Sync failed".to_owned(),
+            detail: detail.into(),
+        }
+    }
+}
+
 /// Summary returned when a managed vault is opened or created.
 #[derive(Debug, Clone)]
 pub struct OpenedVaultSummary {
@@ -72,6 +151,8 @@ pub struct OpenedVaultSummary {
     pub vault_name: String,
     /// Storage provider label.
     pub provider_label: String,
+    /// Initial synchronization status for the unlocked vault.
+    pub sync_status: SyncStatusInfo,
     /// Whether this operation created a new registry entry.
     pub new_registration: bool,
     /// Human-readable status notice.
@@ -347,12 +428,23 @@ pub enum AppEvent {
         /// Exported file path, or error.
         result: Result<PathBuf, String>,
     },
+    /// Live synchronization state update (e.g. connecting, reconciling).
+    SyncStatusChanged {
+        /// Session epoch at admission.
+        epoch: u64,
+        /// Operation ID.
+        op_id: u64,
+        /// Current user-facing sync state.
+        status: SyncStatusInfo,
+    },
     /// Managed storage reconciliation completed (or failed).
     StorageSynced {
         /// Session epoch at admission.
         epoch: u64,
         /// Operation ID.
         op_id: u64,
+        /// Updated sync status after reconciliation.
+        sync_status: SyncStatusInfo,
         /// Updated notice + workspace page, or user-facing error.
         result: Result<(String, WorkspacePage), String>,
     },
@@ -1333,10 +1425,12 @@ impl AppController {
                 return;
             };
             let Some(session) = guard.as_ref() else {
+                let err = "Vault is locked".to_owned();
                 (self.sink)(AppEvent::StorageSynced {
                     epoch,
                     op_id,
-                    result: Err("Vault is locked".into()),
+                    sync_status: SyncStatusInfo::error(err.clone()),
+                    result: Err(err),
                 });
                 return;
             };
@@ -1350,6 +1444,12 @@ impl AppController {
         let secrets = Arc::clone(&self.secret_store);
         let session_epoch = Arc::clone(&self.session_epoch);
         let sink = Arc::clone(&self.sink);
+
+        sink(AppEvent::SyncStatusChanged {
+            epoch,
+            op_id,
+            status: SyncStatusInfo::syncing("Connecting to storage…"),
+        });
 
         self.spawn_task(async move {
             let managed_copy = match managed_arc.lock() {
@@ -1371,6 +1471,7 @@ impl AppController {
                         sink(AppEvent::StorageSynced {
                             epoch,
                             op_id,
+                            sync_status: SyncStatusInfo::error(err.clone()),
                             result: Err(err),
                         });
                     }
@@ -1378,12 +1479,22 @@ impl AppController {
                 }
             };
 
+            if session_epoch.load(Ordering::Acquire) != epoch {
+                return;
+            }
+            sink(AppEvent::SyncStatusChanged {
+                epoch,
+                op_id,
+                status: SyncStatusInfo::syncing("Checking & reconciling with storage…"),
+            });
+
+            let mut sync_session = mykeepass_sync::SyncSessionState::default();
             let reconcile_res = managed_copy
                 .reconcile(
                     &vault,
                     provider.as_ref(),
                     &remote_path,
-                    &mut mykeepass_sync::SyncSessionState::default(),
+                    &mut sync_session,
                     None,
                     mykeepass_sync::SyncCycleOptions::default(),
                 )
@@ -1394,18 +1505,23 @@ impl AppController {
                 return;
             }
 
-            if let Err(err) = reconcile_res {
-                sink(AppEvent::StorageSynced {
-                    epoch,
-                    op_id,
-                    result: Err(err),
-                });
-                return;
-            }
+            let outcome = match reconcile_res {
+                Ok(outcome) => outcome,
+                Err(err) => {
+                    sink(AppEvent::StorageSynced {
+                        epoch,
+                        op_id,
+                        sync_status: SyncStatusInfo::error(err.clone()),
+                        result: Err(err),
+                    });
+                    return;
+                }
+            };
 
             // Refresh managed record metadata after reconciliation.
             let store_refresh = managed_copy.store.clone();
             let id_refresh = managed_copy.record.id.clone();
+            let mut last_success = sync_session.last_synced_at.map(|dt| dt.to_rfc3339());
             if let Ok(Some(updated)) = tokio::task::spawn_blocking(move || {
                 store_refresh
                     .list()
@@ -1413,10 +1529,20 @@ impl AppController {
                     .and_then(|list| list.into_iter().find(|r| r.id == id_refresh))
             })
             .await
-                && let Ok(mut g) = managed_arc.lock()
             {
-                g.record = updated;
+                if updated.last_success.is_some() {
+                    last_success.clone_from(&updated.last_success);
+                }
+                if let Ok(mut g) = managed_arc.lock() {
+                    g.record = updated;
+                }
             }
+
+            let (sync_status, notice) = sync_status_for_outcome(
+                &outcome,
+                sync_session.pending_upload,
+                last_success.as_deref(),
+            );
 
             let page_res = VaultWorker::new(vault)
                 .run(move |service| {
@@ -1432,10 +1558,15 @@ impl AppController {
                 .map_err(|e| e.to_string());
 
             if session_epoch.load(Ordering::Acquire) == epoch {
+                let final_status = match &page_res {
+                    Ok(_) => sync_status,
+                    Err(err) => SyncStatusInfo::error(err.clone()),
+                };
                 sink(AppEvent::StorageSynced {
                     epoch,
                     op_id,
-                    result: page_res.map(|p| ("Storage synchronized".to_owned(), p)),
+                    sync_status: final_status,
+                    result: page_res.map(|p| (notice, p)),
                 });
             }
         });
@@ -1471,6 +1602,12 @@ impl AppController {
         let secrets = Arc::clone(&self.secret_store);
         let session_epoch = Arc::clone(&self.session_epoch);
         let sink = Arc::clone(&self.sink);
+
+        sink(AppEvent::SyncStatusChanged {
+            epoch,
+            op_id,
+            status: SyncStatusInfo::syncing("Reconciling new storage destination…"),
+        });
 
         self.spawn_task(async move {
             let new_binding = match build_storage_binding(destination) {
@@ -2180,10 +2317,13 @@ async fn run_open_managed(
         }
     }
 
+    let sync_status = sync_status_for_managed(&final_managed);
+
     let summary = OpenedVaultSummary {
         vault_id: final_managed.record.id.clone(),
         vault_name: initial_page.vault_name.clone(),
         provider_label: provider_label_for(&final_managed.record.storage),
+        sync_status,
         new_registration: !existing_flag,
         notice,
         workspace: initial_page,
@@ -2198,4 +2338,52 @@ async fn run_open_managed(
     };
 
     Ok((session, summary))
+}
+
+fn format_sync_time(rfc3339: &str) -> String {
+    chrono::DateTime::parse_from_rfc3339(rfc3339).map_or_else(
+        |_| rfc3339.to_owned(),
+        |dt| dt.with_timezone(&chrono::Local).format("%H:%M").to_string(),
+    )
+}
+
+fn sync_status_for_managed(managed: &ManagedSync) -> SyncStatusInfo {
+    if managed.record.initial_publication {
+        return SyncStatusInfo::pending("Initial vault not yet published to storage");
+    }
+    if managed.store.pending(&managed.record).unwrap_or(false) {
+        return SyncStatusInfo::pending("Local changes waiting to sync");
+    }
+    if let Some(last) = managed.record.last_success.as_deref() {
+        return SyncStatusInfo::synced(format!("Up to date · {}", format_sync_time(last)));
+    }
+    SyncStatusInfo::synced("Offline copy ready · click Sync to check storage")
+}
+
+fn sync_status_for_outcome(
+    outcome: &mykeepass_sync::SyncOutcome,
+    pending_upload: bool,
+    last_success: Option<&str>,
+) -> (SyncStatusInfo, String) {
+    if pending_upload {
+        let status = SyncStatusInfo::pending("New local edits waiting to sync");
+        return (
+            status,
+            "Sync finished; newer local edits pending".to_owned(),
+        );
+    }
+    let time = last_success.map(format_sync_time);
+    let action_text = match outcome.action {
+        mykeepass_sync::SyncAction::UpToDate => "Up to date",
+        mykeepass_sync::SyncAction::UploadedInitial => "Published initial vault",
+        mykeepass_sync::SyncAction::UploadedLocal => "Uploaded local changes",
+        mykeepass_sync::SyncAction::PulledRemote => "Pulled remote changes",
+        mykeepass_sync::SyncAction::MergedAndUploaded => "Merged & uploaded changes",
+    };
+    let detail = match time {
+        Some(t) => format!("{action_text} · {t}"),
+        None => action_text.to_owned(),
+    };
+    let notice = format!("Sync complete · {action_text}");
+    (SyncStatusInfo::synced(detail), notice)
 }

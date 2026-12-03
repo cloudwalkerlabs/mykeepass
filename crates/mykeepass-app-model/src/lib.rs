@@ -12,7 +12,8 @@ pub mod services;
 
 pub use controller::{
     AppCommand, AppController, AppEvent, ControllerConfig, EventCallback, OpenedVaultSummary,
-    REGISTRY_PAGE_SIZE, RegistryVaultSummary, StartupSnapshot, load_startup_page,
+    REGISTRY_PAGE_SIZE, RegistryVaultSummary, StartupSnapshot, SyncStatusInfo, SyncStatusKind,
+    load_startup_page,
 };
 pub use editing::{CustomFieldInput, EntryDraftInput, apply_draft_to_entry};
 pub use projection::{
