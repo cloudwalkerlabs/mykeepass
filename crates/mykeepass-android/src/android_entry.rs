@@ -13,7 +13,7 @@ use slint::android::android_activity::{MainEvent, PollEvent};
 use slint::{ComponentHandle, Timer};
 
 use crate::android_services::AndroidServices;
-use crate::shell::{ATTACHMENT_PICKER_GRACE, mobile_app_paths, wire_mobile_window};
+use crate::shell::{DOCUMENT_PICKER_GRACE, mobile_app_paths, wire_mobile_window};
 
 /// Android `NativeActivity` entry point invoked by `android-activity`.
 #[allow(unsafe_code)]
@@ -79,6 +79,7 @@ impl Lifecycle {
         };
         match event {
             MainEvent::Pause => {
+                controller.set_sync_foreground(false);
                 if let Some(window) = self.window.upgrade() {
                     window.set_password_input(slint::SharedString::default());
                     window.set_webdav_secret(slint::SharedString::default());
@@ -89,7 +90,11 @@ impl Lifecycle {
                     self.pause_or_stop(&controller);
                 }
             }
-            MainEvent::Stop => self.pause_or_stop(&controller),
+            MainEvent::Stop => {
+                controller.set_sync_foreground(false);
+                self.pause_or_stop(&controller);
+            }
+            MainEvent::Resume { .. } => controller.set_sync_foreground(true),
             MainEvent::GainedFocus => {
                 self.picker_timeout.stop();
                 if self.cleanup_on_focus.replace(false) {
@@ -102,12 +107,12 @@ impl Lifecycle {
     }
 
     fn pause_or_stop(&self, controller: &AppController) {
-        let attachment_picker = self.services.picking_document()
-            && self
-                .window
-                .upgrade()
-                .is_some_and(|window| window.get_screen() == "files" && window.get_picker_busy());
-        if !attachment_picker {
+        let document_picker = self.services.picking_document()
+            && self.window.upgrade().is_some_and(|window| {
+                matches!(window.get_screen().as_str(), "files" | "storage-target")
+                    && window.get_picker_busy()
+            });
+        if !document_picker {
             self.background(controller);
             return;
         }
@@ -120,7 +125,7 @@ impl Lifecycle {
             let controller = self.controller.clone();
             self.picker_timeout.start(
                 slint::TimerMode::SingleShot,
-                ATTACHMENT_PICKER_GRACE,
+                DOCUMENT_PICKER_GRACE,
                 move || {
                     if let Some(window) = window.upgrade() {
                         window.invoke_backgrounded();

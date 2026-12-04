@@ -177,7 +177,7 @@ See [ADR 0010](adr/0010-slint-desktop-ui.md) and the
 
 The Android shell hosts a single-pane vault workspace in
 `mykeepass-slint-mobile-view`. Both shells import credential forms, vault rows,
-search, entry presentation, the entry editor and the generator from
+search, entry presentation, the entry editor, generator, sync status and About from
 `crates/mykeepass-slint-shared/ui`. The Android shell owns navigation and drafts.
 The controller owns scoped-document and WebDAV onboarding, offline unlock,
 private-copy recovery, and serialized edits through `VaultWorker`.
@@ -185,9 +185,13 @@ private-copy recovery, and serialized edits through `VaultWorker`.
 Android supplies scoped keyfiles and attachments, sealed biometric credentials,
 and the clipboard. A scoped export selects its destination before the worker
 reads attachment bytes. Imports and exports carry the session epoch so that a
-late picker result can be dropped after lock. A vault attachment picker gets a
-bounded focus-loss window. Other background transitions clear the UI and
-request flush-and-lock.
+late picker result can be dropped after lock. Attachment and storage document
+pickers get a bounded focus-loss window. Other background transitions clear
+the UI and request flush-and-lock. Android pauses admission of automatic sync
+while backgrounded. The per-vault sync gate coordinates manual sync, background
+sync, and storage changes. The Android settings page reflects the binding
+returned by the durable acknowledgement worker and can switch between a scoped
+document and WebDAV while preserving the previous destination.
 
 The former `mykeepass-service` JSON-RPC dispatcher, native bridge and KMP client
 are retired. This does not change the external KeePassXC-Browser Native Messaging

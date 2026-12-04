@@ -1,3 +1,4 @@
+import { AboutPanel, StorageStatusPanel } from "../../mykeepass-slint-shared/ui/settings.slint";
 import { LineEdit, ListView, Palette, ScrollView } from "std-widgets.slint";
 import { AttachmentRow, Brand, CustomFieldRow, EntryCredentials, EntryDetailField, EntryResults, EntryPasswordActions, EntrySearch, PasskeyDetails, EntryRow, GroupRow, MasterPasswordFields, VaultButton, VaultChooserActions, VaultRegistry, VaultSubmitAction, VaultUnlockHeading, VaultRow, WebDavFields } from "../../mykeepass-slint-shared/ui/vault.slint";
 import { EntryEditor, GeneratorPanel, GroupNameField, HistoryRow } from "../../mykeepass-slint-shared/ui/editing.slint";
@@ -62,8 +63,14 @@ export component MobileAppWindow inherits Window {
     in property <string> status-text: "Loading vaults…";
     in property <bool> busy;
     in property <bool> lock-retry;
-    in property <string> publication;
-    in property <bool> can-publish;
+    in property <string> sync-state;
+    in property <string> sync-label;
+    in property <string> sync-detail;
+    in property <string> last-sync;
+    in property <string> storage-location;
+    in property <bool> storage-busy;
+    in property <bool> remove-pending;
+    in property <bool> vault-active;
     in property <bool> picker-busy;
     in property <bool> creating;
     in property <bool> webdav;
@@ -170,14 +177,18 @@ export component MobileAppWindow inherits Window {
     callback open-entry-url();
     callback lock-vault();
     callback retry-lock();
-    callback publish-vault();
+    callback sync-now();
+    callback storage-target(bool);
+    callback pick-storage(bool);
+    callback apply-storage();
+    callback remove-vault();
     callback backgrounded();
 
     property <bool> credentials: root.screen == "onboarding" || root.screen == "unlock";
-    property <bool> workspace: root.screen == "entries" || root.screen == "groups" || root.screen == "detail" || root.screen == "quick-unlock" ||
+    property <bool> workspace: root.screen == "entries" || root.screen == "groups" || root.screen == "detail" || root.screen == "quick-unlock" || root.screen == "storage" || root.screen == "storage-target" ||
         root.screen == "entry-editor" || root.screen == "group-actions" || root.screen == "group-editor" ||
         root.screen == "move" || root.screen == "history" || root.screen == "files" ||
-        root.screen == "generator" || root.screen == "confirm";
+        root.screen == "generator" || root.screen == "confirm" || (root.screen == "about" && root.vault-active);
     property <color> ink: Brand.ink(root.dark-mode);
     property <color> muted: Brand.muted(root.dark-mode);
 
@@ -210,6 +221,10 @@ export component MobileAppWindow inherits Window {
                         root.screen == "onboarding" ? (root.creating ? "Create vault" : "Open vault") :
                         root.screen == "unlock" ? (root.recovery ? "Recover vault" : "Unlock vault") :
                         root.screen == "groups" ? "Groups" :
+                        root.screen == "storage" ? "Storage & Sync" :
+                        root.screen == "storage-target" ? "Storage destination" :
+                        root.screen == "remove" ? "Remove vault" :
+                        root.screen == "about" ? "About" :
                         root.screen == "quick-unlock" ? "Quick unlock" :
                         root.screen == "detail" ? "Entry" :
                         root.screen == "entry-editor" ? root.editor-heading :
@@ -222,6 +237,17 @@ export component MobileAppWindow inherits Window {
                         root.screen == "confirm" ? "Confirm action" : root.vault-name;
                     color: root.ink; font-size: 23px; font-weight: 700;
                     vertical-alignment: center; overflow: elide; horizontal-stretch: 1;
+                }
+                if root.screen == "entries": Action {
+                    dark: root.dark-mode;
+                    icon: @image-url("../../mykeepass-slint-shared/ui/icons/settings.svg");
+                    accessible-label: "Storage and Sync";
+                    clicked => { root.navigate("storage"); }
+                }
+                if root.screen == "chooser": Action {
+                    dark: root.dark-mode;
+                    text: "About";
+                    clicked => { root.navigate("about"); }
                 }
                 if root.workspace: Action { dark: root.dark-mode;
                     icon: @image-url("../../mykeepass-slint-shared/ui/icons/lock.svg");
@@ -238,10 +264,13 @@ export component MobileAppWindow inherits Window {
                 enabled: !root.editing-busy;
                 clicked => { root.edit-action("retry-save"); }
             }
-            if root.screen == "entries" && root.publication != "": HorizontalLayout {
-                spacing: 6px;
-                Text { text: root.publication; color: root.ink; wrap: word-wrap; horizontal-stretch: 1; vertical-alignment: center; }
-                if root.can-publish: Action { dark: root.dark-mode; text: "Publish"; enabled: !root.editing-busy && !root.save-retry; clicked => { root.publish-vault(); } }
+            if root.screen == "entries": Text {
+                text: root.sync-state == "synced" ? root.sync-label :
+                    (root.save-retry ? root.sync-label : "Saved on this device · " + root.sync-label);
+                color: root.sync-state == "error" || root.sync-state == "offline"
+                    ? Brand.warning(root.dark-mode) : root.muted;
+                font-size: 13px;
+                wrap: word-wrap;
             }
             if root.workspace && root.clipboard-banner != "": Card {
                 dark: root.dark-mode;
@@ -274,6 +303,98 @@ export component MobileAppWindow inherits Window {
                 if root.registry-pages > 1: Pager {
                     dark: root.dark-mode; page: root.registry-page; pages: root.registry-pages;
                     change-page(page) => { root.registry-page-changed(page); }
+                }
+            }
+            if root.screen == "unlock" && !root.busy && !root.picker-busy: Action {
+                dark: root.dark-mode;
+                text: "Remove from this device";
+                clicked => { root.navigate("remove"); }
+            }
+            if root.screen == "remove": VerticalLayout {
+                vertical-stretch: 1;
+                alignment: start;
+                spacing: 10px;
+                Text { text: root.vault-name; color: root.ink; font-weight: 700; }
+                Text {
+                    text: root.remove-pending
+                        ? "Unsynced changes will be permanently lost. The vault in external storage will remain."
+                        : "The private copy and its registration will be removed. The vault in external storage will remain.";
+                    color: root.ink;
+                    wrap: word-wrap;
+                }
+                Action {
+                    dark: root.dark-mode;
+                    text: root.remove-pending ? "Remove and discard changes" : "Remove private copy";
+                    enabled: !root.busy;
+                    clicked => { root.remove-vault(); }
+                }
+            }
+            if root.screen == "about": AboutPanel { dark: root.dark-mode; }
+            if root.screen == "storage": ScrollView {
+                vertical-stretch: 1;
+                VerticalLayout {
+                    alignment: start;
+                    spacing: 10px;
+                    StorageStatusPanel {
+                        dark: root.dark-mode; compact: true; local-saved: !root.save-retry;
+                        busy: root.storage-busy || root.editing-busy || root.save-retry;
+                        provider: root.provider-label;
+                        state: root.sync-state;
+                        label: root.sync-label;
+                        detail: root.sync-detail;
+                        last-success: root.last-sync;
+                        sync-now => { root.sync-now(); }
+                    }
+                    if root.storage-location != "": Text {
+                        text: root.storage-location; color: root.muted; wrap: char-wrap;
+                    }
+                    Text {
+                        text: "You can unlock and edit the private copy offline. Sync checks storage while the vault is open.";
+                        color: root.muted; wrap: word-wrap;
+                    }
+                    Action {
+                        dark: root.dark-mode; text: "Change or repair storage";
+                        enabled: !root.storage-busy && !root.save-retry;
+                        clicked => { root.navigate("storage-target"); }
+                    }
+                    Action {
+                        dark: root.dark-mode; text: "About MyKeePass";
+                        clicked => { root.navigate("about"); }
+                    }
+                }
+            }
+            if root.screen == "storage-target": ScrollView {
+                vertical-stretch: 1;
+                VerticalLayout {
+                    alignment: start;
+                    spacing: 10px;
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Action { dark: root.dark-mode; text: "Device / cloud file"; primary: !root.webdav; horizontal-stretch: 1; enabled: !root.storage-busy && !root.picker-busy; clicked => { root.storage-target(false); } }
+                        Action { dark: root.dark-mode; text: "WebDAV"; primary: root.webdav; horizontal-stretch: 1; enabled: !root.storage-busy && !root.picker-busy; clicked => { root.storage-target(true); } }
+                    }
+                    Text {
+                        text: "The private copy stays on this device. Choose an existing copy of this vault to merge, or a new destination to publish.";
+                        color: root.muted; wrap: word-wrap;
+                    }
+                    if !root.webdav: VerticalLayout {
+                        spacing: 6px;
+                        if root.document-name != "": Text { text: root.document-name; color: root.ink; wrap: char-wrap; }
+                        Action { dark: root.dark-mode; text: "Select existing vault or renew access"; enabled: !root.storage-busy && !root.picker-busy; clicked => { root.pick-storage(false); } }
+                        Action { dark: root.dark-mode; text: "Create a new vault file"; enabled: !root.storage-busy && !root.picker-busy; clicked => { root.pick-storage(true); } }
+                    }
+                    if root.webdav: WebDavFields {
+                        dark: root.dark-mode; busy: root.storage-busy; compact: true;
+                        server <=> root.webdav-url;
+                        path <=> root.webdav-path;
+                        username <=> root.webdav-user;
+                        secret <=> root.webdav-secret;
+                    }
+                    Action {
+                        dark: root.dark-mode; primary: true; text: "Save and sync";
+                        enabled: !root.storage-busy && !root.picker-busy && (root.webdav || root.document-name != "");
+                        clicked => { root.apply-storage(); }
+                    }
                 }
             }
             if root.credentials: ScrollView {
