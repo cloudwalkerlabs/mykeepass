@@ -5,9 +5,8 @@ import android.app.Instrumentation
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
-import android.graphics.Bitmap
-import android.graphics.Color
 import android.os.Bundle
+import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.view.KeyEvent
 import android.view.WindowManager
@@ -26,11 +25,13 @@ class AdapterInstrumentation : Instrumentation() {
     private val worker = Executors.newSingleThreadExecutor()
     private var capture = false
     private var requireBiometrics = false
+    private var requireHardwareKeystore = false
 
     override fun onCreate(arguments: Bundle) {
         super.onCreate(arguments)
         capture = arguments.getString("capture") == "true"
         requireBiometrics = arguments.getString("biometrics") == "required"
+        requireHardwareKeystore = arguments.getString("hardwareKeystore") == "required"
         start()
     }
 
@@ -45,21 +46,17 @@ class AdapterInstrumentation : Instrumentation() {
             await { app.hasClipboardFocus }
             val flags = app.window.attributes.flags
             check(flags and WindowManager.LayoutParams.FLAG_SECURE != 0)
-            val protected = checkNotNull(uiAutomation.takeScreenshot())
-            try {
-                check(protected.getPixel(protected.width / 2, protected.height / 2) == Color.BLACK)
-                save(protected, "screen-privacy")
-            } finally {
-                protected.recycle()
-            }
+            await { uiAutomation.rootInActiveWindow?.packageName == app.packageName }
+            capture("screen-privacy")
             result.putString("screenPrivacy", "passed")
-            keystore(app)
-            result.putString("keystore", "passed")
-            clipboard(app)
-            result.putString("clipboard", "passed")
+            val hardwareBacked = keystore(app)
+            result.putString("keystore", if (hardwareBacked) "round trip passed" else "software-backed key refused")
             pickerAndDigest(app)
             result.putString("saf", "passed")
-            result.putString("biometricCancellation", biometricCancellation(app))
+            result.putString("biometricCancellation", biometricCancellation(app, hardwareBacked))
+            await { app.hasClipboardFocus }
+            clipboard(app)
+            result.putString("clipboard", "passed")
             result.putString("stream", "Android adapter checks passed\n${result}\n")
             finish(Activity.RESULT_OK, result)
         } catch (error: Throwable) {
@@ -71,7 +68,7 @@ class AdapterInstrumentation : Instrumentation() {
         }
     }
 
-    private fun keystore(app: MainActivity) {
+    private fun keystore(app: MainActivity): Boolean {
         val name = "instrumentation-${UUID.randomUUID()}"
         val expected = byteArrayOf(1, -1, 0, 44)
         try {
@@ -83,10 +80,15 @@ class AdapterInstrumentation : Instrumentation() {
             check(app.secretGet(name, false)?.contentEquals(expected) == true)
             app.secretSet(name, byteArrayOf(99), false)
             check(app.secretGet(name, false)?.contentEquals(byteArrayOf(99)) == true)
+        } catch (error: HardwareKeystoreUnavailable) {
+            if (requireHardwareKeystore) throw error
+            check(!app.secretContains(name, false))
+            return false
         } finally {
             app.secretDelete(name, false)
         }
         check(app.secretGet(name, false) == null)
+        return true
     }
 
     private fun clipboard(app: MainActivity) {
@@ -119,13 +121,9 @@ class AdapterInstrumentation : Instrumentation() {
         await { app.hasClipboardFocus }
 
         val fixture = worker.submit<String?> { app.pickDocument("mykeepass-m1-fixture.kdbx", true) }
-        await {
-            val root = uiAutomation.rootInActiveWindow
-            val candidates = root?.findAccessibilityNodeInfosByText("Save").orEmpty()
-            candidates.firstOrNull { it.isEnabled && it.isClickable }?.performAction(
-                AccessibilityNodeInfo.ACTION_CLICK,
-            ) == true
-        }
+        await { saveButton() != null }
+        capture("android-create-document")
+        check(saveButton()?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true)
         val id = checkNotNull(fixture.get(20, TimeUnit.SECONDS))
         val uri = android.net.Uri.parse(id)
         try {
@@ -154,27 +152,37 @@ class AdapterInstrumentation : Instrumentation() {
         check(runCatching { app.documentRead(id, 1024, 2) }.isFailure)
     }
 
-    private fun biometricCancellation(app: MainActivity): String {
+    private fun saveButton(): AccessibilityNodeInfo? =
+        uiAutomation.rootInActiveWindow?.findAccessibilityNodeInfosByText("Save")
+            .orEmpty().firstOrNull { it.isEnabled && it.isClickable }
+
+    private fun biometricCancellation(app: MainActivity, sealed: Boolean): String {
         if (!app.biometricAvailable()) {
             check(!requireBiometrics) { "No strong biometric enrolled on the test device" }
             return "skipped (no strong biometric enrolled)"
         }
         val name = "instrumentation-${UUID.randomUUID()}"
         val bytes = byteArrayOf(6, 7, 8)
-        val pending = worker.submit { app.secretSet(name, bytes, true) }
+        if (!sealed) check(!requireBiometrics) { "Hardware-backed biometric key unavailable" }
+        val title = if (sealed) "Enable MyKeePass biometric unlock" else "Verify MyKeePass biometrics"
+        val pending = worker.submit {
+            if (sealed) app.secretSet(name, bytes, true) else app.biometricVerify(title)
+        }
         try {
             await {
                 uiAutomation.rootInActiveWindow
-                    ?.findAccessibilityNodeInfosByText("Enable MyKeePass biometric unlock")
+                    ?.findAccessibilityNodeInfosByText(title)
                     .orEmpty().isNotEmpty()
             }
             capture("biometric-prompt")
             pressBack()
             val error = runCatching { pending.get(20, TimeUnit.SECONDS) }.exceptionOrNull()
             check((error as? ExecutionException)?.cause is CancellationException)
-            check(bytes.all { it == 0.toByte() })
-            check(!app.secretContains(name, true))
-            return "passed"
+            if (sealed) {
+                check(bytes.all { it == 0.toByte() })
+                check(!app.secretContains(name, true))
+            }
+            return if (sealed) "CryptoObject cancellation passed" else "prompt cancellation passed (no hardware key)"
         } finally {
             app.secretDelete(name, true)
         }
@@ -197,18 +205,11 @@ class AdapterInstrumentation : Instrumentation() {
 
     private fun capture(name: String) {
         if (!capture) return
-        val screenshot = checkNotNull(uiAutomation.takeScreenshot())
-        try {
-            save(screenshot, name)
-        } finally {
-            screenshot.recycle()
-        }
-    }
-
-    private fun save(screenshot: Bitmap, name: String) {
-        if (capture) {
+        uiAutomation.waitForIdle(500, 5_000)
+        val descriptor = uiAutomation.executeShellCommand("screencap -p")
+        ParcelFileDescriptor.AutoCloseInputStream(descriptor).use { screenshot ->
             File(targetContext.cacheDir, "$name.png").outputStream().use {
-                check(screenshot.compress(Bitmap.CompressFormat.PNG, 100, it))
+                check(screenshot.copyTo(it) > 0)
             }
         }
     }

@@ -39,10 +39,12 @@ adb -s "$test_device" shell am instrument -w \
   dev.fanchao.mykeepass.test/dev.fanchao.mykeepass.AdapterInstrumentation
 ```
 
-For biometric cancellation verification, enroll a strong biometric on the
-isolated device and add `-e biometrics required` to the instrumentation command.
-The ordinary run reports a skip if a strong biometric is unavailable. Both
-Keystore modes require hardware-backed keys.
+For a hardware-backed key round trip, add `-e hardwareKeystore required` on
+an isolated device with hardware-backed Android Keystore. For CryptoObject
+cancellation, enroll a strong biometric on that device and also add
+`-e biometrics required`. On a device with only software-backed Keystore the
+ordinary run verifies that the app refuses the key and, when a strong
+biometric is enrolled, checks cancellation of the system prompt.
 
 Add `-e capture true` to write verification screenshots to the test app's
 private cache. Retrieve them outside the repository with

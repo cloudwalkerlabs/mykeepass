@@ -16,6 +16,8 @@ import javax.crypto.SecretKey
 import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.GCMParameterSpec
 
+internal class HardwareKeystoreUnavailable : IllegalStateException("Hardware-backed Android Keystore unavailable")
+
 /** AES-GCM records in private storage, authenticated with their logical name. */
 internal class AndroidSecretStore(
     private val context: Context,
@@ -138,7 +140,7 @@ internal class AndroidSecretStore(
         }
         if (!hardwareBacked) {
             keyStore().deleteEntry(alias)
-            error("Hardware-backed Android Keystore unavailable")
+            throw HardwareKeystoreUnavailable()
         }
         return key
     }

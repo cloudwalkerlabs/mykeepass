@@ -197,7 +197,10 @@ remain covered by the workspace suite. Managed SAF write conformance needs
 a backend with atomic conditional writes. Android instrumentation covers
 Keystore round-trips, clipboard ownership, screen privacy, document picking
 and digests, and biometric cancellation on devices with a strong biometric
-enrolled. See the [Android verification instructions](../mobile/android/README.md).
+enrolled. The isolated Android 16 emulator verifies software-key refusal.
+A physical device with hardware-backed Keystore is still needed to qualify
+the hardware key round trip and cancellation using a `CryptoObject`.
+See the [Android verification instructions](../mobile/android/README.md).
 
 ---
 
