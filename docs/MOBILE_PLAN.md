@@ -1,0 +1,266 @@
+# Mobile Implementation Plan (Android-First, iOS-Compatible)
+
+Detailed phased plan for bringing `mykeepass` to mobile under
+[ADR 0011](adr/0011-slint-mobile-shells.md).
+
+## 1. Scope & Product Decisions
+
+| Area | Decision |
+| --- | --- |
+| **UI Architecture** | **Slint** (`1.16.1+`) for the main mobile app, calling `mykeepass-app-model` and Portable Core directly in Rust. Thin native Kotlin glue strictly for OS APIs (Keystore, `BiometricPrompt`, SAF, `ClipboardManager`, `FLAG_SECURE`, lifecycle). |
+| **Initial Platform** | **Android first** (`mykeepass-android` `cdylib` + `mobile/android/` Gradle/Kotlin shell). |
+| **iOS Strategy** | **Do not hook up iOS builds, Xcode projects, or iOS releases yet.** Keep every shared crate, trait, storage binding, and mobile Slint view **iOS-compatible** so an iOS shell (`mykeepass-ios` + Swift OS glue) can be added later without core/model refactoring. |
+| **Mobile v1 Scope** | Core vault MVP (unlock, create, browse/search, CRUD, password/passphrase generator, attachments, history, biometric quick-unlock, auto-lock, clipboard auto-clear) + **WebDAV sync** + **scoped local/cloud files** (Android SAF; iOS Document Picker interface-ready). |
+| **Distribution (v1)** | **GitHub Releases only** (signed Android APK + `SHA256SUMS.asc`). No Google Play AAB, F-Droid, or iOS TestFlight/App Store pipelines in v1. |
+| **Deferred to v2** | Native OS Autofill (`AutofillService` / `ASCredentialProviderViewController`), OS Passkeys (`CredentialProviderService` / iOS Passkey extension), and wiring up the iOS shell + release pipeline. |
+
+---
+
+## 2. Target Architecture & Crate Boundaries
+
+```mermaid
+flowchart TB
+    subgraph MobileShell["Mobile Shell Tier (Android v1; iOS plugs in later)"]
+        SlintMobile["mykeepass-slint-mobile-view<br/>(Touch-first .slint views, generated-only)"]
+        AndroidApp["mykeepass-android<br/>(cdylib + android_main + narrow JNI glue)"]
+        AndroidOS["Android OS APIs<br/>Keystore · BiometricPrompt · SAF · Clipboard · FLAG_SECURE"]
+        FutureIos["Future: mykeepass-ios + Swift OS glue<br/>(Not wired in v1; same model & view contracts)"]
+    end
+
+    subgraph SharedModel["Toolkit-Independent App Tier (100% Safe Rust, forbid unsafe)"]
+        AppConfig["mykeepass-app-config<br/>(Extracted from mykeepass-desktop-config; no dirs dep)"]
+        AppModel["mykeepass-app-model<br/>(AppController, VaultWorker orchestration, DocumentStorageFactory, FilePickerPort)"]
+    end
+
+    subgraph PortableCore["Portable Core (100% Pure Rust, zero C FFI, forbid unsafe)"]
+        Core["mykeepass-core<br/>(VaultService, VaultWorker, SecretStore, BiometricGate, BackupStore)"]
+        Sync["mykeepass-sync + mykeepass-sync-webdav<br/>(ManagedSync, StorageProvider, rustls)"]
+        Merge["mykeepass-merge<br/>(Deterministic entry-level merge)"]
+        Kdbx["mykeepass-kdbx + mykeepass-passkey<br/>(Lossless KDBX 4.0/4.1, RustCrypto)"]
+    end
+
+    AndroidApp --> SlintMobile
+    AndroidApp --> AppModel
+    AndroidApp <-->|"Narrow audited JNI"| AndroidOS
+    FutureIos -.-> SlintMobile
+    FutureIos -.-> AppModel
+    AppModel --> AppConfig
+    AppModel --> Core
+    AppModel --> Sync
+    Sync --> Merge
+    Core --> Kdbx
+    Merge --> Kdbx
+```
+
+### Key Shared Refactors (Platform-Neutral & iOS-Ready)
+
+1. **`mykeepass-app-config` extraction**:
+   - Move `AppConfig`, `AppPaths`, `ThemePreference`, `WebDavSyncSettings`, and
+     `IdleTracker` out of `mykeepass-desktop-config` into a platform-agnostic
+     `mykeepass-app-config` crate with **no `dirs` dependency**.
+   - `mykeepass-desktop-config` re-exports those types and keeps desktop
+     `AppPaths::resolve` (via `dirs`).
+   - Mobile shells construct `AppPaths` from platform-provided directories:
+     - **Android (v1):** `AndroidApp::internal_data_path()` (`Context.getFilesDir()`).
+     - **Future iOS:** App Group container URL
+       (`group.dev.fanchao.MyKeePass`) with `NSURLIsExcludedFromBackupKey`,
+       ready for v2 AutoFill extensions without data migration.
+
+2. **Scoped Document Storage (`StorageBinding::PlatformDocument`)**:
+   - Add a provider-neutral variant to `mykeepass-core::managed::StorageBinding`:
+     `PlatformDocument { id: String, display_name: String, provider_hint: String }`.
+   - Inject a `DocumentStorageFactory` trait into `mykeepass-app-model` that
+     turns a `PlatformDocument` binding into an `Arc<dyn StorageProvider>`:
+     - **Android (v1):** SAF `content://` URI with `takePersistableUriPermission`
+       and `ContentResolver` I/O, using SHA-256 content-digest revisions for
+       optimistic concurrency (`stat`/`download`/`upload_atomic`).
+     - **Future iOS:** Security-scoped bookmark resolved with
+       `startAccessingSecurityScopedResource` + `NSFileCoordinator` (supporting
+       iCloud Drive, Files.app, OneDrive, Google Drive).
+   - Both run through the exact same `mykeepass-sync::managed::ManagedSync`
+     pipeline (private encrypted working copy -> fetch -> lossless entry-level
+     merge -> rolling backup -> conditional publish).
+
+3. **Injected `FilePickerPort` trait**:
+   - Add a platform-neutral async/callback `FilePickerPort` in
+     `mykeepass-app-model` for selecting/creating scoped vault documents,
+     importing keyfiles, importing/exporting attachments (`<Binaries>`), and
+     importing custom root CA PEM certificates — streaming bytes directly into
+     zeroized buffers on workers without assuming raw filesystem paths.
+
+4. **Touch-First Slint View (`mykeepass-slint-mobile-view`)**:
+   - Generated-only crate (`unsafe_code = "deny"`, enforced by
+     `tools/check_slint_policy.py`), separate from desktop
+     `mykeepass-slint-view` so desktop layouts stay undisturbed.
+   - Single-pane navigation stack: Vault Chooser -> Unlock -> Virtualized Entry
+     List (with top search + group filter sheet) -> Entry Detail ->
+     Edit / Generator / Storage / Settings.
+   - Platform-neutral inset & lifecycle properties (`top-inset`, `bottom-inset`,
+     `keyboard-height`, `back-requested`) so both Android `WindowInsets` and
+     future iOS `safeAreaInsets` map cleanly without platform conditionals in
+     `.slint` files.
+
+---
+
+## 3. Native OS Capabilities & iOS Compatibility Notes
+
+| Capability | Trait / Port | Android Implementation (v1) | Future iOS Compatibility Notes (Not Wired in v1) |
+| --- | --- | --- | --- |
+| **Secret Storage** | `SecretStore` | Android Keystore (`AES/GCM/NoPadding` hardware-backed key) encrypting a private blob in `filesDir` (avoiding deprecated `EncryptedSharedPreferences`). | Keychain Services (`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`) in shared Keychain Access Group. |
+| **Biometric Quick-Unlock** | `BiometricGate` + sealed key | `BiometricPrompt` (`BIOMETRIC_STRONG`) authorizing a Keystore `Cipher` (`setUserAuthenticationRequired(true)`, `setInvalidatedByBiometricEnrollment(true)`). | Keychain item with `SecAccessControl` (`.biometryCurrentSet`) + `LAContext` Face ID / Touch ID. |
+| **Scoped Files** | `StorageProvider` via `DocumentStorageFactory` | SAF `ACTION_OPEN_DOCUMENT` / `ACTION_CREATE_DOCUMENT` + persistable URI permissions + `ContentResolver` + SHA-256 revision checks. | `UIDocumentPickerViewController` + security-scoped bookmarks + `NSFileCoordinator`. |
+| **Keyfile / Attachment / CA Pickers** | `FilePickerPort` | SAF open/create streams into zeroized worker buffers. | `UIDocumentPickerViewController` + export sheet. |
+| **Clipboard Auto-Clear** | `ClipboardPort` | `ClipboardManager` with `ClipDescription.EXTRA_IS_SENSITIVE = true` (API 33+) + ownership hash check + `clearPrimaryClip()` (API 28+). | `UIPasteboard.general.setItems(..., options: [.localOnly: true, .expirationDate: ...])`. |
+| **Screen Privacy & Lifecycle** | Shell lifecycle hooks | `FLAG_SECURE` on `Window` (blocks screenshots & recents thumbnails); `android:allowBackup="false"`; `onPause`/`onStop` flushes admitted saves and arms auto-lock. | Privacy overlay blur in `sceneWillResignActive`; `beginBackgroundTask` flush; `NSURLIsExcludedFromBackupKey`. |
+
+---
+
+## 4. Phased Implementation Roadmap (M0–M5)
+
+Each milestone is a reviewable PR (or focused PR series) with explicit exit
+gates. Desktop CI, tests, and `tools/check_slint_policy.py` must stay green on
+every PR.
+
+### M0 — Workspace Decoupling, Policy & Android Vertical Feasibility
+**Goal:** Prepare shared crates for mobile without breaking desktop, and prove
+a real Slint Android shell calling `mykeepass-app-model`.
+
+1. Extract `mykeepass-app-config` from `mykeepass-desktop-config`; remove `dirs`
+   from `mykeepass-app-model`.
+2. Add `StorageBinding::PlatformDocument` in `mykeepass-core::managed` and
+   `DocumentStorageFactory` + `FilePickerPort` in `mykeepass-app-model`.
+3. Scaffold `crates/mykeepass-slint-mobile-view`, `crates/mykeepass-android`
+   (`cdylib` with `backend-android-activity-06`), and `mobile/android/`
+   (Gradle + Kotlin shell).
+4. Extend `tools/check_slint_policy.py` and `about.toml` to enforce the
+   generated-only mobile view boundary, narrow audited JNI allowlist in
+   `mykeepass-android`, and reviewed Slint Android backend licenses.
+5. **Android renderer spike:** Qualify `renderer-software` vs `renderer-femtovg`
+   on an Android emulator/device for scrolling FPS, IME/password input, back
+   navigation, and APK size; record the chosen default.
+
+**Exit Gate:** Android debug APK builds and launches a minimal Slint screen
+connected to `mykeepass-app-model`; all existing desktop CI checks,
+`check_slint_policy.py`, `cargo audit --deny unsound`, and `cargo about` pass.
+
+---
+
+### M1 — Android Native OS Adapters
+**Goal:** Implement and test all Android platform capabilities behind the
+injected traits.
+
+1. `AndroidSecretStore` (hardware-backed Android Keystore AES-GCM).
+2. `AndroidBiometricGate` (`BiometricPrompt` + `CryptoObject` key unsealing).
+3. `AndroidSafStorageProvider` (`StorageProvider` over SAF `content://` URI with
+   persistable permissions and SHA-256 revision checks).
+4. `AndroidClipboardPort` (`EXTRA_IS_SENSITIVE`, ownership-aware clear).
+5. `AndroidFilePickerPort` (SAF open/create for vaults, keyfiles, attachments,
+   custom CA PEM).
+6. `FLAG_SECURE`, `android:allowBackup="false"`, safe-area `WindowInsets` /
+   keyboard height forwarding, and `onPause`/`onStop`/`onResume` wiring to
+   `AppController` flush & auto-lock barriers.
+
+**Exit Gate:** Shared `mykeepass-sync` provider conformance tests pass against
+the SAF adapter and loopback WebDAV (`127.0.0.1:0`); unit/instrumented tests
+cover Keystore round-trips, biometric cancellation, and clipboard ownership
+clearing.
+
+---
+
+### M2 — Core Vault MVP UI (Onboarding, Unlock, Browse, Search, Copy)
+**Goal:** Complete read-only + onboarding + unlock flow in touch-first Slint.
+
+1. **Vault Chooser & Onboarding:** Create/Open vault -> WebDAV or Device/Cloud
+   File (SAF) -> master password + optional keyfile -> returning offline unlock
+   and missing private-copy recovery.
+2. **Biometric Quick-Unlock:** Enrollment toggle, biometric unlock prompt on
+   returning unlock, graceful fallback to master password on cancel or biometric
+   invalidation.
+3. **Workspace:** Virtualized Entry List (`ENTRY_PAGE_SIZE`, 120ms debounced
+   search, group filter bottom sheet, Recycle Bin indicator, passkey &
+   attachment badges), Entry Detail (tap-to-reveal password, one-tap copy with
+   expiry countdown banner, custom fields, tags, notes, URL launch, read-only
+   passkey metadata without exposing `KPEX_PASSKEY_PRIVATE_KEY_PEM`), and
+   light/dark theme + safe-area/keyboard handling.
+
+**Exit Gate:** Real KeePassXC 4.1 fixture vaults (with attachments, history,
+browser settings, passkeys) unlock, search, copy, lock, and reopen offline and
+via WebDAV on Android emulator/device.
+
+---
+
+### M3 — Full Editing, Generator, Attachments & History
+**Goal:** Full vault authoring parity with desktop core features.
+
+1. Entry & Group CRUD (create, edit, rename, move, delete, custom fields plain &
+   protected, tags, recycle-bin restore/empty, dirty-draft protection, debounced
+   autosave via `VaultWorker`).
+2. Mobile Password & Passphrase Generator sheet (`mykeepass-core::generator`).
+3. Attachments (`<Binaries>` import/export/remove via `FilePickerPort` with
+   zeroized worker buffers and cancellation on lock), Entry History viewer &
+   restore, keyfile generation, and KDBX 3.1 -> 4.1 upgrade.
+
+**Exit Gate:** Edit/save/reopen round-trips verify lossless preservation of
+unknown XML, `CustomData`, `KeePassXC-Browser Settings`, `KPEX_PASSKEY_*`,
+`History`, `DeletedObjects`, and `<Binaries>`.
+
+---
+
+### M4 — Managed Storage Settings, Sync Polish & Mobile Hardening
+**Goal:** Complete ADR 0009 storage UX, offline/conflict resilience, and
+device qualification.
+
+1. Per-vault Storage & Sync UI: **Saved on this device** vs **Synced to
+   storage**, last sync timestamp, pending/offline/error badges, **Sync now** /
+   **Retry**, WebDAV credential repair, SAF permission re-grant, storage
+   provider switching (merge or create-only before switching), and vault removal
+   warnings.
+2. Foreground unlocked background sync (unlock check, debounced save, periodic
+   poll while active, exponential backoff).
+3. Security & UX hardening: lock-during-unlock/sync/backgrounding tests,
+   `FLAG_SECURE` and zero-secret `logcat` audit, TalkBack accessibility and font
+   scaling checks, and physical-device budgets (10k-entry search p95 < 150 ms;
+   production 64 MiB Argon2id unlock without OOM on 3–4 GB RAM Android hardware;
+   measured peak RSS & cold startup recorded in `docs/MOBILE_PARITY.md`).
+
+**Exit Gate:** All offline-restart, conflict-merge, security, accessibility, and
+physical-device checks pass and are documented in `docs/MOBILE_PARITY.md`.
+
+---
+
+### M5 — Android CI, Signing & GitHub Releases Packaging
+**Goal:** Automated Android verification and signed APK releases on GitHub
+Releases.
+
+1. **PR CI (`.github/workflows/ci.yml`):**
+   - Cross-compile `mykeepass-android` (`aarch64-linux-android`,
+     `x86_64-linux-android`, and `armv7-linux-androideabi` if needed) via
+     `cargo-ndk` on Linux runners.
+   - Run `cargo test` for `mykeepass-app-config` and `mykeepass-app-model`
+     (including fake `PlatformDocument` provider tests),
+     `tools/check_slint_policy.py`, `cargo audit --deny unsound`, and
+     `cargo about`.
+2. **Release Pipeline (`.github/workflows/build.yml`):**
+   - Build release APK signed with repository keystore secrets, bundling
+     `THIRD_PARTY_LICENSES.html` (including the Slint royalty-free notice)
+     accessible from Settings -> About.
+   - Attach signed APK to GitHub Releases alongside `SHA256SUMS` /
+     `SHA256SUMS.asc`.
+
+**Exit Gate:** Dry-run `workflow_dispatch` produces a signed, installable
+Android APK verified on a physical Android device.
+
+---
+
+## 5. Future Work (Post-v1)
+
+- **iOS Shell & Release:** Add `crates/mykeepass-ios` (`staticlib` + Slint
+  `backend-winit`, qualifying `renderer-skia` vs `renderer-software`),
+  `mobile/ios/` Swift OS adapters (App Group container, shared Keychain Access
+  Group, `LAContext`, `UIDocumentPickerViewController` + `NSFileCoordinator`,
+  `UIPasteboard` with `.localOnly` + `.expirationDate`), and macOS Xcode CI /
+  TestFlight packaging.
+- **Mobile v2 Credential Extensions:** Android `AutofillService` +
+  `CredentialProviderService` (Jetpack Credential Manager for Passkeys) and iOS
+  `ASCredentialProviderViewController` reusing `mykeepass-core` and
+  `mykeepass-passkey`.

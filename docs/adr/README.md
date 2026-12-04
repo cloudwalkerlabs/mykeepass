@@ -16,12 +16,15 @@ them instead.
 | [0008](0008-minimal-audited-ffi-bridge.md) | Adopt a minimal audited C ABI and JNI bridge with a narrowly scoped unsafe exception | Superseded by 0010; bridge and exception removed |
 | [0009](0009-private-working-copy-and-unified-storage-sync.md) | Keep a private working copy and synchronize local/WebDAV storage through entry-level merge | Accepted |
 | [0010](0010-slint-desktop-ui.md) | Replace Iced with a Slint desktop UI using direct Rust APIs | Accepted |
+| [0011](0011-slint-mobile-shells.md) | Adopt Slint for mobile shells with Android-first delivery and iOS-compatible boundaries | Accepted |
 
-ADR 0010 is the current UI decision. It supersedes the target UI choices in
-0001/0007 and the native domain-bridge direction/exception in 0008. The retired
-KMP/Compose source and evidence remain in Git history; the historical records
-retain their reasoning. ADR 0002's pure-core boundary remains in force; mobile
-implementation is deferred.
+ADR 0010 is the current desktop UI decision. It supersedes the target UI choices
+in 0001/0007 and the native domain-bridge direction/exception in 0008. The
+retired KMP/Compose source and evidence remain in Git history; the historical
+records retain their reasoning. ADR 0002's pure-core boundary remains in force.
+ADR 0011 extends the direct-Rust Slint architecture to mobile with an
+Android-first GitHub Releases roadmap ([`docs/MOBILE_PLAN.md`](../MOBILE_PLAN.md))
+while keeping shared abstractions iOS-compatible.
 
 ADR 0009 supersedes the remote-only storage/sync model in ADR 0003. Its lossless
 codec and deterministic merge decisions remain accepted; the original record

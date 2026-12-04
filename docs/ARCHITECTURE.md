@@ -215,9 +215,11 @@ flowchart TB
     Merge --> KDBX
 ```
 
-Mobile implementation is not in this diagram/MVP. A future mobile project must
-qualify its own lifecycle, secure storage, credential extensions and cross-process
-coordination while reusing the same pure-Rust boundaries.
+Mobile implementation is planned separately in
+[ADR 0011](adr/0011-slint-mobile-shells.md) and [MOBILE_PLAN.md](MOBILE_PLAN.md)
+(Android-first Slint shell via GitHub Releases, keeping shared config,
+`StorageBinding::PlatformDocument`, `FilePickerPort`, and touch-first Slint
+views iOS-compatible without hooking up iOS builds/releases yet).
 
 ---
 

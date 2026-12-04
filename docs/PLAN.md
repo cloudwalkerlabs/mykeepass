@@ -255,12 +255,15 @@ optional WebDAV settings with the managed-vault/storage workflow.
 
 ## Phase 6+ — Post-v0.1 Expansion
 
-- **Mobile Apps (future, not started):** retain the pure-Rust engine,
-  toolkit-independent application controllers and injected capabilities so Slint
-  mobile shells remain possible. Android/iOS packaging, scoped file access,
-  lifecycle/secure storage, autofill/passkey providers, independent extension
-  engines, cross-process writers and physical-device budgets need a separate
-  mobile plan. Do not reintroduce KMP or a domain bridge as a desktop prerequisite.
+- **Mobile Apps (planned — [ADR 0011](adr/0011-slint-mobile-shells.md), [MOBILE_PLAN.md](MOBILE_PLAN.md)):**
+  Android-first Slint mobile shell distributed via GitHub Releases (signed APK),
+  reusing Portable Core and `mykeepass-app-model` directly in Rust with thin
+  native OS glue for Keystore, `BiometricPrompt`, SAF scoped documents, and
+  clipboard security. Shared abstractions (`mykeepass-app-config`,
+  `StorageBinding::PlatformDocument`, `FilePickerPort`, touch-first
+  `mykeepass-slint-mobile-view`) stay iOS-compatible so an iOS shell can be
+  plugged in later without refactoring. OS Autofill and Passkey extensions are
+  deferred to mobile v2.
 - **Additional Features:** TOTP 2FA codes & browser TOTP autofill, Fluent
   `i18n-embed` localization, standalone `mykeepass-cli`, and additional
   `RemoteStorage` providers (S3, SFTP, OpenDAL cloud backends).
