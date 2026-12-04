@@ -2412,7 +2412,10 @@ async fn run_open_managed(
         .await
         .map_err(|e| e.to_string())??;
 
-        if is_create && let Ok(Some(_)) = provider.stat(&remote_path).await {
+        if is_create
+            && let Ok(Some(metadata)) = provider.stat(&remote_path).await
+            && !provider.is_initial_upload_placeholder(&metadata)
+        {
             return Err(
                 "A vault already exists at this location. Open it or choose another location."
                     .into(),

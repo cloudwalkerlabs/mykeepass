@@ -130,7 +130,11 @@ class AdapterInstrumentation : Instrumentation() {
             check(app.documentHasReadGrant(id))
             check(app.documentName(id)?.startsWith("mykeepass-m1-fixture") == true)
             val bytes = "encrypted-vault fixture".toByteArray()
-            app.documentExport(id, bytes.copyOf())
+            val emptyRevision = MessageDigest.getInstance("SHA-256").digest(byteArrayOf())
+            val initialWrite = bytes.copyOf()
+            check(app.documentPublish(id, 1024, emptyRevision, initialWrite) == AndroidFiles.PUBLISHED)
+            check(initialWrite.all { it == 0.toByte() })
+            check(app.documentPublish(id, 1024, emptyRevision, byteArrayOf(99)) == AndroidFiles.REVISION_CHANGED)
             check(app.documentRead(id, 1024, 1)?.contentEquals(bytes) == true)
             val stat = ByteBuffer.wrap(checkNotNull(app.documentRead(id, 1024, 2)))
             check(stat.long == bytes.size.toLong())
@@ -138,8 +142,10 @@ class AdapterInstrumentation : Instrumentation() {
             stat.get(digest)
             check(digest.contentEquals(MessageDigest.getInstance("SHA-256").digest(bytes)))
             check(runCatching { app.documentRead(id, 1, 1) }.isFailure)
-            app.documentExport(id, byteArrayOf(0))
-            check(!checkNotNull(app.documentRead(id, 1024, 2)).copyOfRange(8, 40).contentEquals(digest))
+            check(app.documentPublish(id, 1024, digest, byteArrayOf(0)) == AndroidFiles.PUBLISHED)
+            check(app.documentRead(id, 1024, 1)?.contentEquals(byteArrayOf(0)) == true)
+            check(app.documentPublish(id, 1024, digest, byteArrayOf(1)) == AndroidFiles.REVISION_CHANGED)
+            check(app.documentRead(id, 1024, 1)?.contentEquals(byteArrayOf(0)) == true)
         } finally {
             android.provider.DocumentsContract.deleteDocument(app.contentResolver, uri)
             app.contentResolver.persistedUriPermissions.find { it.uri == uri }?.let {
@@ -149,6 +155,9 @@ class AdapterInstrumentation : Instrumentation() {
             }
         }
         check(!app.documentHasReadGrant(id))
+        val deniedWrite = byteArrayOf(7)
+        check(app.documentPublish(id, 1024, ByteArray(32), deniedWrite) == AndroidFiles.WRITE_GRANT_REQUIRED)
+        check(deniedWrite.all { it == 0.toByte() })
         check(runCatching { app.documentRead(id, 1024, 2) }.isFailure)
     }
 

@@ -72,15 +72,17 @@ flowchart TB
    - Inject a `DocumentStorageFactory` trait into `mykeepass-app-model` that
      turns a `PlatformDocument` binding into an `Arc<dyn StorageProvider>`:
      - **Android (v1):** SAF `content://` URI with `takePersistableUriPermission`
-       and `ContentResolver` reads, using SHA-256 content revisions for
-       `stat` and `download`. Generic SAF document URIs lack atomic conditional
-       replacement. Managed publication requires a backend with that guarantee.
+       and `ContentResolver` I/O. SAF checks the SHA-256 revision immediately
+       before writing and verifies the stored bytes after closing the stream.
+       These checks provide best-effort conditional publication. An external
+       writer can still race the check or observe an incomplete write.
      - **Future iOS:** Security-scoped bookmark resolved with
        `startAccessingSecurityScopedResource` + `NSFileCoordinator` (supporting
        iCloud Drive, Files.app, OneDrive, Google Drive).
    - Both use the `mykeepass-sync::managed::ManagedSync` pipeline for the
-     private encrypted working copy, fetch, and merge. The publication step
-     requires a provider that can guarantee atomic conditional replacement.
+     private encrypted working copy, fetch, merge, and provider-specific
+     conditional publication. Failed or unverified publication leaves the
+     encrypted working copy pending.
 
 3. **Injected `FilePickerPort` trait**:
    - Add a platform-neutral async/callback `FilePickerPort` in
@@ -117,7 +119,7 @@ flowchart TB
 | --- | --- | --- | --- |
 | **Secret Storage** | `SecretStore` | Android Keystore (`AES/GCM/NoPadding` hardware-backed key) encrypting a private blob in `filesDir` (avoiding deprecated `EncryptedSharedPreferences`). | Keychain Services (`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`) in shared Keychain Access Group. |
 | **Biometric Quick-Unlock** | `BiometricGate` + sealed key | `BiometricPrompt` (`BIOMETRIC_STRONG`) authorizing a Keystore `Cipher` (`setUserAuthenticationRequired(true)`, `setInvalidatedByBiometricEnrollment(true)`). | Keychain item with `SecAccessControl` (`.biometryCurrentSet`) + `LAContext` Face ID / Touch ID. |
-| **Scoped Files** | `StorageProvider` via `DocumentStorageFactory` | SAF document picker, persisted URI grants, and SHA-256 revisions for scoped reads. Generic managed writes are disabled. | `UIDocumentPickerViewController` + security-scoped bookmarks + `NSFileCoordinator`. |
+| **Scoped Files** | `StorageProvider` via `DocumentStorageFactory` | SAF document picker, persisted URI grants, SHA-256 revisions, and best-effort conditional writes with read-back verification. | `UIDocumentPickerViewController` + security-scoped bookmarks + `NSFileCoordinator`. |
 | **Keyfile / Attachment / CA Pickers** | `FilePickerPort` | SAF open/create streams into zeroized worker buffers. | `UIDocumentPickerViewController` + export sheet. |
 | **Clipboard Auto-Clear** | `ClipboardPort` | `ClipboardManager` with `ClipDescription.EXTRA_IS_SENSITIVE = true` (API 33+) + ownership hash check + `clearPrimaryClip()` (API 28+). | `UIPasteboard.general.setItems(..., options: [.localOnly: true, .expirationDate: ...])`. |
 | **Screen Privacy & Lifecycle** | Shell lifecycle hooks | `FLAG_SECURE` on `Window` (blocks screenshots & recents thumbnails); `android:allowBackup="false"`; `onPause`/`onStop` flushes admitted saves and arms auto-lock. | Privacy overlay blur in `sceneWillResignActive`; `beginBackgroundTask` flush; `NSURLIsExcludedFromBackupKey`. |
@@ -185,19 +187,17 @@ injected traits.
   clears the password field and requests the controller's flush-and-lock
   barrier. A transient biometric prompt can pause the activity, while a stop
   triggers the barrier and cancels the prompt.
-- [ ] Managed SAF write support and full provider conformance. Android's
-  generic `ContentResolver` API has no operation that atomically replaces a
-  document only if its revision still matches. The adapter returns
-  `SyncError::Capability` for uploads and preserves the private working copy.
-  Track a conditional-write backend or a revision of the product scope before
-  enabling managed SAF creation/sync in onboarding. [Android ContentResolver reference](https://developer.android.com/reference/android/content/ContentResolver)
+- [x] Managed SAF publication checks the SHA-256 revision before writing,
+  serializes app writes, and verifies the resulting document. Initial
+  publication can fill the empty document reserved by Android's create
+  picker. The Android API leaves a race with external writers and cannot
+  guarantee atomic replacement. [Android ContentResolver reference](https://developer.android.com/reference/android/content/ContentResolver)
 
 **Exit gate pending.** Loopback WebDAV and local-file provider conformance
-remain covered by the workspace suite. Managed SAF write conformance needs
-a backend with atomic conditional writes. Android instrumentation covers
-Keystore round-trips, clipboard ownership, screen privacy, document picking
-and digests, and biometric cancellation on devices with a strong biometric
-enrolled. The isolated Android 16 emulator verifies software-key refusal.
+remain covered by the workspace suite. Android instrumentation covers
+clipboard ownership, screen privacy, document picking, bounded reads,
+best-effort conditional publication, and biometric prompt cancellation.
+The isolated Android 16 emulator verifies software-key refusal.
 A physical device with hardware-backed Keystore is still needed to qualify
 the hardware key round trip and cancellation using a `CryptoObject`.
 See the [Android verification instructions](../mobile/android/README.md).

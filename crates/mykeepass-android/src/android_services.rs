@@ -356,6 +356,34 @@ impl AndroidServices {
         )
     }
 
+    pub(crate) fn publish_document(
+        &self,
+        id: &str,
+        limit: i32,
+        expected: &[u8; 32],
+        bytes: &[u8],
+    ) -> Result<i32, PlatformError> {
+        self.call(
+            "Could not write and verify Android vault document",
+            |call| {
+                let id = call.env.new_string(id)?;
+                let expected = call.env.byte_array_from_slice(expected)?;
+                let bytes = call.env.byte_array_from_slice(bytes)?;
+                call.invoke(
+                    jni_str!("documentPublish"),
+                    jni_sig!((id: JString, limit: i32, expected: [i8], bytes: [i8]) -> i32),
+                    &[
+                        JValue::Object(&id),
+                        JValue::Int(limit),
+                        JValue::Object(&expected),
+                        JValue::Object(&bytes),
+                    ],
+                )?
+                .i()
+            },
+        )
+    }
+
     fn pick_vault(&self, name: Option<&str>) -> Result<Option<PickedDocument>, String> {
         let Some(id) = self.pick_document(name, true)? else {
             return Ok(None);

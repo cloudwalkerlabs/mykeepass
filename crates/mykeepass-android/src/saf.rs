@@ -1,4 +1,4 @@
-//! Scoped Android document reads for managed sync.
+//! Scoped Android document reads and best-effort conditional writes for managed sync.
 
 use std::sync::Arc;
 
@@ -111,17 +111,61 @@ impl StorageProvider for AndroidSafStorageProvider {
         })
     }
 
+    fn is_initial_upload_placeholder(&self, metadata: &RemoteMetadata) -> bool {
+        // ACTION_CREATE_DOCUMENT reserves an empty document at its newly selected URI.
+        metadata.content_length == Some(0)
+    }
+
     async fn upload_atomic(
         &self,
-        _path: &str,
-        _bytes: Vec<u8>,
-        _condition: UploadCondition,
+        path: &str,
+        bytes: Vec<u8>,
+        condition: UploadCondition,
     ) -> Result<RemoteMetadata, SyncError> {
-        // SAF has no provider-independent compare-and-replace on a document URI.
-        // In-place writes can truncate a document or overwrite a racing external edit.
-        Err(SyncError::Capability(
-            "This Android document cannot guarantee atomic conditional writes".into(),
-        ))
+        if self.id != path {
+            return Err(SyncError::InvalidConfig(
+                "Android document URI does not match its binding".into(),
+            ));
+        }
+        if bytes.len() > mykeepass_kdbx::MAX_VAULT_BYTES {
+            return Err(SyncError::Protocol(
+                "Android vault exceeds the size limit".into(),
+            ));
+        }
+
+        let expected = match condition {
+            UploadCondition::IfMatch(etag) => {
+                let mut digest = [0; 32];
+                hex::decode_to_slice(etag, &mut digest).map_err(|_| {
+                    SyncError::InvalidConfig("Invalid Android document revision".into())
+                })?;
+                digest
+            }
+            UploadCondition::IfNoneMatchAny => Sha256::digest([]).into(),
+            UploadCondition::Unconditional => {
+                return Err(SyncError::Capability(
+                    "Android vault writes require a revision".into(),
+                ));
+            }
+        };
+        let services = self.services.clone();
+        let id = self.id.clone();
+        tokio::task::spawn_blocking(move || {
+            let updated = metadata(bytes.len() as u64, &Sha256::digest(&bytes));
+            match services.publish_document(&id, vault_limit(), &expected, &bytes) {
+                Ok(0) => Ok(updated),
+                Ok(1) => Err(SyncError::Conflict),
+                Ok(2) => Err(SyncError::Unauthorized(
+                    "Re-select an Android vault document with write access".into(),
+                )),
+                Ok(_) => Err(SyncError::Protocol(
+                    "Invalid Android publication result".into(),
+                )),
+                Err(error) => Err(SyncError::Transport(error.to_string())),
+            }
+        })
+        .await
+        .map_err(|_| SyncError::Transport("Android document worker stopped".into()))?
     }
 }
 

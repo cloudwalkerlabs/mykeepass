@@ -13,6 +13,13 @@ import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ExecutionException
 
 internal class AndroidFiles(private val activity: MainActivity) {
+    companion object {
+        const val PUBLISHED = 0
+        const val REVISION_CHANGED = 1
+        const val WRITE_GRANT_REQUIRED = 2
+        private val managedWrites = Any()
+    }
+
     private data class Selection(val uri: Uri, val flags: Int)
 
     private data class Request(
@@ -143,6 +150,36 @@ internal class AndroidFiles(private val activity: MainActivity) {
         } finally {
             buffer.fill(0)
             chunks.forEach { it.fill(0) }
+        }
+    }
+
+    fun publish(id: String, limit: Int, expected: ByteArray, bytes: ByteArray): Int {
+        try {
+            return synchronized(managedWrites) {
+                val uri = parse(id)
+                if (resolver.persistedUriPermissions.none {
+                    it.uri == uri && it.isReadPermission && it.isWritePermission
+                }) {
+                    return WRITE_GRANT_REQUIRED
+                }
+                check(bytes.isNotEmpty() && bytes.size <= limit)
+                val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+                val published = ByteBuffer.allocate(Long.SIZE_BYTES + digest.size)
+                    .putLong(bytes.size.toLong()).put(digest).array()
+                val current = read(id, limit, 2)
+                if (current == null || !current.copyOfRange(Long.SIZE_BYTES, current.size).contentEquals(expected)) {
+                    return REVISION_CHANGED
+                }
+                // SAF cannot combine the digest check and truncate/write in one operation.
+                // Verify the closed stream before acknowledging publication to managed sync.
+                export(id, bytes)
+                check(read(id, limit, 2)?.contentEquals(published) == true) {
+                    "Android document did not verify after publication"
+                }
+                PUBLISHED
+            }
+        } finally {
+            bytes.fill(0)
         }
     }
 

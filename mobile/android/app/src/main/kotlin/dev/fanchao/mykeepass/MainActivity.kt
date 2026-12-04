@@ -39,6 +39,8 @@ class MainActivity : NativeActivity() {
     fun documentHasReadGrant(id: String): Boolean = files.hasReadGrant(id)
     fun documentRead(id: String, limit: Int, mode: Int): ByteArray? = files.read(id, limit, mode)
     fun documentExport(id: String, bytes: ByteArray) = files.export(id, bytes)
+    fun documentPublish(id: String, limit: Int, expected: ByteArray, bytes: ByteArray): Int =
+        files.publish(id, limit, expected, bytes)
 
     @Suppress("DEPRECATION")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
