@@ -3765,13 +3765,20 @@ dependencies = [
 name = "mykeepass-android"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
+ "hex",
+ "jni 0.22.4",
  "mykeepass-app-config",
  "mykeepass-app-model",
  "mykeepass-core",
+ "mykeepass-kdbx",
  "mykeepass-slint-mobile-view",
+ "mykeepass-sync",
  "secrecy",
+ "sha2 0.10.9",
  "slint",
  "tempfile",
+ "tokio",
  "tracing",
  "zeroize",
 ]

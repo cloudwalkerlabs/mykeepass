@@ -24,6 +24,15 @@ pub trait SecretStore: Send + Sync {
     /// Returns [`PlatformError`] if the underlying keychain cannot be accessed.
     fn get_secret(&self, key: &str) -> Result<Option<Zeroizing<Vec<u8>>>, PlatformError>;
 
+    /// Checks whether a named secret exists. Gated stores override this to
+    /// check enrollment without prompting for or unsealing the secret.
+    ///
+    /// # Errors
+    /// Returns [`PlatformError`] if the underlying store cannot be accessed.
+    fn contains_secret(&self, key: &str) -> Result<bool, PlatformError> {
+        Ok(self.get_secret(key)?.is_some())
+    }
+
     /// Stores or replaces a secret under `key`.
     ///
     /// # Errors

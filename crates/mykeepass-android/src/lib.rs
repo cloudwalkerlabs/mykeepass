@@ -9,3 +9,11 @@ pub mod shell;
 
 #[cfg(target_os = "android")]
 mod android_entry;
+
+#[cfg(target_os = "android")]
+#[forbid(unsafe_code)]
+mod android_services;
+
+#[cfg(target_os = "android")]
+#[forbid(unsafe_code)]
+mod saf;

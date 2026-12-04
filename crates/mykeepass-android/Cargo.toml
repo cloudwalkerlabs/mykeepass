@@ -22,6 +22,13 @@ tracing.workspace = true
 zeroize.workspace = true
 
 [target.'cfg(target_os = "android")'.dependencies]
+async-trait.workspace = true
+hex.workspace = true
+jni = "0.22.4"
+mykeepass-kdbx.workspace = true
+mykeepass-sync.workspace = true
+sha2.workspace = true
+tokio.workspace = true
 slint = { workspace = true, features = ["backend-android-activity-06"] }
 
 [dev-dependencies]
