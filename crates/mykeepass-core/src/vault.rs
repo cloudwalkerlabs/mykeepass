@@ -394,6 +394,16 @@ impl VaultService {
         Ok(())
     }
 
+    /// Returns the verified password for password-only quick-unlock enrollment.
+    #[must_use]
+    pub fn password_for_quick_unlock(&self) -> Option<SecretString> {
+        let credentials = &self.state.as_ref()?.credentials;
+        if credentials.key_file.is_some() || credentials.challenge_response_slot.is_some() {
+            return None;
+        }
+        credentials.password.clone()
+    }
+
     /// Snapshots the active unlocked master credentials into a detached
     /// [`VaultCryptoContext`] so callers (such as background sync) can run
     /// Argon2id KDF and KDBX decryption/encryption without holding the

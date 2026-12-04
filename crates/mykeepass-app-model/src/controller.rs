@@ -30,7 +30,7 @@ use crate::provider::{
 };
 use crate::services::{
     BiometricQuickUnlockStatus, ClipboardPort, ClipboardStatus, ClipboardTracker, FilePickerPort,
-    MemoryClipboardPort,
+    MemoryClipboardPort, PickedBytes,
 };
 
 /// Maximum registry rows delivered in one startup page.
@@ -58,6 +58,10 @@ pub struct RegistryVaultSummary {
 pub struct StartupSnapshot {
     /// Configured dark theme preference.
     pub dark: bool,
+    /// Configured theme preference, including system-driven appearance.
+    pub theme: ThemePreference,
+    /// Configured clipboard clear timeout in seconds.
+    pub clipboard_clear_seconds: u64,
     /// Whether browser Native Messaging IPC integration is enabled in config.
     pub browser_integration_enabled: bool,
     /// Configured idle lock timeout in minutes, or zero to disable it.
@@ -215,6 +219,29 @@ pub enum AppCommand {
         /// Whether to recover a missing private copy from configured storage.
         recover: bool,
     },
+    /// Open, create or recover a vault using an optional scoped keyfile in memory.
+    OpenScopedVault {
+        /// Requested create, open, or returning unlock operation.
+        target: ManagedVaultTarget,
+        /// Master password.
+        password: SecretString,
+        /// Keyfile selected by a platform picker.
+        keyfile: Option<PickedBytes>,
+        /// Optional WebDAV password/token.
+        webdav_secret: SecretString,
+    },
+    /// Use the platform-sealed password to unlock the private copy.
+    UnlockWithBiometric {
+        /// Managed vault ID.
+        vault_id: String,
+    },
+    /// Check enrollment for a registered vault while locked.
+    CheckRegisteredBiometrics {
+        /// Managed vault ID.
+        vault_id: String,
+    },
+    /// Seal the active vault's verified password using OS biometric authorization.
+    EnrollVerifiedBiometric,
     /// Project the unlocked workspace for a new group, filter, search query, page, or selection.
     QueryWorkspace {
         /// Optional group filter.
@@ -786,9 +813,9 @@ impl AppController {
                 webdav_secret,
             } => self.spawn_open_managed(
                 op_id,
-                OpenKind::Create { name, destination },
+                ManagedVaultTarget::Create { name, destination },
                 password,
-                keyfile,
+                keyfile.map(KeyFileSource::Path),
                 webdav_secret,
             ),
             AppCommand::OpenManagedVault {
@@ -798,9 +825,9 @@ impl AppController {
                 webdav_secret,
             } => self.spawn_open_managed(
                 op_id,
-                OpenKind::OpenExternal { destination },
+                ManagedVaultTarget::OpenExternal { destination },
                 password,
-                keyfile,
+                keyfile.map(KeyFileSource::Path),
                 webdav_secret,
             ),
             AppCommand::UnlockRegisteredVault {
@@ -811,11 +838,36 @@ impl AppController {
                 recover,
             } => self.spawn_open_managed(
                 op_id,
-                OpenKind::UnlockRegistered { vault_id, recover },
+                ManagedVaultTarget::UnlockRegistered { vault_id, recover },
+                password,
+                keyfile.map(KeyFileSource::Path),
+                webdav_secret,
+            ),
+            AppCommand::OpenScopedVault {
+                target,
                 password,
                 keyfile,
                 webdav_secret,
+            } => self.spawn_open_managed(
+                op_id,
+                target,
+                password,
+                keyfile.map(KeyFileSource::Scoped),
+                webdav_secret,
             ),
+            AppCommand::UnlockWithBiometric { vault_id } => {
+                self.spawn_open_managed(
+                    op_id,
+                    ManagedVaultTarget::Biometric { vault_id },
+                    SecretString::default(),
+                    None,
+                    SecretString::default(),
+                );
+            }
+            AppCommand::CheckRegisteredBiometrics { vault_id } => {
+                self.spawn_check_biometrics(op_id, Some(vault_id));
+            }
+            AppCommand::EnrollVerifiedBiometric => self.spawn_enroll_biometric(op_id, None),
             AppCommand::QueryWorkspace {
                 group,
                 selected,
@@ -1006,9 +1058,9 @@ impl AppController {
             AppCommand::ClearClipboard => self.spawn_clear_clipboard(),
             AppCommand::LoadSettings => self.spawn_load_settings(op_id),
             AppCommand::SaveSettings(cfg) => self.spawn_save_settings(op_id, cfg),
-            AppCommand::CheckBiometricStatus => self.spawn_check_biometrics(op_id),
+            AppCommand::CheckBiometricStatus => self.spawn_check_biometrics(op_id, None),
             AppCommand::EnrollBiometric { password } => {
-                self.spawn_enroll_biometric(op_id, password);
+                self.spawn_enroll_biometric(op_id, Some(password));
             }
             AppCommand::RevokeBiometric => self.spawn_revoke_biometric(op_id),
         }
@@ -1048,9 +1100,9 @@ impl AppController {
     fn spawn_open_managed(
         &self,
         op_id: u64,
-        kind: OpenKind,
+        kind: ManagedVaultTarget,
         password: SecretString,
-        keyfile: Option<PathBuf>,
+        keyfile: Option<KeyFileSource>,
         webdav_secret: SecretString,
     ) {
         if self.lock_in_flight.load(Ordering::Acquire)
@@ -1088,6 +1140,7 @@ impl AppController {
         let secret_store = Arc::clone(&self.secret_store);
         let backup_store = Arc::clone(&self.backup_store);
         let document_storage = self.document_storage.clone();
+        let biometric_secrets = self.biometric_secrets.clone();
         let auto_sync = self.auto_sync;
         let use_fast_test_kdf = self.use_fast_test_kdf;
         let session_epoch = Arc::clone(&self.session_epoch);
@@ -1103,6 +1156,7 @@ impl AppController {
                 password,
                 keyfile,
                 webdav_secret,
+                biometric_secrets,
                 secret_store: Arc::clone(&secret_store),
                 backup_store,
                 document_storage: document_storage.clone(),
@@ -2051,13 +2105,14 @@ impl AppController {
         });
     }
 
-    fn spawn_check_biometrics(&self, op_id: u64) {
+    fn spawn_check_biometrics(&self, op_id: u64, registered: Option<String>) {
         let epoch = self.session_epoch();
-        let vault_id = self
-            .active_session
-            .lock()
-            .ok()
-            .and_then(|g| g.as_ref().map(|s| s.vault_id.clone()));
+        let vault_id = registered.or_else(|| {
+            self.active_session
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|s| s.vault_id.clone()))
+        });
         let biometrics = self.biometrics.clone();
         let secrets = Arc::clone(
             self.biometric_secrets
@@ -2104,14 +2159,13 @@ impl AppController {
         });
     }
 
-    fn spawn_enroll_biometric(&self, op_id: u64, password: SecretString) {
+    fn spawn_enroll_biometric(&self, op_id: u64, password: Option<SecretString>) {
         let epoch = self.session_epoch();
         let sealed_store = self.biometric_secrets.is_some();
-        let vault_id = self
-            .active_session
-            .lock()
-            .ok()
-            .and_then(|g| g.as_ref().map(|s| s.vault_id.clone()));
+        let active = self.active_session.lock().ok().and_then(|g| {
+            g.as_ref()
+                .map(|s| (s.vault_id.clone(), Arc::clone(&s.vault)))
+        });
         let biometrics = self.biometrics.clone();
         let secrets = Arc::clone(
             self.biometric_secrets
@@ -2122,11 +2176,10 @@ impl AppController {
         let sink = Arc::clone(&self.sink);
 
         self.spawn_task(async move {
+            let result = enroll_password(active, password, sealed_store).await;
             let epoch_check = Arc::clone(&session_epoch);
             let result = tokio::task::spawn_blocking(move || {
-                let Some(id) = vault_id else {
-                    return Err("Unlock a vault before enrolling biometrics".into());
-                };
+                let (id, password) = result?;
                 let Some(gate) = biometrics else {
                     return Err("Biometric hardware is unavailable".into());
                 };
@@ -2209,25 +2262,66 @@ impl AppController {
     }
 }
 
-enum OpenKind {
+async fn enroll_password(
+    active: Option<(String, Arc<AsyncMutex<VaultService>>)>,
+    password: Option<SecretString>,
+    sealed_store: bool,
+) -> Result<(String, SecretString), String> {
+    let (id, vault) = active.ok_or("Unlock a vault before enrolling biometrics")?;
+    if let Some(password) = password {
+        return Ok((id, password));
+    }
+    if !sealed_store {
+        return Err("Platform-sealed biometrics are unavailable".into());
+    }
+    let password = VaultWorker::new(vault)
+        .run(|vault| Ok(vault.password_for_quick_unlock()))
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or("Quick unlock requires a password-only vault")?;
+    Ok((id, password))
+}
+
+/// Target of a managed create, open or returning unlock operation.
+#[derive(Debug)]
+pub enum ManagedVaultTarget {
+    /// Create a new vault.
     Create {
+        /// Display name.
         name: String,
+        /// Destination chosen for the vault.
         destination: StorageDestination,
     },
+    /// Import an existing vault.
     OpenExternal {
+        /// Source of the existing encrypted vault.
         destination: StorageDestination,
     },
+    /// Unlock a registered vault with manually supplied credentials.
     UnlockRegistered {
+        /// Registry identifier.
         vault_id: String,
+        /// Download and verify the private copy if it is missing.
         recover: bool,
     },
+    /// Unseal a password with the OS and unlock offline.
+    Biometric {
+        /// Registry identifier.
+        vault_id: String,
+    },
+}
+
+enum KeyFileSource {
+    Path(PathBuf),
+    Scoped(PickedBytes),
 }
 
 struct OpenManagedParams {
     paths: AppPaths,
-    kind: OpenKind,
+    kind: ManagedVaultTarget,
     password: SecretString,
-    keyfile: Option<PathBuf>,
+    keyfile: Option<KeyFileSource>,
+    biometric_secrets: Option<Arc<dyn SecretStore>>,
     webdav_secret: SecretString,
     secret_store: Arc<dyn SecretStore>,
     backup_store: Arc<dyn BackupStore>,
@@ -2296,6 +2390,8 @@ pub fn load_startup_page(paths: &AppPaths, page: i32) -> Result<StartupSnapshot,
 
     Ok(StartupSnapshot {
         dark: config.theme == ThemePreference::Dark,
+        theme: config.theme,
+        clipboard_clear_seconds: config.clipboard_clear_seconds,
         browser_integration_enabled: config.browser_integration_enabled,
         auto_lock_minutes: config.auto_lock_minutes,
         page: page_number,
@@ -2308,22 +2404,24 @@ pub fn load_startup_page(paths: &AppPaths, page: i32) -> Result<StartupSnapshot,
 async fn run_open_managed(
     params: OpenManagedParams,
 ) -> Result<(ActiveSession, OpenedVaultSummary), String> {
-    if params.password.expose_secret().is_empty() && params.keyfile.is_none() {
+    let biometric = matches!(params.kind, ManagedVaultTarget::Biometric { .. });
+    if !biometric && params.password.expose_secret().is_empty() && params.keyfile.is_none() {
         return Err("Please enter a master password or select a keyfile".into());
     }
 
-    let is_create = matches!(params.kind, OpenKind::Create { .. });
+    let is_create = matches!(params.kind, ManagedVaultTarget::Create { .. });
     let recover = matches!(
         params.kind,
-        OpenKind::UnlockRegistered { recover: true, .. }
+        ManagedVaultTarget::UnlockRegistered { recover: true, .. }
     );
     let existing_id = match &params.kind {
-        OpenKind::UnlockRegistered { vault_id, .. } => Some(vault_id.clone()),
+        ManagedVaultTarget::UnlockRegistered { vault_id, .. }
+        | ManagedVaultTarget::Biometric { vault_id } => Some(vault_id.clone()),
         _ => None,
     };
 
     let (create_name, storage_binding) = match &params.kind {
-        OpenKind::Create { name, destination } => {
+        ManagedVaultTarget::Create { name, destination } => {
             let trimmed = name.trim();
             if trimmed.is_empty() {
                 return Err("Please enter a vault name".into());
@@ -2331,11 +2429,13 @@ async fn run_open_managed(
             let binding = build_storage_binding(destination.clone())?;
             (Some(trimmed.to_owned()), Some(binding))
         }
-        OpenKind::OpenExternal { destination } => {
+        ManagedVaultTarget::OpenExternal { destination } => {
             let binding = build_storage_binding(destination.clone())?;
             (None, Some(binding))
         }
-        OpenKind::UnlockRegistered { .. } => (None, None),
+        ManagedVaultTarget::UnlockRegistered { .. } | ManagedVaultTarget::Biometric { .. } => {
+            (None, None)
+        }
     };
 
     let managed_dir = params.paths.managed_dir.clone();
@@ -2448,7 +2548,9 @@ async fn run_open_managed(
 
     let working_path = store.working_path(&record.id).map_err(|e| e.to_string())?;
     let password = params.password.clone();
-    let keyfile = params.keyfile.clone();
+    let keyfile = params.keyfile;
+    let biometric_store = params.biometric_secrets;
+    let vault_id = record.id.clone();
     let backup = Arc::clone(&params.backup_store);
     let db_config = if params.use_fast_test_kdf {
         DatabaseConfig::fast_test_v4_1()
@@ -2465,13 +2567,31 @@ async fn run_open_managed(
 
     let (vault_arc, cache_arc, initial_page, managed_sync, notice) =
         tokio::task::spawn_blocking(move || {
+            let password = if biometric {
+                let store = biometric_store.ok_or("Biometric quick unlock is unavailable")?;
+                let bytes = store
+                    .get_secret(&format!("quick-unlock:{vault_id}"))
+                    .map_err(|_| "Biometric unlock failed. Use your master password.")?
+                    .ok_or("Biometric quick unlock is unavailable. Use your master password.")?;
+                let text = std::str::from_utf8(&bytes)
+                    .map_err(|_| "Stored credential is invalid. Use your master password.")?;
+                SecretString::from(text.to_owned())
+            } else {
+                password
+            };
+            if session_epoch.load(Ordering::Acquire) != expected_epoch {
+                return Err("Opening cancelled".into());
+            }
             let mut credentials = MasterCredentials::new();
             if !password.expose_secret().is_empty() {
                 credentials = credentials.with_password(password);
             }
-            if let Some(kf_path) = keyfile {
-                let kf =
-                    KeyFile::from_file(&kf_path).map_err(|e| format!("Invalid keyfile: {e}"))?;
+            if let Some(keyfile) = keyfile {
+                let kf = match keyfile {
+                    KeyFileSource::Path(path) => KeyFile::from_file(&path),
+                    KeyFileSource::Scoped(file) => KeyFile::parse(&file.bytes),
+                }
+                .map_err(|e| format!("Invalid keyfile: {e}"))?;
                 credentials = credentials.with_key_file(kf);
             }
 
