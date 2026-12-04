@@ -12,6 +12,7 @@ Engineering invariants, isolation rules, and the PR verification checklist for
 | [`docs/SLINT_PARITY.md`](docs/SLINT_PARITY.md) | Desktop parity and platform verification checklist |
 | [`docs/HARDENING.md`](docs/HARDENING.md) | Pre-release security hardening record and qualification gates |
 | [`docs/PLAN.md`](docs/PLAN.md) | Phased implementation roadmap and acceptance criteria |
+| [`docs/MOBILE_PLAN.md`](docs/MOBILE_PLAN.md) | Android-first, iOS-compatible Slint mobile implementation plan (M0–M5) |
 | [`docs/DEPENDENCY_SECURITY.md`](docs/DEPENDENCY_SECURITY.md) | Zero-`unsafe` policy, dependency audit rules (`cargo-audit`, `cargo-about`), and renderer/TLS guardrails |
 | [`docs/adr/README.md`](docs/adr/README.md) | Architecture Decision Records explaining why foundational choices were made |
 | [`docs/BRAND.md`](docs/BRAND.md) | Logo meaning, icon sources and the light/dark colour palette |
