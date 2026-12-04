@@ -37,6 +37,30 @@ pub enum StorageBinding {
     },
 }
 
+impl StorageBinding {
+    /// Whether two bindings address the same storage resource, ignoring access settings.
+    #[must_use]
+    pub fn same_target(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::LocalFile(a), Self::LocalFile(b)) => a == b,
+            (
+                Self::WebDav {
+                    base_url: a,
+                    resource: ar,
+                    ..
+                },
+                Self::WebDav {
+                    base_url: b,
+                    resource: br,
+                    ..
+                },
+            ) => a.trim_end_matches('/') == b.trim_end_matches('/') && ar == br,
+            (Self::PlatformDocument { id: a, .. }, Self::PlatformDocument { id: b, .. }) => a == b,
+            _ => false,
+        }
+    }
+}
+
 impl std::fmt::Debug for StorageBinding {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

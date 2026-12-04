@@ -223,7 +223,9 @@ pub fn prepare_storage_provider(
     document_factory: Option<&dyn DocumentStorageFactory>,
 ) -> Result<(Arc<dyn StorageProvider>, String), String> {
     let prepared = resolve_storage_provider(binding, secrets, input, document_factory)?;
-    if let Some(auth) = prepared.webdav_credentials {
+    if !input.expose_secret().is_empty()
+        && let Some(auth) = prepared.webdav_credentials
+    {
         auth.save(secrets)?;
     }
     Ok((prepared.provider, prepared.resource))
