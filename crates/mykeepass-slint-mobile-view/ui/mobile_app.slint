@@ -1,6 +1,17 @@
 import { LineEdit, ListView, Palette, ScrollView } from "std-widgets.slint";
 import { AttachmentRow, Brand, CustomFieldRow, EntryCredentials, EntryDetailField, EntryResults, EntryPasswordActions, EntrySearch, PasskeyDetails, EntryRow, GroupRow, MasterPasswordFields, VaultButton, VaultChooserActions, VaultRegistry, VaultSubmitAction, VaultUnlockHeading, VaultRow, WebDavFields } from "../../mykeepass-slint-shared/ui/vault.slint";
-export { AttachmentRow, CustomFieldRow, EntryRow, GroupRow, VaultRow }
+import { EntryEditor, GeneratorPanel, GroupNameField, HistoryRow } from "../../mykeepass-slint-shared/ui/editing.slint";
+export { AttachmentRow, CustomFieldRow, EntryRow, GroupRow, HistoryRow, VaultRow }
+
+export struct EditGroupRow {
+    id: string,
+    name: string,
+    depth: int,
+    count: int,
+    in-bin: bool,
+    bin: bool,
+    is-root: bool,
+}
 
 component Field inherits LineEdit {
     min-height: 48px;
@@ -50,6 +61,7 @@ export component MobileAppWindow inherits Window {
     in property <string> screen: "chooser";
     in property <string> status-text: "Loading vaults…";
     in property <bool> busy;
+    in property <bool> lock-retry;
     in property <string> publication;
     in property <bool> can-publish;
     in property <bool> picker-busy;
@@ -76,7 +88,6 @@ export component MobileAppWindow inherits Window {
     in-out property <string> search-query;
 
     in property <[EntryRow]> entries;
-    in property <[GroupRow]> groups;
     in property <string> group-label: "All groups";
     in property <int> filter;
     in property <int> matching-count;
@@ -100,6 +111,44 @@ export component MobileAppWindow inherits Window {
     in property <string> passkey-user;
     in property <string> passkey-id;
 
+    in property <bool> legacy-format;
+    in property <bool> editing-busy;
+    in property <bool> save-retry;
+    in property <string> editor-heading;
+    in-out property <string> editor-title;
+    in-out property <string> editor-user;
+    in-out property <string> editor-password;
+    in-out property <bool> editor-reveal;
+    in-out property <string> editor-url;
+    in-out property <string> editor-tags;
+    in-out property <string> editor-notes;
+    in property <[CustomFieldRow]> editor-fields;
+    in-out property <string> edit-group-name;
+    in property <[EditGroupRow]> edit-groups;
+    in property <string> entry-group-name;
+    in property <bool> entry-in-bin;
+    in property <bool> group-is-root;
+    in property <bool> group-in-bin;
+    in property <string> group-heading;
+    in property <bool> move-from-bin;
+    in property <string> confirm-text;
+    in property <string> confirm-label;
+    in property <[HistoryRow]> history;
+    in-out property <bool> generator-passphrase;
+    in property <string> generator-output;
+    in property <string> generator-entropy;
+    in property <bool> generator-for-editor;
+
+    callback edit-action(string);
+    callback select-edit-group(string);
+    callback move-to-group(string);
+    callback choose-attachment(string, string);
+    callback restore-history(int);
+    callback draft-edited();
+    callback change-custom-field(int, string, string, bool);
+    callback remove-custom-field(int);
+    callback generate-secret(bool);
+
     callback back-requested();
     callback navigate(string);
     callback choose-vault(string);
@@ -120,11 +169,15 @@ export component MobileAppWindow inherits Window {
     callback toggle-password();
     callback open-entry-url();
     callback lock-vault();
+    callback retry-lock();
     callback publish-vault();
     callback backgrounded();
 
     property <bool> credentials: root.screen == "onboarding" || root.screen == "unlock";
-    property <bool> workspace: root.screen == "entries" || root.screen == "groups" || root.screen == "detail" || root.screen == "quick-unlock";
+    property <bool> workspace: root.screen == "entries" || root.screen == "groups" || root.screen == "detail" || root.screen == "quick-unlock" ||
+        root.screen == "entry-editor" || root.screen == "group-actions" || root.screen == "group-editor" ||
+        root.screen == "move" || root.screen == "history" || root.screen == "files" ||
+        root.screen == "generator" || root.screen == "confirm";
     property <color> ink: Brand.ink(root.dark-mode);
     property <color> muted: Brand.muted(root.dark-mode);
 
@@ -158,7 +211,15 @@ export component MobileAppWindow inherits Window {
                         root.screen == "unlock" ? (root.recovery ? "Recover vault" : "Unlock vault") :
                         root.screen == "groups" ? "Groups" :
                         root.screen == "quick-unlock" ? "Quick unlock" :
-                        root.screen == "detail" ? "Entry" : root.vault-name;
+                        root.screen == "detail" ? "Entry" :
+                        root.screen == "entry-editor" ? root.editor-heading :
+                        root.screen == "group-actions" ? root.group-heading :
+                        root.screen == "group-editor" ? root.editor-heading :
+                        root.screen == "move" ? "Choose a destination" :
+                        root.screen == "files" ? "Attachments" :
+                        root.screen == "history" ? "History" :
+                        root.screen == "generator" ? "Generator" :
+                        root.screen == "confirm" ? "Confirm action" : root.vault-name;
                     color: root.ink; font-size: 23px; font-weight: 700;
                     vertical-alignment: center; overflow: elide; horizontal-stretch: 1;
                 }
@@ -171,10 +232,16 @@ export component MobileAppWindow inherits Window {
             if root.status-text != "": Text {
                 text: root.status-text; color: root.ink; font-size: 13px; wrap: word-wrap;
             }
+            if root.workspace && root.save-retry: Action {
+                dark: root.dark-mode;
+                text: "Retry saving vault";
+                enabled: !root.editing-busy;
+                clicked => { root.edit-action("retry-save"); }
+            }
             if root.screen == "entries" && root.publication != "": HorizontalLayout {
                 spacing: 6px;
                 Text { text: root.publication; color: root.ink; wrap: word-wrap; horizontal-stretch: 1; vertical-alignment: center; }
-                if root.can-publish: Action { dark: root.dark-mode; text: "Retry"; clicked => { root.publish-vault(); } }
+                if root.can-publish: Action { dark: root.dark-mode; text: "Publish"; enabled: !root.editing-busy && !root.save-retry; clicked => { root.publish-vault(); } }
             }
             if root.workspace && root.clipboard-banner != "": Card {
                 dark: root.dark-mode;
@@ -186,7 +253,8 @@ export component MobileAppWindow inherits Window {
 
             if root.screen == "chooser": VerticalLayout {
                 spacing: 10px;
-                VaultChooserActions {
+                if root.lock-retry: Action { dark: root.dark-mode; text: "Retry locking vault"; primary: true; clicked => { root.retry-lock(); } }
+                if !root.lock-retry: VaultChooserActions {
                     dark: root.dark-mode;
                     touch-layout: true;
                     start(creating) => { root.navigate(creating ? "create" : "open"); }
@@ -196,7 +264,7 @@ export component MobileAppWindow inherits Window {
                     text: "Open a KeePass vault or create one.";
                     color: root.muted; wrap: word-wrap; vertical-stretch: 1;
                 }
-                if root.vaults.length > 0: VaultRegistry {
+                if root.vaults.length > 0 && !root.lock-retry: VaultRegistry {
                     vertical-stretch: 1;
                     dark: root.dark-mode;
                     compact: true;
@@ -224,8 +292,8 @@ export component MobileAppWindow inherits Window {
                         spacing: 8px;
                         HorizontalLayout {
                             spacing: 6px;
-                            Action { dark: root.dark-mode; text: "Device / cloud file"; primary: !root.webdav; horizontal-stretch: 1; enabled: !root.busy && !root.picker-busy; clicked => { root.choose-storage(false); } }
-                            Action { dark: root.dark-mode; text: "WebDAV"; primary: root.webdav; horizontal-stretch: 1; enabled: !root.busy && !root.picker-busy; clicked => { root.choose-storage(true); } }
+                            Action { dark: root.dark-mode; text: "Device / cloud file"; primary: !root.webdav; horizontal-stretch: 1; enabled: !root.busy && !root.picker-busy && !root.editing-busy; clicked => { root.choose-storage(false); } }
+                            Action { dark: root.dark-mode; text: "WebDAV"; primary: root.webdav; horizontal-stretch: 1; enabled: !root.busy && !root.picker-busy && !root.editing-busy; clicked => { root.choose-storage(true); } }
                         }
                         if root.creating: VerticalLayout {
                             spacing: 6px;
@@ -236,7 +304,7 @@ export component MobileAppWindow inherits Window {
                             if root.document-name != "": Text { text: root.document-name; color: root.ink; wrap: char-wrap; }
                             Action { dark: root.dark-mode;
                                 text: root.document-name == "" ? "Choose vault file" : "Change vault file";
-                                enabled: !root.busy && !root.picker-busy;
+                                enabled: !root.busy && !root.picker-busy && !root.editing-busy;
                                 clicked => { root.pick-document(); }
                             }
                         }
@@ -272,15 +340,20 @@ export component MobileAppWindow inherits Window {
                                 spacing: 6px;
                                 Action { dark: root.dark-mode;
                                     text: root.keyfile-name == "" ? "Add keyfile" : "Change keyfile";
-                                    horizontal-stretch: 1; enabled: !root.busy && !root.picker-busy;
+                                    horizontal-stretch: 1; enabled: !root.busy && !root.picker-busy && !root.editing-busy;
                                     clicked => { root.pick-keyfile(); }
                                 }
                                 if root.keyfile-name != "": Action { dark: root.dark-mode;
-                                    text: "Remove"; enabled: !root.busy && !root.picker-busy;
+                                    text: "Remove"; enabled: !root.busy && !root.picker-busy && !root.editing-busy;
                                     clicked => { root.clear-keyfile(); }
                                 }
                             }
                         }
+                    }
+                    if root.creating: Action {
+                        dark: root.dark-mode; text: "Generate keyfile";
+                        enabled: !root.busy && !root.picker-busy && !root.editing-busy;
+                        clicked => { root.edit-action("generate-keyfile"); }
                     }
                     VaultSubmitAction {
                         dark: root.dark-mode;
@@ -288,17 +361,24 @@ export component MobileAppWindow inherits Window {
                         returning: root.screen == "unlock";
                         recovery: root.recovery;
                         creating: root.creating;
-                        enabled: !root.busy && !root.picker-busy;
+                        enabled: !root.busy && !root.picker-busy && !root.editing-busy;
                         clicked => { root.submit-credentials(); }
                     }
                     if root.screen == "unlock" && !root.recovery && root.biometric-available && root.biometric-enrolled: Action { dark: root.dark-mode;
-                        text: "Unlock with biometrics"; enabled: !root.busy && !root.picker-busy;
+                        text: "Unlock with biometrics"; enabled: !root.busy && !root.picker-busy && !root.editing-busy;
                         clicked => { root.unlock-biometric(); }
                     }
                 }
             }
             if root.screen == "entries": VerticalLayout {
                 spacing: 8px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    if root.filter != 3: Action { dark: root.dark-mode; text: "New entry"; primary: true; enabled: !root.save-retry; clicked => { root.edit-action("new-entry"); } }
+                    if root.filter == 3: Action { dark: root.dark-mode; text: "Empty bin"; enabled: !root.save-retry; clicked => { root.edit-action("empty-bin"); } }
+                    Action { dark: root.dark-mode; text: "Generator"; clicked => { root.edit-action("generator"); } }
+                }
+                if root.legacy-format: Action { dark: root.dark-mode; text: "Upgrade to KDBX 4.1"; enabled: !root.save-retry; clicked => { root.edit-action("upgrade"); } }
                 EntrySearch { min-height: 48px; text <=> root.search-query; edited => { root.search-changed(); } }
                 HorizontalLayout {
                     spacing: 6px;
@@ -307,9 +387,7 @@ export component MobileAppWindow inherits Window {
                         icon: @image-url("../../mykeepass-slint-shared/ui/icons/folder.svg");
                         clicked => { root.navigate("groups"); }
                     }
-                    if root.biometric-available: Action { dark: root.dark-mode;
-                        text: "Quick unlock"; clicked => { root.navigate("quick-unlock"); }
-                    }
+                    if root.biometric-available: Action { dark: root.dark-mode; text: "Quick unlock"; clicked => { root.navigate("quick-unlock"); } }
                 }
                 Card {
                     dark: root.dark-mode;
@@ -341,14 +419,26 @@ export component MobileAppWindow inherits Window {
                     text: "Recycle Bin (" + root.recycle-bin-count + ")"; primary: root.filter == 3;
                     clicked => { root.select-filter(3); }
                 }
+                Action {
+                    dark: root.dark-mode; text: root.move-from-bin ? "Browse active groups" : "Browse recycled groups";
+                    clicked => { root.edit-action("recycled-groups"); }
+                }
                 ListView {
                     vertical-stretch: 1;
-                    for group in root.groups: HorizontalLayout {
+                    for group in root.edit-groups: HorizontalLayout {
                         padding-left: min(group.depth, 6) * 10px;
-                        if !group.is-recycle-bin: Action { dark: root.dark-mode;
+                        if root.move-from-bin ? group.in-bin && !group.bin : !group.in-bin: Action {
+                            dark: root.dark-mode; horizontal-stretch: 1;
                             text: group.name + " (" + group.count + ")";
-                            primary: group.selected && root.filter == 0;
-                            clicked => { root.select-group(group.uuid, group.name); }
+                            clicked => {
+                                if (root.move-from-bin) { root.select-edit-group(group.id); }
+                                else { root.select-group(group.id, group.name); }
+                            }
+                        }
+                        if root.move-from-bin ? group.in-bin && !group.bin : !group.in-bin: Action {
+                            dark: root.dark-mode; icon: @image-url("../../mykeepass-slint-shared/ui/icons/ellipsis.svg");
+                            accessible-label: "Manage " + group.name;
+                            clicked => { root.select-edit-group(group.id); }
                         }
                     }
                 }
@@ -360,6 +450,17 @@ export component MobileAppWindow inherits Window {
                     spacing: 10px;
                     Text { text: root.entry-title; color: root.ink; font-size: 22px; font-weight: 700; wrap: word-wrap; }
                     if root.entry-path != "": Text { text: root.entry-path; color: root.muted; wrap: word-wrap; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        if !root.entry-in-bin: Action { dark: root.dark-mode; text: "Edit"; primary: true; enabled: !root.save-retry; clicked => { root.edit-action("edit-entry"); } }
+                        Action { dark: root.dark-mode; text: root.entry-in-bin ? "Restore to…" : "Move"; enabled: !root.save-retry; clicked => { root.edit-action("move-entry"); } }
+                        Action { dark: root.dark-mode; text: "Delete"; enabled: !root.save-retry; clicked => { root.edit-action("delete-entry"); } }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Action { dark: root.dark-mode; text: "Attachments (" + root.attachments.length + ")"; clicked => { root.edit-action("files"); } }
+                        Action { dark: root.dark-mode; text: "History (" + root.history.length + ")"; clicked => { root.edit-action("history"); } }
+                    }
                     Card {
                         dark: root.dark-mode;
                         VerticalLayout {
@@ -392,12 +493,121 @@ export component MobileAppWindow inherits Window {
                         }
                         Action { dark: root.dark-mode; text: "Copy"; accessible-label: "Copy " + field.key; clicked => { root.copy-field("custom", field.key); } }
                     }
-                    for file in root.attachments: EntryDetailField { dark: root.dark-mode; label: "Attachment"; value: file.name + " · " + file.size-label; }
                     if root.passkey-rp != "": PasskeyDetails {
                         dark: root.dark-mode;
                         relying-party: root.passkey-rp;
                         user: root.passkey-user;
                         credential: root.passkey-id;
+                    }
+                }
+            }
+            if root.screen == "entry-editor": VerticalLayout {
+                vertical-stretch: 1;
+                spacing: 8px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text { text: root.entry-group-name; color: root.muted; overflow: elide; horizontal-stretch: 1; vertical-alignment: center; }
+                    Action { dark: root.dark-mode; text: root.editing-busy ? "Saving…" : "Save entry"; primary: true; enabled: !root.editing-busy && !root.save-retry; clicked => { root.edit-action("save-entry"); } }
+                }
+                ScrollView {
+                    vertical-stretch: 1;
+                    EntryEditor {
+                        dark: root.dark-mode; touch-target: 44px; busy: root.editing-busy;
+                        title <=> root.editor-title;
+                        username <=> root.editor-user;
+                        password <=> root.editor-password;
+                        show-password <=> root.editor-reveal;
+                        url <=> root.editor-url;
+                        tags <=> root.editor-tags;
+                        notes <=> root.editor-notes;
+                        custom-fields-enabled: true; custom-fields: root.editor-fields;
+                        edited => { root.draft-edited(); }
+                        open-generator => { root.edit-action("generator"); }
+                        add-field => { root.edit-action("add-field"); }
+                        remove-field(index) => { root.remove-custom-field(index); }
+                        change-field(index, key, value, protected) => { root.change-custom-field(index, key, value, protected); }
+                    }
+                }
+            }
+            if root.screen == "group-actions": VerticalLayout {
+                alignment: start; spacing: 8px;
+                if !root.group-in-bin: Action { dark: root.dark-mode; text: "New subgroup"; primary: true; enabled: !root.save-retry; clicked => { root.edit-action("new-group"); } }
+                if !root.group-in-bin: Action { dark: root.dark-mode; text: "Rename group"; enabled: !root.save-retry; clicked => { root.edit-action("rename-group"); } }
+                if !root.group-is-root: Action { dark: root.dark-mode; text: root.group-in-bin ? "Restore to…" : "Move group"; enabled: !root.save-retry; clicked => { root.edit-action("move-group"); } }
+                if !root.group-is-root: Action { dark: root.dark-mode; text: "Delete group"; enabled: !root.save-retry; clicked => { root.edit-action("delete-group"); } }
+            }
+            if root.screen == "group-editor": VerticalLayout {
+                alignment: start; spacing: 8px;
+                GroupNameField {
+                    text <=> root.edit-group-name; min-height: 48px; enabled: !root.editing-busy;
+                    edited => { root.draft-edited(); }
+                }
+                Action { dark: root.dark-mode; text: "Save group"; primary: true; enabled: !root.editing-busy && !root.save-retry; clicked => { root.edit-action("save-group"); } }
+            }
+            if root.screen == "move": ListView {
+                vertical-stretch: 1;
+                for group in root.edit-groups: HorizontalLayout {
+                    padding-left: min(group.depth, 6) * 10px;
+                    if !group.in-bin: Action { dark: root.dark-mode; text: group.name; enabled: !root.editing-busy; horizontal-stretch: 1; clicked => { root.move-to-group(group.id); } }
+                }
+            }
+            if root.screen == "confirm": VerticalLayout {
+                alignment: start; spacing: 10px;
+                Text { text: root.confirm-text; color: root.ink; wrap: word-wrap; }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Action { dark: root.dark-mode; text: "Cancel"; clicked => { root.back-requested(); } }
+                    Action { dark: root.dark-mode; text: root.confirm-label; primary: true; clicked => { root.edit-action("confirm"); } }
+                }
+            }
+            if root.screen == "generator": VerticalLayout {
+                alignment: start; spacing: 10px;
+                GeneratorPanel {
+                    dark: root.dark-mode; touch-target: 44px;
+                    generator-passphrase <=> root.generator-passphrase;
+                    generator-output: root.generator-output;
+                    generator-entropy: root.generator-entropy;
+                    regenerate-secret(passphrase) => { root.generate-secret(passphrase); }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Action { dark: root.dark-mode; text: "Copy"; enabled: root.generator-output != ""; clicked => { root.edit-action("copy-generated"); } }
+                    if root.generator-for-editor: Action { dark: root.dark-mode; text: "Use password"; primary: true; enabled: root.generator-output != ""; clicked => { root.edit-action("apply-generated"); } }
+                }
+            }
+            if root.screen == "files" || root.screen == "history": ScrollView {
+                vertical-stretch: 1;
+                VerticalLayout {
+                    alignment: start; spacing: 10px;
+                    if root.screen == "files": VerticalLayout {
+                        spacing: 8px;
+                        Action { dark: root.dark-mode; text: "Add attachment"; primary: true; enabled: !root.editing-busy && !root.entry-in-bin && !root.save-retry; clicked => { root.choose-attachment("import", ""); } }
+                        if root.attachments.length == 0: Text { text: "No attachments"; color: root.muted; }
+                        for file in root.attachments: Card {
+                            dark: root.dark-mode;
+                            VerticalLayout {
+                                padding: 10px; spacing: 6px;
+                                EntryDetailField { dark: root.dark-mode; label: file.name; value: file.size-label; }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    Action { dark: root.dark-mode; text: "Export"; enabled: !root.editing-busy; clicked => { root.choose-attachment("export", file.name); } }
+                                    Action { dark: root.dark-mode; text: "Remove"; enabled: !root.editing-busy && !root.entry-in-bin && !root.save-retry; clicked => { root.choose-attachment("remove", file.name); } }
+                                }
+                            }
+                        }
+                    }
+                    if root.screen == "history": VerticalLayout {
+                        spacing: 8px;
+                        if root.history.length == 0: Text { text: "No previous versions"; color: root.muted; }
+                        for snapshot in root.history: Card {
+                            dark: root.dark-mode;
+                            VerticalLayout {
+                                padding: 10px; spacing: 6px;
+                                EntryDetailField { dark: root.dark-mode; label: snapshot.title; value: snapshot.modified + (snapshot.username == "" ? "" : " · " + snapshot.username); }
+                                if snapshot.password-differs: Text { text: "Different password"; color: root.muted; }
+                                Action { dark: root.dark-mode; text: "Restore version"; enabled: !root.editing-busy && !root.entry-in-bin && !root.save-retry; clicked => { root.restore-history(snapshot.index); } }
+                            }
+                        }
                     }
                 }
             }

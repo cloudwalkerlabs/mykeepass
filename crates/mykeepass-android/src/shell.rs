@@ -1,5 +1,7 @@
 //! Safe Rust wiring from the mobile view to the shared application controller.
 
+mod editing;
+
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
@@ -7,14 +9,14 @@ use std::time::{Duration, Instant};
 use mykeepass_app_config::{AppPaths, ThemePreference, WebDavAuthKind, WebDavSyncSettings};
 use mykeepass_app_model::{
     AppCommand, AppController, AppEvent, AutoSyncConfig, ClipboardStatus, ControllerConfig,
-    EntryDetailView, EntryFilter, GroupNodeView, ManagedVaultTarget, PickedBytes, PickedDocument,
+    EntryDetailView, EntryFilter, ManagedVaultTarget, PickedBytes, PickedDocument,
     RegistryVaultSummary, StorageDestination, SyncStatusKind, WorkspacePage,
 };
 use mykeepass_slint_mobile_view::{
-    AttachmentRow, CustomFieldRow, EntryRow, GroupRow, MobileAppWindow, VaultRow,
+    AttachmentRow, CustomFieldRow, EntryRow, HistoryRow, MobileAppWindow, VaultRow,
 };
 use secrecy::{ExposeSecret, SecretString};
-use slint::{ComponentHandle, Model, ModelRc, ModelTracker, SharedString, Timer, VecModel};
+use slint::{ComponentHandle, ModelRc, SharedString, Timer, VecModel};
 use uuid::Uuid;
 
 type OpenUrl = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
@@ -27,6 +29,7 @@ pub fn mobile_app_paths(internal_data_dir: &Path) -> AppPaths {
 
 #[derive(Default)]
 struct State {
+    editing: editing::Editing,
     registry_op: u64,
     vaults: Vec<RegistryVaultSummary>,
     chosen: Option<RegistryVaultSummary>,
@@ -106,6 +109,7 @@ pub fn wire_mobile_window(
         open_url,
     };
     ui.bind(window);
+    ui.bind_editing(window);
     ui.update(|ui, win, state| ui.load_registry(win, state, 0));
     Ok(controller)
 }
@@ -217,7 +221,12 @@ impl MobileUi {
         });
         bind!(on_open_entry_url, |ui, win, state| ui
             .launch_url(win, state));
-        bind!(on_lock_vault, |ui, win, state| ui.lock(win, state));
+        bind!(on_lock_vault, |ui, win, state| {
+            if !editing::confirm_lock(win, state) {
+                ui.lock(win, state);
+            }
+        });
+        bind!(on_retry_lock, |ui, win, state| ui.lock(win, state));
         bind!(on_publish_vault, |ui, win, state| ui.publish(win, state));
         bind!(on_backgrounded, |ui, win, state| {
             clear_inputs(win);
@@ -246,7 +255,7 @@ impl MobileUi {
 
     fn navigate(win: &MobileAppWindow, state: &mut State, screen: &str) {
         match screen {
-            "create" | "open" if !win.get_busy() => {
+            "create" | "open" if !win.get_busy() && !win.get_lock_retry() => {
                 reset_form(win, state);
                 win.set_creating(screen == "create");
                 win.set_screen("onboarding".into());
@@ -260,7 +269,7 @@ impl MobileUi {
     }
 
     fn choose_vault(&self, win: &MobileAppWindow, state: &mut State, id: &str) {
-        if win.get_busy() {
+        if win.get_busy() || win.get_lock_retry() {
             return;
         }
         let Some(vault) = state.vaults.iter().find(|vault| vault.id == id).cloned() else {
@@ -283,6 +292,9 @@ impl MobileUi {
     }
 
     fn back(&self, win: &MobileAppWindow, state: &mut State) {
+        if editing::back(win, state) {
+            return;
+        }
         match win.get_screen().as_str() {
             "detail" | "groups" | "quick-unlock" => {
                 clear_detail(win, state);
@@ -305,6 +317,7 @@ impl MobileUi {
 
     fn lock(&self, win: &MobileAppWindow, state: &mut State) {
         self.controller.submit(AppCommand::LockVault);
+        editing::reset(win, state);
         reset_form(win, state);
         clear_detail(win, state);
         state.search_generation += 1;
@@ -313,7 +326,6 @@ impl MobileUi {
         state.group = None;
         state.clipboard_generation += 1;
         win.set_entries(ModelRc::default());
-        win.set_groups(ModelRc::default());
         win.set_search_query(SharedString::default());
         win.set_clipboard_banner(SharedString::default());
         win.set_group_label("All groups".into());
@@ -321,6 +333,7 @@ impl MobileUi {
         win.set_publication(SharedString::default());
         win.set_can_publish(false);
         state.publish_op = 0;
+        win.set_lock_retry(false);
         win.set_busy(true);
         win.set_screen("chooser".into());
         win.set_status_text("Locking vault…".into());
@@ -386,7 +399,7 @@ impl MobileUi {
     }
 
     fn submit_credentials(&self, win: &MobileAppWindow, state: &mut State) {
-        if win.get_busy() || win.get_picker_busy() {
+        if win.get_busy() || win.get_picker_busy() || win.get_editing_busy() {
             return;
         }
         let name = win.get_name_input().trim().to_owned();
@@ -609,6 +622,7 @@ impl MobileUi {
             {
                 if let Err(error) = result {
                     win.set_busy(false);
+                    win.set_lock_retry(true);
                     win.set_status_text(error.into());
                 } else {
                     self.load_registry(win, state, win.get_registry_page());
@@ -650,7 +664,7 @@ impl MobileUi {
                     Err(error) => win.set_status_text(error.into()),
                 }
             }
-            _ => {}
+            event => self.apply_edit_event(win, state, event),
         }
     }
 
@@ -707,7 +721,18 @@ fn model<T: Clone + 'static>(rows: impl Iterator<Item = T>) -> ModelRc<T> {
 fn is_workspace(win: &MobileAppWindow) -> bool {
     matches!(
         win.get_screen().as_str(),
-        "entries" | "detail" | "groups" | "quick-unlock"
+        "entries"
+            | "detail"
+            | "groups"
+            | "quick-unlock"
+            | "entry-editor"
+            | "group-actions"
+            | "group-editor"
+            | "move"
+            | "history"
+            | "files"
+            | "generator"
+            | "confirm"
     )
 }
 
@@ -768,6 +793,7 @@ fn clear_detail(win: &MobileAppWindow, state: &mut State) {
     win.set_password_revealed(false);
     win.set_custom_fields(ModelRc::default());
     win.set_attachments(ModelRc::default());
+    win.set_history(ModelRc::default());
     win.set_passkey_rp(SharedString::default());
     win.set_passkey_user(SharedString::default());
     win.set_passkey_id(SharedString::default());
@@ -783,10 +809,12 @@ fn apply_workspace(win: &MobileAppWindow, state: &mut State, page: WorkspacePage
         attachment_count: count(row.attachment_count),
         selected: false,
     })));
-    win.set_groups(ModelRc::new(Groups {
-        rows: page.groups,
-        selected: state.group,
-    }));
+    win.set_legacy_format(page.is_legacy_v3);
+    if !Arc::ptr_eq(&state.editing.groups, &page.groups) {
+        state.editing.groups = page.groups.clone();
+        state.editing.group_index = page.group_index;
+        win.set_edit_groups(ModelRc::new(editing::EditGroups(page.groups.clone())));
+    }
     win.set_matching_count(count(page.total_matching));
     win.set_entry_page(count(page.page));
     win.set_entry_pages(count(page.pages));
@@ -797,35 +825,6 @@ fn apply_workspace(win: &MobileAppWindow, state: &mut State, page: WorkspacePage
             .filter(|entry| state.query_entry == Some(entry.uuid))
     {
         show_detail(win, state, entry);
-    }
-}
-
-struct Groups {
-    rows: Arc<Vec<GroupNodeView>>,
-    selected: Option<Uuid>,
-}
-
-impl Model for Groups {
-    type Data = GroupRow;
-
-    fn row_count(&self) -> usize {
-        self.rows.len()
-    }
-
-    fn row_data(&self, row: usize) -> Option<Self::Data> {
-        let group = self.rows.get(row)?;
-        Some(GroupRow {
-            uuid: group.uuid.to_string().into(),
-            name: group.name.as_str().into(),
-            depth: count(group.depth),
-            count: count(group.total_entries),
-            is_recycle_bin: group.is_recycle_bin,
-            selected: self.selected == Some(group.uuid),
-        })
-    }
-
-    fn model_tracker(&self) -> &dyn ModelTracker {
-        &()
     }
 }
 
@@ -857,6 +856,21 @@ fn show_detail(win: &MobileAppWindow, state: &mut State, entry: Arc<EntryDetailV
         AttachmentRow {
             name: attachment.name.as_str().into(),
             size_label: format!("{} bytes", attachment.size_bytes).into(),
+        }
+    })));
+    win.set_entry_in_bin(
+        editing::group(state, entry.group_uuid).is_some_and(|row| row.in_recycle_bin),
+    );
+    win.set_history(model(entry.history.iter().rev().map(|snapshot| {
+        HistoryRow {
+            index: count(snapshot.index),
+            title: snapshot.title.as_str().into(),
+            username: snapshot.username.as_str().into(),
+            modified: snapshot.modified_at.map_or_else(
+                || "Unknown date".into(),
+                |dt| dt.format("%Y-%m-%d %H:%M UTC").to_string().into(),
+            ),
+            password_differs: snapshot.password_differs,
         }
     })));
     if let Some(passkey) = &entry.passkey {

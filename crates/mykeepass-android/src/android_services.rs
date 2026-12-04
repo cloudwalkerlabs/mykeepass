@@ -22,6 +22,7 @@ pub(crate) struct AndroidServices {
     vm: JavaVM,
     activity: Global<JObject<'static>>,
     authenticating: AtomicUsize,
+    picking_document: AtomicUsize,
 }
 
 impl AndroidServices {
@@ -30,6 +31,7 @@ impl AndroidServices {
             vm,
             activity,
             authenticating: AtomicUsize::new(0),
+            picking_document: AtomicUsize::new(0),
         }
     }
 
@@ -56,6 +58,10 @@ impl AndroidServices {
         self.authenticating.load(Ordering::Acquire) != 0
     }
 
+    pub(crate) fn picking_document(&self) -> bool {
+        self.picking_document.load(Ordering::Acquire) != 0
+    }
+
     pub(crate) fn open_url(&self, url: &str) -> Result<(), String> {
         self.call("No app could open this link", |call| {
             let link = call.env.new_string(url)?;
@@ -69,9 +75,9 @@ impl AndroidServices {
         .map_err(|error| error.to_string())
     }
 
-    fn begin_authentication(&self) -> Authentication<'_> {
+    fn begin_authentication(&self) -> NativeRequest<'_> {
         self.authenticating.fetch_add(1, Ordering::AcqRel);
-        Authentication(&self.authenticating)
+        NativeRequest(&self.authenticating)
     }
 
     fn call<T>(
@@ -111,9 +117,9 @@ impl AndroidServices {
     }
 }
 
-struct Authentication<'a>(&'a AtomicUsize);
+struct NativeRequest<'a>(&'a AtomicUsize);
 
-impl Drop for Authentication<'_> {
+impl Drop for NativeRequest<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::AcqRel);
     }
@@ -303,6 +309,8 @@ pub(crate) enum DocumentRead {
 
 impl AndroidServices {
     fn pick_document(&self, name: Option<&str>, persist: bool) -> Result<Option<String>, String> {
+        self.picking_document.fetch_add(1, Ordering::AcqRel);
+        let _request = NativeRequest(&self.picking_document);
         self.call(
             "Android document picker unavailable or permission denied",
             |call| {
@@ -444,11 +452,12 @@ impl FilePickerPort for AndroidServices {
         self.pick_bytes(crate::saf::vault_limit())
     }
 
-    fn pick_export_attachment(&self, suggested_name: &str, bytes: &[u8]) -> Result<bool, String> {
-        let Some(id) = self.pick_document(Some(suggested_name), false)? else {
-            return Ok(false);
-        };
-        self.call("Could not export attachment to Android document", |call| {
+    fn pick_output(&self, suggested_name: &str) -> Result<Option<String>, String> {
+        self.pick_document(Some(suggested_name), false)
+    }
+
+    fn write_output(&self, id: &str, bytes: &[u8]) -> Result<(), String> {
+        self.call("Could not write Android output document", |call| {
             let id = call.env.new_string(id)?;
             let bytes = call.env.byte_array_from_slice(bytes)?;
             call.invoke(
@@ -458,8 +467,7 @@ impl FilePickerPort for AndroidServices {
             )?
             .v()
         })
-        .map_err(|error| error.to_string())?;
-        Ok(true)
+        .map_err(|error| error.to_string())
     }
 
     fn pick_custom_ca_pem(&self) -> Result<Option<PickedBytes>, String> {
