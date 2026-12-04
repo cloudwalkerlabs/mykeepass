@@ -62,12 +62,17 @@ pub fn reset_idle_activity() {
     LAST_ACTIVITY.set(std::time::Instant::now());
 }
 
+/// Returns whether `elapsed` has reached the configured auto-lock interval in minutes.
+/// A `minutes` value of `0` disables idle auto-lock.
+#[must_use]
+pub fn idle_lock_elapsed(minutes: u64, elapsed: std::time::Duration) -> bool {
+    minutes != 0 && elapsed >= std::time::Duration::from_secs(minutes.saturating_mul(60))
+}
+
 /// Returns whether the configured auto-lock interval has elapsed.
 #[must_use]
 pub fn idle_lock_due(minutes: u64) -> bool {
-    minutes != 0
-        && LAST_ACTIVITY.get().elapsed()
-            >= std::time::Duration::from_secs(minutes.saturating_mul(60))
+    idle_lock_elapsed(minutes, LAST_ACTIVITY.get().elapsed())
 }
 
 /// Maximum registry rows sent in one event-loop update.

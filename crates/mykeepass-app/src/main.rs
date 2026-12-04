@@ -18,8 +18,8 @@ use mykeepass_app_model::{
 use mykeepass_desktop_config::AppPaths;
 use mykeepass_platform_desktop::clipboard::{ArboardClipboard, ClipboardBackend as _};
 use mykeepass_platform_desktop::{
-    TRAY_ICON_PNG, TRAY_ICON_TEMPLATE_PNG, TrayController, TrayStatus, build_secret_store,
-    decode_png_rgba,
+    TRAY_ICON_PNG, TRAY_ICON_TEMPLATE_PNG, TrayAction, TrayController, TrayStatus,
+    build_secret_store, decode_png_rgba,
 };
 use secrecy::{ExposeSecret as _, SecretString};
 use slint::{CloseRequestResponse, ComponentHandle, Timer, TimerMode};
@@ -169,6 +169,11 @@ fn spawn_tray_async(
             || tray_flag_for_close.load(std::sync::atomic::Ordering::Acquire);
         if active {
             tray_active_for_close.set(true);
+            ACTIVE_DIALOGS.with(|slot| {
+                if let Some(dialogs) = slot.borrow().as_ref() {
+                    dialogs.hide_all();
+                }
+            });
             CloseRequestResponse::HideWindow
         } else {
             if let Some(ui) = weak.upgrade() {
@@ -268,7 +273,19 @@ fn run_gui(launch: mykeepass_app::cli::LaunchOptions) -> Result<(), Box<dyn std:
                 }
             });
             for action in actions {
-                handle_tray_action(&ui, &ctrl, action);
+                if matches!(action, TrayAction::ToggleWindow) {
+                    let was_visible = ui.window().is_visible();
+                    handle_tray_action(&ui, &ctrl, action);
+                    if was_visible && !ui.window().is_visible() {
+                        ACTIVE_DIALOGS.with(|slot| {
+                            if let Some(dialogs) = slot.borrow().as_ref() {
+                                dialogs.hide_all();
+                            }
+                        });
+                    }
+                } else {
+                    handle_tray_action(&ui, &ctrl, action);
+                }
             }
         });
     }
