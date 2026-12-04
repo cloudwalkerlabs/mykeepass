@@ -476,7 +476,24 @@ mod tests {
         ));
 
         let server = BrowserIpcServer::bind(socket_path.clone(), Arc::clone(&handler))?;
-        assert!(BrowserIpcServer::bind(socket_path.clone(), handler).is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let parent = socket_path
+                .parent()
+                .ok_or_else(|| BrowserError::Ipc("test socket has no parent".into()))?;
+            let directory = parent
+                .symlink_metadata()
+                .map_err(|error| BrowserError::Ipc(error.to_string()))?;
+            let socket = socket_path
+                .symlink_metadata()
+                .map_err(|error| BrowserError::Ipc(error.to_string()))?;
+            assert_eq!(directory.mode() & 0o777, 0o700);
+            assert_eq!(socket.mode() & 0o777, 0o600);
+            assert_eq!(directory.uid(), rustix::process::geteuid().as_raw());
+            assert_eq!(socket.uid(), directory.uid());
+        }
+        assert!(BrowserIpcServer::bind(socket_path.clone(), Arc::clone(&handler)).is_err());
 
         let name = socket_path
             .as_os_str()
@@ -513,6 +530,9 @@ mod tests {
             .await,
             Ok(Ok(None) | Err(_))
         ));
+        // Shutdown must release the endpoint reservation as well as revoke clients.
+        let replacement = BrowserIpcServer::bind(socket_path, handler)?;
+        replacement.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }

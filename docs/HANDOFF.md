@@ -6,6 +6,8 @@ hard invariants.
 
 ## Current status
 
+- **PR #39 macOS hardening qualification:** macOS arm64 passed all 116 workspace tests, strict Clippy, formatting, dependency boundaries, 13 policy tests, audit and license generation. Native private IPC ownership/permissions, connection revocation/rebinding and proxy EOF shutdown passed. Interactive native lifecycle, pasteboard, separate-user access and signed universal package checks remain release gates; see [HARDENING.md](HARDENING.md#verification-on-this-branch).
+
 - **Phase 4 — Browser Integration & Passkeys implemented (`feat/phase-4-browser-passkeys`):**
   - **`mykeepass-passkey`** (Portable Core, pure Rust, zero C FFI / desktop deps):
     WebAuthn ES256 (`p256`) and `EdDSA` (`ed25519-dalek`) key generation,
