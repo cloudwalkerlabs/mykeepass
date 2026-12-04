@@ -187,11 +187,24 @@ jobs:
       - uses: ./.github/actions/android-toolchain
       - name: Cross-compile the Slint Android shell
         run: |
-          cargo ndk -p 26 -t arm64-v8a -t x86_64 -o mobile/android/app/src/main/jniLibs \
+          cargo ndk --platform 26 -t arm64-v8a -t x86_64 -o mobile/android/app/src/main/jniLibs \
             build -p mykeepass-android --locked
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
+        with:
+          tool: cargo-about@0.9
+      - name: Generate bundled notices
+        run: |
+          mkdir -p mobile/android/build/generated/notices
+          cargo about generate --locked --fail about.hbs \
+            -o mobile/android/build/generated/notices/THIRD_PARTY_LICENSES.html
       - name: Assemble APKs
         working-directory: mobile/android
         run: gradle --no-daemon assembleDebug assembleDebugAndroidTest
+      - name: Verify APK contents and signature
+        run: |
+          packaging/android/check_apk.sh mobile/android/app/build/outputs/apk/debug/app-debug.apk
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify \
+            mobile/android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: android-debug-apks
@@ -223,5 +236,5 @@ jobs:
           persist-credentials: false
       - name: Lint packaging and site scripts
         run: |
-          shellcheck assets/generate_icons.sh packaging/release_key.sh packaging/linux/*.sh packaging/macos/*.sh tools/*.sh
+          shellcheck assets/generate_icons.sh packaging/release_key.sh packaging/android/*.sh packaging/linux/*.sh packaging/macos/*.sh tools/*.sh
           python3 -m py_compile site/build.py
