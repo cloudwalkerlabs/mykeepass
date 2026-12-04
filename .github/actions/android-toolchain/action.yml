@@ -1,0 +1,27 @@
+name: Android toolchain
+description: Install the toolchain used by the Android CI and release builds
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+      with:
+        distribution: temurin
+        java-version: '21'
+    - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6
+      with:
+        # Keep in step with mobile/android/gradle/wrapper/gradle-wrapper.properties.
+        gradle-version: '9.9.2'
+        cache-read-only: ${{ github.ref != 'refs/heads/main' }}
+    - name: Install cargo-ndk
+      shell: bash
+      run: cargo install cargo-ndk --version 4.1.2 --locked
+    - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+      with:
+        packages: 'platforms;android-36 build-tools;36.0.0 ndk;28.2.13676358'
+    - name: Export Android paths for Cargo
+      shell: bash
+      run: |
+        {
+          echo "ANDROID_JAR=$ANDROID_HOME/platforms/android-36/android.jar"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358"
+        } >> "$GITHUB_ENV"

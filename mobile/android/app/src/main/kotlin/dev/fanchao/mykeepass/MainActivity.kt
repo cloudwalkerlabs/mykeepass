@@ -1,5 +1,6 @@
 package dev.fanchao.mykeepass
 
+import android.app.AlertDialog
 import android.app.NativeActivity
 import android.content.Intent
 import android.content.res.Configuration
@@ -8,6 +9,9 @@ import android.os.Build
 import android.os.Bundle
 import android.view.WindowInsetsController
 import android.view.WindowManager
+import android.webkit.WebResourceRequest
+import android.webkit.WebView
+import android.webkit.WebViewClient
 
 /**
  * Thin Android NativeActivity shell hosting `libmykeepass_android.so` (Slint).
@@ -22,6 +26,7 @@ class MainActivity : NativeActivity() {
     private val sealedSecrets = AndroidSecretStore(this, biometrics)
     private val files = AndroidFiles(this)
     private val secretClipboard = AndroidClipboard(this)
+    private var licensesDialog: AlertDialog? = null
 
     @Volatile
     internal var hasClipboardFocus = false
@@ -36,6 +41,37 @@ class MainActivity : NativeActivity() {
         val uri = Uri.parse(value)
         require(uri.scheme == "http" || uri.scheme == "https")
         startActivity(Intent(Intent.ACTION_VIEW, uri).addCategory(Intent.CATEGORY_BROWSABLE))
+    }
+
+    fun showLicenses() = runOnUiThread {
+        if (isFinishing || isDestroyed || licensesDialog != null) return@runOnUiThread
+
+        val asset = "file:///android_asset/THIRD_PARTY_LICENSES.html"
+        val webView = WebView(this).apply {
+            settings.blockNetworkLoads = true
+            settings.allowContentAccess = false
+            settings.allowFileAccess = false
+            settings.setSupportZoom(true)
+            settings.builtInZoomControls = true
+            settings.displayZoomControls = false
+            webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) =
+                    request.url.toString().substringBefore('#') != asset
+            }
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(R.string.third_party_licenses)
+            .setView(webView)
+            .setPositiveButton(android.R.string.ok, null)
+            .create()
+        dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        dialog.setOnDismissListener {
+            licensesDialog = null
+            webView.destroy()
+        }
+        licensesDialog = dialog
+        dialog.show()
+        webView.loadUrl(asset)
     }
 
     fun clipboardWrite(bytes: ByteArray) = secretClipboard.write(bytes)
@@ -69,6 +105,7 @@ class MainActivity : NativeActivity() {
     private fun store(sealed: Boolean) = if (sealed) sealedSecrets else secrets
 
     override fun onStop() {
+        licensesDialog?.dismiss()
         biometrics.cancel()
         super.onStop()
     }

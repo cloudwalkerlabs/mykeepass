@@ -5,8 +5,9 @@ Thin Gradle + Kotlin `NativeActivity` shell hosting `libmykeepass_android.so` (S
 ## Prerequisites
 
 - Rust targets: `rustup target add aarch64-linux-android x86_64-linux-android`
-- `cargo-ndk`: `cargo install cargo-ndk`
-- Android SDK (`ANDROID_HOME`) + NDK (`28.2.13676358` or newer) + JDK 17+
+- `cargo-ndk`: `cargo install cargo-ndk --version 4.1.2 --locked`
+- Android SDK Platform 36 and Build Tools 36.0.0, NDK 28.2.13676358, Gradle 9.9.2 and JDK 21
+- `cargo-about` 0.9 to generate the bundled notices
 
 ## Build & Install Debug APK
 
@@ -15,9 +16,13 @@ From the repository root:
 ```sh
 ANDROID_JAR="$ANDROID_HOME/platforms/android-36/android.jar" \
 ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358" \
-  cargo ndk -t arm64-v8a -t x86_64 \
+  cargo ndk --platform 26 -t arm64-v8a -t x86_64 \
     -o mobile/android/app/src/main/jniLibs \
     build -p mykeepass-android --locked
+
+mkdir -p mobile/android/build/generated/notices
+cargo about generate --locked --fail about.hbs \
+  -o mobile/android/build/generated/notices/THIRD_PARTY_LICENSES.html
 
 cd mobile/android
 gradle assembleDebug
@@ -122,3 +127,29 @@ Use a synthetic vault on an isolated Android device and the
 4. Lock with unsynced edits. From the vault's unlock page, choose **Remove from
    this device**, check the discard warning, then cancel or confirm using the
    synthetic vault. Confirm the external file remains after removal.
+
+## Build a signed APK for GitHub Releases
+
+Configure these repository Actions secrets before running **Build**:
+
+| Secret | Value |
+| --- | --- |
+| `ANDROID_KEYSTORE_BASE64` | Base64 of the private Android release keystore file |
+| `ANDROID_KEYSTORE_PASSWORD` | Keystore password |
+| `ANDROID_KEY_ALIAS` | Alias of the release signing key |
+| `ANDROID_KEY_PASSWORD` | Password for that key |
+
+Keep the release signing key backed up and use the same key across releases so
+Android accepts upgrades. Each APK uses the Build workflow run number as its
+version code. A rerun keeps the same version code.
+
+Run **Build** via `workflow_dispatch` to obtain the signed APK in the
+`android` workflow artifact. On an isolated physical device, install it, reopen
+the synthetic vault after an upgrade from a previous APK signed with the same
+key, and open **Settings → About → Third-party licenses** with networking
+disabled. On the first release, check a clean install and record the public
+certificate fingerprint printed by `apksigner verify --print-certs` for later
+upgrade checks.
+
+When a GitHub Release is published, the workflow attaches the APK and includes
+it in the GPG-signed `SHA256SUMS` alongside the desktop packages.

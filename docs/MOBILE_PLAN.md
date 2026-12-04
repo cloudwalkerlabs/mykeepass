@@ -346,8 +346,16 @@ Releases.
    - Attach signed APK to GitHub Releases alongside `SHA256SUMS` /
      `SHA256SUMS.asc`.
 
-**Exit Gate:** Dry-run `workflow_dispatch` produces a signed, installable
-Android APK verified on a physical Android device.
+PR CI builds `arm64-v8a` and `x86_64`, assembles the debug and instrumentation
+APKs, and verifies the app APK's signature, alignment, bundled libraries and
+notices. The existing workspace CI covers the shared config and model tests
+and dependency gates. The Build workflow signs the universal APK with the
+repository keystore and adds it to the release checksum manifest. The bundled
+notices are available offline from the mobile About page.
+
+**Exit gate pending.** Configure the Android signing secrets, dispatch the
+Build workflow, and verify installation on a physical Android device. See the
+[Android release instructions](../mobile/android/README.md#build-a-signed-apk-for-github-releases).
 
 ---
 

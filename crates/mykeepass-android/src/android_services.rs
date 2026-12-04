@@ -75,6 +75,13 @@ impl AndroidServices {
         .map_err(|error| error.to_string())
     }
 
+    pub(crate) fn open_licenses(&self) -> Result<(), PlatformError> {
+        self.call("Android could not open third-party licenses", |call| {
+            call.invoke(jni_str!("showLicenses"), jni_sig!(() -> void), &[])?;
+            Ok(())
+        })
+    }
+
     fn begin_authentication(&self) -> NativeRequest<'_> {
         self.authenticating.fetch_add(1, Ordering::AcqRel);
         NativeRequest(&self.authenticating)

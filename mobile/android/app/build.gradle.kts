@@ -10,8 +10,8 @@ android {
         applicationId = "dev.fanchao.mykeepass"
         minSdk = 26
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1.0-m1"
+        versionCode = providers.gradleProperty("mykeepassVersionCode").map(String::toInt).getOrElse(1)
+        versionName = providers.gradleProperty("mykeepassVersionName").getOrElse("dev")
         testInstrumentationRunner = "dev.fanchao.mykeepass.AdapterInstrumentation"
 
         ndk {
@@ -29,6 +29,10 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
+
+    // cargo-about generates these before Gradle runs.
+    val noticesDir = rootProject.layout.buildDirectory.dir("generated/notices").get().asFile
+    sourceSets.getByName("main").assets.directories.add(noticesDir.absolutePath)
 
     packaging {
         jniLibs {

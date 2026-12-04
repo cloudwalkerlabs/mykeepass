@@ -175,6 +175,7 @@ export component MobileAppWindow inherits Window {
     callback copy-field(string, string);
     callback toggle-password();
     callback open-entry-url();
+    callback open-licenses();
     callback lock-vault();
     callback retry-lock();
     callback sync-now();
@@ -324,7 +325,15 @@ export component MobileAppWindow inherits Window {
                     clicked => { root.remove-vault(); }
                 }
             }
-            if root.screen == "about": AboutPanel { dark: root.dark-mode; }
+            if root.screen == "about": VerticalLayout {
+                spacing: 12px;
+                AboutPanel { dark: root.dark-mode; }
+                Action {
+                    dark: root.dark-mode;
+                    text: @tr("Third-party licenses");
+                    clicked => { root.open-licenses(); }
+                }
+            }
             if root.screen == "storage": ScrollView {
                 vertical-stretch: 1;
                 VerticalLayout {
