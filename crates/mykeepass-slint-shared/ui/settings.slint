@@ -1,0 +1,96 @@
+import { AboutSlint } from "std-widgets.slint";
+import { Brand, VaultButton } from "vault.slint";
+
+export component StorageStatusPanel inherits Rectangle {
+    in property <bool> dark;
+    in property <bool> compact;
+    in property <bool> local-saved;
+    in property <bool> busy;
+    in property <string> provider;
+    in property <string> state;
+    in property <string> label;
+    in property <string> detail;
+    in property <string> last-success;
+    callback sync-now();
+
+    background: Brand.surface(root.dark);
+    border-color: Brand.line(root.dark);
+    border-width: 1px;
+    border-radius: 12px;
+
+    VerticalLayout {
+        padding: 14px;
+        spacing: 8px;
+        Text {
+            text: root.provider;
+            color: Brand.ink(root.dark);
+            font-weight: 700;
+            font-size: 16px;
+            wrap: word-wrap;
+        }
+        if root.local-saved: Text {
+            text: @tr("Saved on this device");
+            color: Brand.ink(root.dark);
+            font-size: 13px;
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 8px; height: 8px; border-radius: 4px;
+                    background: root.state == "error" ? #c04b64
+                        : root.state == "pending" || root.state == "offline" ? Brand.warning(root.dark)
+                        : root.state == "synced" ? #2e9e5b : Brand.accent(root.dark);
+                }
+            }
+            Text {
+                text: root.label;
+                color: Brand.ink(root.dark);
+                font-weight: 600;
+                wrap: word-wrap;
+                vertical-alignment: center;
+            }
+        }
+        if root.detail != "": Text {
+            text: root.detail; color: Brand.muted(root.dark); font-size: 13px; wrap: word-wrap;
+        }
+        if root.last-success != "": Text {
+            text: @tr("Last synced {0}", root.last-success);
+            color: Brand.muted(root.dark); font-size: 13px; wrap: word-wrap;
+        }
+        VaultButton {
+            dark: root.dark;
+            touch-target: root.compact ? 44px : 0px;
+            icon: @image-url("icons/sync.svg");
+            text: root.state == "syncing" ? @tr("Syncing…")
+                : root.state == "error" || root.state == "offline" ? @tr("Retry sync") : @tr("Sync now");
+            primary: true;
+            enabled: !root.busy && root.state != "syncing";
+            clicked => { root.sync-now(); }
+        }
+    }
+}
+
+export component AboutPanel inherits VerticalLayout {
+    in property <bool> dark;
+    spacing: 14px;
+
+    HorizontalLayout {
+        spacing: 14px;
+        Image {
+            source: @image-url("../../../assets/window_icon.png");
+            width: 48px;
+            height: 48px;
+            image-fit: contain;
+        }
+        VerticalLayout {
+            alignment: center;
+            spacing: 2px;
+            Text { text: "MyKeePass"; color: Brand.ink(root.dark); font-size: 20px; font-weight: 700; }
+            Text { text: @tr("A pure-Rust KeePass password manager · Licensed under MIT"); color: Brand.muted(root.dark); font-size: 13px; wrap: word-wrap; }
+        }
+    }
+
+    AboutSlint { vertical-stretch: 1; }
+}

@@ -1,4 +1,5 @@
-import { AboutSlint, Button, CheckBox, LineEdit, ListView, Palette, ScrollView, Spinner, StandardButton } from "std-widgets.slint";
+import { AboutPanel, StorageStatusPanel } from "../../mykeepass-slint-shared/ui/settings.slint";
+import { Button, CheckBox, LineEdit, ListView, Palette, ScrollView, Spinner, StandardButton } from "std-widgets.slint";
 
 import { VaultRow, GroupRow, EntryRow, CustomFieldRow, AttachmentRow, EntryResults, MasterPasswordFields, EntryPasswordActions, EntryCredentials, EntryDetailField, EntrySearch, PasskeyDetails, VaultChooserActions, VaultRegistry, VaultSubmitAction, VaultUnlockHeading, WebDavFields, Brand } from "../../mykeepass-slint-shared/ui/vault.slint";
 export { VaultRow, GroupRow, EntryRow, CustomFieldRow, AttachmentRow }
@@ -179,87 +180,13 @@ export component SettingsDialog inherits Dialog {
                 alignment: start;
                 padding-right: 12px;
 
-                // Card 1: Sync status & background sync summary
-                Rectangle {
-                    background: root.accent-soft;
-                    border-color: root.line;
-                    border-width: 1px;
-                    border-radius: 10px;
-                    VerticalLayout {
-                        padding: 16px;
-                        spacing: 10px;
-
-                        HorizontalLayout {
-                            spacing: 12px;
-                            VerticalLayout {
-                                alignment: center;
-                                Rectangle {
-                                    width: 36px; height: 36px; border-radius: 9px;
-                                    background: root.surface;
-                                    border-color: root.line; border-width: 1px;
-                                    Image {
-                                        source: root.settings-active-is-webdav ? @image-url("../../mykeepass-slint-shared/ui/icons/globe.svg") : @image-url("../../mykeepass-slint-shared/ui/icons/folder.svg");
-                                        width: 18px; height: 18px;
-                                        x: (parent.width - self.width) / 2;
-                                        y: (parent.height - self.height) / 2;
-                                        colorize: root.dark ? #A9BCE0 : root.accent;
-                                    }
-                                }
-                            }
-                            VerticalLayout {
-                                horizontal-stretch: 1;
-                                spacing: 3px;
-                                alignment: center;
-                                Text {
-                                    text: root.settings-active-is-webdav ? @tr("WebDAV Storage") : @tr("Local File Storage");
-                                    color: root.ink; font-weight: 700; font-size: 14px;
-                                }
-                                HorizontalLayout {
-                                    spacing: 6px;
-                                    VerticalLayout {
-                                        alignment: center;
-                                        Rectangle {
-                                            width: 8px; height: 8px; border-radius: 4px;
-                                            background: root.sync-state == "error" ? (root.dark ? #F2899E : #B3264A)
-                                                : root.sync-state == "syncing" ? root.accent
-                                                : root.sync-state == "pending" ? #d99226
-                                                : #2e9e5b;
-                                        }
-                                    }
-                                    Text {
-                                        text: root.sync-detail != "" ? root.sync-label + " · " + root.sync-detail : root.sync-label;
-                                        color: root.sync-state == "error" ? (root.dark ? #F2899E : #B3264A) : root.ink;
-                                        font-size: 12.5px;
-                                        wrap: word-wrap;
-                                        horizontal-stretch: 1;
-                                        vertical-alignment: center;
-                                    }
-                                }
-                            }
-                            VerticalLayout {
-                                alignment: center;
-                                Button {
-                                    text: root.sync-state == "syncing" ? @tr("Syncing…")
-                                        : root.sync-state == "error" ? @tr("Retry Sync") : @tr("Sync Now");
-                                    icon: @image-url("../../mykeepass-slint-shared/ui/icons/sync.svg");
-                                    icon-size: 15px;
-                                    colorize-icon: true;
-                                    primary: true;
-                                    enabled: root.sync-state != "syncing";
-                                    clicked => { root.sync-now(); }
-                                }
-                            }
-                        }
-
-                        Text {
-                            text: root.settings-active-is-webdav
-                                ? @tr("Local edits sync automatically after a short delay, and remote changes are checked periodically in the background.")
-                                : @tr("Local edits and external changes to your .kdbx file sync automatically in the background.");
-                            color: root.muted;
-                            font-size: 12px;
-                            wrap: word-wrap;
-                        }
-                    }
+                StorageStatusPanel {
+                    dark: root.dark;
+                    provider: root.settings-active-is-webdav ? @tr("WebDAV Storage") : @tr("Local File Storage");
+                    state: root.sync-state;
+                    label: root.sync-label;
+                    detail: root.sync-detail;
+                    sync-now => { root.sync-now(); }
                 }
 
                 // Card 2: Settings for the vault's fixed storage provider
@@ -629,34 +556,9 @@ export component AboutDialog inherits Dialog {
     init => { Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
     changed dark => { Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
 
-    property <color> ink: Brand.ink(root.dark);
-    property <color> muted: Brand.muted(root.dark);
-    property <color> accent: #405A84;
-
     VerticalLayout {
         padding: 22px;
-        spacing: 14px;
-
-        HorizontalLayout {
-            spacing: 14px;
-            Rectangle {
-                width: 48px; height: 48px; border-radius: 12px; clip: true;
-                background: transparent;
-                Image {
-                    source: @image-url("../../../assets/window_icon.png");
-                    width: 48px; height: 48px;
-                    image-fit: cover;
-                }
-            }
-            VerticalLayout {
-                alignment: center;
-                spacing: 2px;
-                Text { text: "MyKeePass"; color: root.ink; font-size: 20px; font-weight: 700; }
-                Text { text: @tr("A pure-Rust KeePass password manager · Licensed under MIT"); color: root.muted; font-size: 13px; wrap: word-wrap; }
-            }
-        }
-
-        AboutSlint { vertical-stretch: 1; }
+        AboutPanel { dark: root.dark; }
     }
 
     StandardButton {
