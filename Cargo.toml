@@ -9,6 +9,7 @@ members = [
     "crates/mykeepass-sync-webdav",
     "crates/mykeepass-core",
     # Desktop & Native Shell Tier (Linux / macOS / Windows / Android / iOS)
+    "crates/mykeepass-app-config",
     "crates/mykeepass-platform-desktop",
     "crates/mykeepass-desktop-config",
     "crates/mykeepass-browser",
@@ -16,6 +17,8 @@ members = [
     "crates/mykeepass-app",
     "crates/mykeepass-app-model",
     "crates/mykeepass-slint-view",
+    "crates/mykeepass-slint-mobile-view",
+    "crates/mykeepass-android",
 ]
 
 [workspace.package]
@@ -42,8 +45,10 @@ mykeepass-merge = { path = "crates/mykeepass-merge" }
 mykeepass-sync = { path = "crates/mykeepass-sync" }
 mykeepass-sync-webdav = { path = "crates/mykeepass-sync-webdav" }
 mykeepass-core = { path = "crates/mykeepass-core" }
+mykeepass-app-config = { path = "crates/mykeepass-app-config" }
 mykeepass-desktop-config = { path = "crates/mykeepass-desktop-config" }
 mykeepass-app-model = { path = "crates/mykeepass-app-model" }
+mykeepass-slint-mobile-view = { path = "crates/mykeepass-slint-mobile-view" }
 mykeepass-browser = { path = "crates/mykeepass-browser" }
 
 thiserror = "2"
@@ -101,7 +106,7 @@ mundy = { version = "0.2", default-features = false, features = ["color-scheme"]
 rfd = "0.17"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tray-icon = { version = "0.25", default-features = false }
-slint = { version = "=1.16.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software", "accessibility"] }
+slint = { version = "=1.16.1", default-features = false, features = ["std", "compat-1-2"] }
 slint-build = "=1.16.1"
 windows = { version = "0.61", features = ["Security_Credentials_UI", "Foundation"] }
 zbus = { version = "5", default-features = false, features = ["tokio"] }

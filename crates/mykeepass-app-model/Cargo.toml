@@ -9,7 +9,7 @@ publish.workspace = true
 
 [dependencies]
 mykeepass-core.workspace = true
-mykeepass-desktop-config.workspace = true
+mykeepass-app-config.workspace = true
 mykeepass-kdbx.workspace = true
 mykeepass-sync.workspace = true
 mykeepass-sync-webdav.workspace = true

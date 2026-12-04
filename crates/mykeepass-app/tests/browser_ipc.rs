@@ -67,7 +67,7 @@ async fn live_browser_ipc_handles_locked_unlocked_and_relocked_vault_transitions
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
     let data_dir = dir.path().join("data");
-    let paths = AppPaths::resolve(Some(data_dir));
+    let paths = AppPaths::from_data_dir(data_dir);
     let socket_path = socket_path_for_paths(&paths);
 
     let secrets: Arc<dyn SecretStore> = Arc::new(IsolatedMemorySecrets::default());

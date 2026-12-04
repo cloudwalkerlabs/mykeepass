@@ -20,7 +20,7 @@ async fn persisted_pre_cutover_managed_state_with_pending_offline_changes_opens_
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
     let data_dir = dir.path().join("data");
-    let paths = AppPaths::resolve(Some(data_dir.clone()));
+    let paths = AppPaths::from_data_dir(data_dir.clone());
     let external_kdbx = dir.path().join("user-vault.kdbx");
 
     // 1. Simulate persisted pre-cutover (Iced) config + managed registry with

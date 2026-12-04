@@ -11,12 +11,12 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use mykeepass_app_config::AppPaths;
 use mykeepass_app_model::{
     AppCommand, AppController, AppEvent, ControllerConfig, CustomFieldInput, EntryDraftInput,
     EntryFilter, StorageDestination,
 };
 use mykeepass_core::{PassphraseConfig, PasswordConfig, PlatformError, SecretStore};
-use mykeepass_desktop_config::AppPaths;
 use secrecy::{ExposeSecret, SecretString};
 use tokio::sync::mpsc::UnboundedReceiver;
 use zeroize::Zeroizing;
@@ -66,7 +66,7 @@ async fn recv_timeout(rx: &mut UnboundedReceiver<AppEvent>) -> Result<AppEvent, 
 async fn groups_entries_attachments_history_and_reopen_roundtrip()
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
-    let paths = AppPaths::resolve(Some(dir.path().join("data")));
+    let paths = AppPaths::from_data_dir(dir.path().join("data"));
     let vault_file = dir.path().join("edit-test.kdbx");
     let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::default());
 
@@ -301,7 +301,7 @@ async fn groups_entries_attachments_history_and_reopen_roundtrip()
 async fn generators_keyfile_creation_and_kdbx_v3_upgrade() -> Result<(), Box<dyn std::error::Error>>
 {
     let dir = tempfile::tempdir()?;
-    let paths = AppPaths::resolve(Some(dir.path().join("data")));
+    let paths = AppPaths::from_data_dir(dir.path().join("data"));
     let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::default());
 
     let mut cfg = ControllerConfig::new(paths, secrets);
