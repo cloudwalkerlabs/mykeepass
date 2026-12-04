@@ -47,7 +47,7 @@ export component SettingsDialog inherits Dialog {
     in-out property <bool> settings-webdav-show-secret: false;
     in-out property <string> settings-webdav-ca-path;
     in property <string> vault-provider-label;
-    in property <string> sync-state: "synced"; // "synced" | "pending" | "syncing" | "error"
+    in property <string> sync-state: "synced"; // "synced" | "pending" | "syncing" | "offline" | "error"
     in property <string> sync-label: "Synced";
     in property <string> sync-detail;
     in property <string> biometric-status: "Checking biometric availability…";
@@ -1162,7 +1162,8 @@ export component AppWindow inherits Window {
     in property <string> vault-format;
     in property <bool> vault-is-legacy: false;
     in property <string> vault-provider-label;
-    in property <string> sync-state: "synced"; // "synced" | "pending" | "syncing" | "error"
+    in property <string> sync-state: "synced"; // "synced" | "pending" | "syncing" | "offline" | "error"
+    property <bool> sync-failed: root.sync-state == "error" || root.sync-state == "offline";
     in property <string> sync-label: "Synced";
     in property <string> sync-detail;
     in property <bool> mutating: false;
@@ -2043,13 +2044,13 @@ export component AppWindow inherits Window {
                     Button {
                         text: root.layout-compact ? ""
                             : root.sync-state == "syncing" ? @tr("Syncing…")
-                            : root.sync-state == "error" ? @tr("Retry Sync") : @tr("Sync");
+                            : root.sync-failed ? @tr("Retry Sync") : @tr("Sync");
                         icon: @image-url("../../mykeepass-slint-shared/ui/icons/sync.svg");
                         icon-size: 15px;
                         colorize-icon: true;
                         enabled: root.sync-state != "syncing";
                         accessible-label: root.sync-state == "syncing" ? @tr("Syncing")
-                            : root.sync-state == "error" ? @tr("Retry Sync") : @tr("Sync");
+                            : root.sync-failed ? @tr("Retry Sync") : @tr("Sync");
                         clicked => { root.sync-now(); }
                     }
                     Button {
@@ -2136,7 +2137,7 @@ export component AppWindow inherits Window {
                     font-size: 12.5px; wrap: word-wrap;
                     vertical-alignment: center; horizontal-stretch: 1;
                 }
-                if root.sync-state == "error": Button {
+                if root.sync-failed: Button {
                     text: @tr("Retry Sync");
                     icon: @image-url("../../mykeepass-slint-shared/ui/icons/sync.svg");
                     icon-size: 15px;
@@ -2724,7 +2725,7 @@ export component AppWindow inherits Window {
                         alignment: center;
                         Rectangle {
                             width: 8px; height: 8px; border-radius: 4px;
-                            background: root.sync-state == "error" ? root.danger
+                            background: root.sync-failed ? root.danger
                                 : root.sync-state == "syncing" ? root.accent
                                 : root.sync-state == "pending" ? #d99226
                                 : #2e9e5b;
@@ -2732,7 +2733,7 @@ export component AppWindow inherits Window {
                     }
                     Text {
                         text: root.sync-label;
-                        color: root.sync-state == "error" ? root.danger
+                        color: root.sync-failed ? root.danger
                             : root.sync-state == "pending" ? root.warn-fg
                             : root.ink;
                         font-size: 12px;
@@ -2744,7 +2745,7 @@ export component AppWindow inherits Window {
 
             if root.sync-detail != "": Text {
                 text: "·  " + root.sync-detail;
-                color: root.sync-state == "error" ? root.danger : root.muted;
+                color: root.sync-failed ? root.danger : root.muted;
                 font-size: 12px;
                 horizontal-alignment: left;
                 vertical-alignment: center;
