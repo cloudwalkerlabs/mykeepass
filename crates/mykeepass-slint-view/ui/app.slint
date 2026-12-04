@@ -128,6 +128,7 @@ export component SettingsDialog inherits Dialog {
                 icon-size: 15px;
                 colorize-icon: true;
                 primary: root.settings-tab == 0;
+                accessible-label: @tr("General settings");
                 clicked => { root.settings-tab = 0; }
             }
             Button {
@@ -136,6 +137,7 @@ export component SettingsDialog inherits Dialog {
                 icon-size: 15px;
                 colorize-icon: true;
                 primary: root.settings-tab == 1;
+                accessible-label: @tr("Storage and Sync settings");
                 clicked => { root.settings-tab = 1; }
             }
             Button {
@@ -144,6 +146,7 @@ export component SettingsDialog inherits Dialog {
                 icon-size: 15px;
                 colorize-icon: true;
                 primary: root.settings-tab == 2;
+                accessible-label: @tr("Browser integration settings");
                 clicked => { root.settings-tab = 2; }
             }
             Rectangle { horizontal-stretch: 1; background: transparent; }
@@ -648,17 +651,32 @@ export component BrowserApprovalDialog inherits Dialog {
                 spacing: 8px;
                 for opt[idx] in root.approval-options: Rectangle {
                     background: idx == root.approval-selected ? root.accent-soft : root.surface;
-                    border-color: idx == root.approval-selected ? root.accent : root.line;
-                    border-width: idx == root.approval-selected ? 1.5px : 1px;
+                    border-color: (idx == root.approval-selected || opt-keys.has-focus) ? root.accent : root.line;
+                    border-width: (idx == root.approval-selected || opt-keys.has-focus) ? 1.5px : 1px;
                     border-radius: 8px;
+                    accessible-role: list-item;
+                    accessible-label: opt.label + ", " + opt.sublabel;
+                    accessible-action-default => { root.approval-selected = idx; }
+                    opt-keys := FocusScope {
+                        key-pressed(event) => {
+                            if (event.text == Key.Return || event.text == Key.Space) {
+                                root.approval-selected = idx;
+                                return accept;
+                            }
+                            reject
+                        }
+                    }
                     TouchArea {
                         mouse-cursor: pointer;
-                        clicked => { root.approval-selected = idx; }
+                        clicked => {
+                            opt-keys.focus();
+                            root.approval-selected = idx;
+                        }
                     }
                     VerticalLayout {
                         padding: 10px; spacing: 2px;
-                        Text { text: opt.label; color: root.ink; font-weight: 600; font-size: 13px; }
-                        Text { text: opt.sublabel; color: root.muted; font-size: 11px; }
+                        Text { text: opt.label; color: root.ink; font-weight: 600; font-size: 13px; accessible-role: none; }
+                        Text { text: opt.sublabel; color: root.muted; font-size: 11px; accessible-role: none; }
                     }
                 }
             }
@@ -781,6 +799,20 @@ component WorkspaceSidebar inherits Rectangle {
             Rectangle {
                 width: 24px; height: 24px; border-radius: 6px;
                 background: close-drawer-ta.has-hover ? root.surface-hover : transparent;
+                border-color: close-drawer-keys.has-focus ? root.accent : transparent;
+                border-width: close-drawer-keys.has-focus ? 1.5px : 0px;
+                accessible-role: button;
+                accessible-label: @tr("Close sidebar");
+                accessible-action-default => { root.close-drawer(); }
+                close-drawer-keys := FocusScope {
+                    key-pressed(event) => {
+                        if (event.text == Key.Return || event.text == Key.Space) {
+                            root.close-drawer();
+                            return accept;
+                        }
+                        reject
+                    }
+                }
                 close-drawer-ta := TouchArea {
                     mouse-cursor: pointer;
                     clicked => { root.close-drawer(); }
@@ -805,9 +837,26 @@ component WorkspaceSidebar inherits Rectangle {
                 border-radius: 7px;
                 background: root.active-filter == 0 ? root.accent-soft
                     : f0-ta.has-hover ? root.surface-hover : transparent;
+                border-color: f0-keys.has-focus ? root.accent : transparent;
+                border-width: f0-keys.has-focus ? 1.5px : 0px;
+                accessible-role: list-item;
+                accessible-label: @tr("All Entries") + ", " + root.total-entry-count;
+                accessible-action-default => { root.select-filter(0); }
+                f0-keys := FocusScope {
+                    key-pressed(event) => {
+                        if (event.text == Key.Return || event.text == Key.Space) {
+                            root.select-filter(0);
+                            return accept;
+                        }
+                        reject
+                    }
+                }
                 f0-ta := TouchArea {
                     mouse-cursor: pointer;
-                    clicked => { root.select-filter(0); }
+                    clicked => {
+                        f0-keys.focus();
+                        root.select-filter(0);
+                    }
                 }
                 HorizontalLayout {
                     padding-left: 8px; padding-right: 8px; spacing: 8px;
@@ -825,10 +874,12 @@ component WorkspaceSidebar inherits Rectangle {
                         font-weight: root.active-filter == 0 ? 600 : 500;
                         font-size: 13px;
                         vertical-alignment: center; horizontal-stretch: 1;
+                        accessible-role: none;
                     }
                     Text {
                         text: root.total-entry-count;
                         color: root.muted; font-size: 12px; vertical-alignment: center;
+                        accessible-role: none;
                     }
                 }
             }
@@ -839,9 +890,26 @@ component WorkspaceSidebar inherits Rectangle {
                 border-radius: 7px;
                 background: root.active-filter == 1 ? root.accent-soft
                     : f1-ta.has-hover ? root.surface-hover : transparent;
+                border-color: f1-keys.has-focus ? root.accent : transparent;
+                border-width: f1-keys.has-focus ? 1.5px : 0px;
+                accessible-role: list-item;
+                accessible-label: @tr("Passkeys") + ", " + root.passkey-count;
+                accessible-action-default => { root.select-filter(1); }
+                f1-keys := FocusScope {
+                    key-pressed(event) => {
+                        if (event.text == Key.Return || event.text == Key.Space) {
+                            root.select-filter(1);
+                            return accept;
+                        }
+                        reject
+                    }
+                }
                 f1-ta := TouchArea {
                     mouse-cursor: pointer;
-                    clicked => { root.select-filter(1); }
+                    clicked => {
+                        f1-keys.focus();
+                        root.select-filter(1);
+                    }
                 }
                 HorizontalLayout {
                     padding-left: 8px; padding-right: 8px; spacing: 8px;
@@ -859,10 +927,12 @@ component WorkspaceSidebar inherits Rectangle {
                         font-weight: root.active-filter == 1 ? 600 : 500;
                         font-size: 13px;
                         vertical-alignment: center; horizontal-stretch: 1;
+                        accessible-role: none;
                     }
                     Text {
                         text: root.passkey-count;
                         color: root.muted; font-size: 12px; vertical-alignment: center;
+                        accessible-role: none;
                     }
                 }
             }
@@ -873,9 +943,26 @@ component WorkspaceSidebar inherits Rectangle {
                 border-radius: 7px;
                 background: root.active-filter == 2 ? root.accent-soft
                     : f2-ta.has-hover ? root.surface-hover : transparent;
+                border-color: f2-keys.has-focus ? root.accent : transparent;
+                border-width: f2-keys.has-focus ? 1.5px : 0px;
+                accessible-role: list-item;
+                accessible-label: @tr("Files") + ", " + root.attachment-count;
+                accessible-action-default => { root.select-filter(2); }
+                f2-keys := FocusScope {
+                    key-pressed(event) => {
+                        if (event.text == Key.Return || event.text == Key.Space) {
+                            root.select-filter(2);
+                            return accept;
+                        }
+                        reject
+                    }
+                }
                 f2-ta := TouchArea {
                     mouse-cursor: pointer;
-                    clicked => { root.select-filter(2); }
+                    clicked => {
+                        f2-keys.focus();
+                        root.select-filter(2);
+                    }
                 }
                 HorizontalLayout {
                     padding-left: 8px; padding-right: 8px; spacing: 8px;
@@ -893,10 +980,12 @@ component WorkspaceSidebar inherits Rectangle {
                         font-weight: root.active-filter == 2 ? 600 : 500;
                         font-size: 13px;
                         vertical-alignment: center; horizontal-stretch: 1;
+                        accessible-role: none;
                     }
                     Text {
                         text: root.attachment-count;
                         color: root.muted; font-size: 12px; vertical-alignment: center;
+                        accessible-role: none;
                     }
                 }
             }
@@ -907,9 +996,26 @@ component WorkspaceSidebar inherits Rectangle {
                 border-radius: 7px;
                 background: root.active-filter == 3 ? root.accent-soft
                     : f3-ta.has-hover ? root.surface-hover : transparent;
+                border-color: f3-keys.has-focus ? root.accent : transparent;
+                border-width: f3-keys.has-focus ? 1.5px : 0px;
+                accessible-role: list-item;
+                accessible-label: @tr("Trash") + ", " + root.recycle-bin-count;
+                accessible-action-default => { root.select-filter(3); }
+                f3-keys := FocusScope {
+                    key-pressed(event) => {
+                        if (event.text == Key.Return || event.text == Key.Space) {
+                            root.select-filter(3);
+                            return accept;
+                        }
+                        reject
+                    }
+                }
                 f3-ta := TouchArea {
                     mouse-cursor: pointer;
-                    clicked => { root.select-filter(3); }
+                    clicked => {
+                        f3-keys.focus();
+                        root.select-filter(3);
+                    }
                 }
                 HorizontalLayout {
                     padding-left: 8px; padding-right: 8px; spacing: 8px;
@@ -927,10 +1033,12 @@ component WorkspaceSidebar inherits Rectangle {
                         font-weight: root.active-filter == 3 ? 600 : 500;
                         font-size: 13px;
                         vertical-alignment: center; horizontal-stretch: 1;
+                        accessible-role: none;
                     }
                     Text {
                         text: root.recycle-bin-count;
                         color: root.muted; font-size: 12px; vertical-alignment: center;
+                        accessible-role: none;
                     }
                 }
             }
@@ -948,6 +1056,30 @@ component WorkspaceSidebar inherits Rectangle {
             Rectangle {
                 width: 22px; height: 22px; border-radius: 5px;
                 background: add-grp-ta.has-hover ? root.surface-hover : transparent;
+                border-color: add-grp-keys.has-focus ? root.accent : transparent;
+                border-width: add-grp-keys.has-focus ? 1.5px : 0px;
+                accessible-role: button;
+                accessible-label: root.show-new-group-input ? @tr("Cancel new group") : @tr("Add group");
+                accessible-action-default => {
+                    if (root.show-new-group-input) {
+                        root.cancel-new-group();
+                    } else {
+                        root.show-new-group-input = true;
+                    }
+                }
+                add-grp-keys := FocusScope {
+                    key-pressed(event) => {
+                        if (event.text == Key.Return || event.text == Key.Space) {
+                            if (root.show-new-group-input) {
+                                root.cancel-new-group();
+                            } else {
+                                root.show-new-group-input = true;
+                            }
+                            return accept;
+                        }
+                        reject
+                    }
+                }
                 add-grp-ta := TouchArea {
                     mouse-cursor: pointer;
                     clicked => {
@@ -1017,10 +1149,27 @@ component WorkspaceSidebar inherits Rectangle {
                     height: parent.height - 2px;
                     background: grp.selected ? root.accent-soft
                         : grp-ta.has-hover ? root.surface-hover : transparent;
+                    border-color: grp-keys.has-focus ? root.accent : transparent;
+                    border-width: grp-keys.has-focus ? 1.5px : 0px;
                     border-radius: 7px;
+                    accessible-role: list-item;
+                    accessible-label: grp.name + ", " + grp.count;
+                    accessible-action-default => { root.select-group(grp.uuid); }
+                    grp-keys := FocusScope {
+                        key-pressed(event) => {
+                            if (event.text == Key.Return || event.text == Key.Space) {
+                                root.select-group(grp.uuid);
+                                return accept;
+                            }
+                            reject
+                        }
+                    }
                     grp-ta := TouchArea {
                         mouse-cursor: pointer;
-                        clicked => { root.select-group(grp.uuid); }
+                        clicked => {
+                            grp-keys.focus();
+                            root.select-group(grp.uuid);
+                        }
                     }
                     HorizontalLayout {
                         padding-left: 8px + grp.depth * 14px;
@@ -1042,12 +1191,14 @@ component WorkspaceSidebar inherits Rectangle {
                             vertical-alignment: center;
                             horizontal-stretch: 1;
                             overflow: elide;
+                            accessible-role: none;
                         }
                         Text {
                             text: grp.count;
                             color: root.muted;
                             font-size: 12px;
                             vertical-alignment: center;
+                            accessible-role: none;
                         }
                     }
                 }
@@ -1113,6 +1264,7 @@ component MoreButton inherits Button {
     callback open(length, length);
 
     text: @tr("More");
+    accessible-label: @tr("More actions");
     clicked => {
         root.open(root.absolute-position.x + root.width, root.absolute-position.y + root.height);
     }
@@ -1133,6 +1285,7 @@ export component AppWindow inherits Window {
 
     // Platform window integration
     in-out property <bool> macos-titlebar: false;
+    private property <int> search-focus-nonce: 0;
 
     // Responsive desktop layout breakpoints
     out property <bool> layout-compact: root.width < 740px;
@@ -1614,12 +1767,27 @@ export component AppWindow inherits Window {
                         width: parent.width - 6px;
                         height: parent.height - 8px;
                         background: vault-ta.has-hover ? root.surface-hover : root.surface;
-                        border-color: root.line;
-                        border-width: 1px;
+                        border-color: vault-keys.has-focus ? root.accent : root.line;
+                        border-width: vault-keys.has-focus ? 1.5px : 1px;
                         border-radius: 10px;
+                        accessible-role: list-item;
+                        accessible-label: vault.name + ", " + (vault.offline-present ? vault.provider : vault.provider + ", recovery needed");
+                        accessible-action-default => {
+                            root.choose-vault(vault.id, vault.name, vault.provider, vault.offline-present);
+                        }
+                        vault-keys := FocusScope {
+                            key-pressed(event) => {
+                                if (event.text == Key.Return || event.text == Key.Space) {
+                                    root.choose-vault(vault.id, vault.name, vault.provider, vault.offline-present);
+                                    return accept;
+                                }
+                                reject
+                            }
+                        }
                         vault-ta := TouchArea {
                             mouse-cursor: pointer;
                             clicked => {
+                                vault-keys.focus();
                                 root.choose-vault(vault.id, vault.name, vault.provider, vault.offline-present);
                             }
                         }
@@ -2131,7 +2299,54 @@ export component AppWindow inherits Window {
     }
 
     // ==================== UNLOCKED WORKSPACE SCREEN ====================
-    if root.screen == "workspace": VerticalLayout {
+    if root.screen == "workspace": FocusScope {
+        width: 100%;
+        height: 100%;
+        capture-key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                if (root.sidebar-drawer-open) {
+                    root.sidebar-drawer-open = false;
+                    return accept;
+                }
+                if (root.editing-entry) {
+                    root.cancel-edit-entry();
+                    return accept;
+                }
+                if (root.show-new-group-input) {
+                    root.cancel-new-group();
+                    return accept;
+                }
+                if (root.layout-compact && root.compact-show-detail) {
+                    root.compact-show-detail = false;
+                    return accept;
+                }
+                return reject;
+            }
+            if (event.modifiers.control || event.modifiers.meta) {
+                if (event.text == "f" || event.text == "F") {
+                    if (root.layout-compact && root.compact-show-detail && !root.editing-entry) {
+                        root.compact-show-detail = false;
+                    }
+                    root.search-focus-nonce += 1;
+                    return accept;
+                }
+                if ((event.text == "l" || event.text == "L") && !root.busy) {
+                    root.lock-vault();
+                    return accept;
+                }
+                if ((event.text == "n" || event.text == "N") && !root.mutating && !root.editing-entry) {
+                    root.show-entry-creator();
+                    return accept;
+                }
+                if (event.text == ",") {
+                    root.open-settings();
+                    return accept;
+                }
+            }
+            reject
+        }
+
+        VerticalLayout {
         padding-top: root.macos-titlebar ? 10px : 12px;
         padding-left: 16px;
         padding-right: 16px;
@@ -2149,6 +2364,7 @@ export component AppWindow inherits Window {
                     icon-size: 15px;
                     colorize-icon: true;
                     primary: root.sidebar-drawer-open;
+                    accessible-label: root.sidebar-drawer-open ? @tr("Close sidebar") : @tr("Open sidebar");
                     clicked => { root.sidebar-drawer-open = !root.sidebar-drawer-open; }
                 }
             }
@@ -2225,12 +2441,15 @@ export component AppWindow inherits Window {
                         icon-size: 15px;
                         colorize-icon: true;
                         enabled: root.sync-state != "syncing";
+                        accessible-label: root.sync-state == "syncing" ? @tr("Syncing")
+                            : root.sync-state == "error" ? @tr("Retry Sync") : @tr("Sync");
                         clicked => { root.sync-now(); }
                     }
                     Button {
                         icon: @image-url("icons/settings.svg");
                         icon-size: 15px;
                         colorize-icon: true;
+                        accessible-label: @tr("Settings");
                         clicked => { root.open-settings(); }
                     }
                     Button {
@@ -2238,6 +2457,7 @@ export component AppWindow inherits Window {
                         icon: @image-url("icons/lock.svg");
                         icon-size: 15px;
                         colorize-icon: true;
+                        accessible-label: @tr("Lock vault");
                         clicked => { root.lock-vault(); }
                     }
                     MoreButton { open(right, bottom) => { root.open-more(right, bottom); } }
@@ -2278,6 +2498,7 @@ export component AppWindow inherits Window {
                     icon: @image-url("icons/close.svg");
                     icon-size: 15px;
                     colorize-icon: true;
+                    accessible-label: @tr("Dismiss notice");
                     clicked => { root.dismiss-feedback(); }
                 }
             }
@@ -2319,6 +2540,7 @@ export component AppWindow inherits Window {
                     icon: @image-url("icons/close.svg");
                     icon-size: 15px;
                     colorize-icon: true;
+                    accessible-label: @tr("Dismiss error");
                     clicked => { root.dismiss-error(); }
                 }
             }
@@ -2426,9 +2648,12 @@ export component AppWindow inherits Window {
                         padding: 10px;
                         spacing: 8px;
 
-                        LineEdit {
+                        search-input := LineEdit {
+                            property <int> focus-seq: root.search-focus-nonce;
+                            changed focus-seq => { self.focus(); }
                             text <=> root.search-query;
                             placeholder-text: "Search entries…";
+                            accessible-label: @tr("Search entries");
                             edited(val) => { root.search-changed(val); }
                         }
 
@@ -2473,10 +2698,35 @@ export component AppWindow inherits Window {
                                     height: parent.height - 4px;
                                     background: item.selected ? root.accent-soft
                                         : row-ta.has-hover ? root.surface-hover : transparent;
+                                    border-color: row-keys.has-focus ? root.accent : transparent;
+                                    border-width: row-keys.has-focus ? 1.5px : 0px;
                                     border-radius: 8px;
+                                    accessible-role: list-item;
+                                    accessible-label: (item.title != "" ? item.title : "(Untitled)")
+                                        + (item.username != "" ? ", " + item.username : "")
+                                        + (item.has-passkey ? ", Passkey" : "");
+                                    accessible-action-default => {
+                                        root.select-entry(item.uuid);
+                                        if (root.layout-compact) {
+                                            root.compact-show-detail = true;
+                                        }
+                                    }
+                                    row-keys := FocusScope {
+                                        key-pressed(event) => {
+                                            if (event.text == Key.Return || event.text == Key.Space) {
+                                                root.select-entry(item.uuid);
+                                                if (root.layout-compact) {
+                                                    root.compact-show-detail = true;
+                                                }
+                                                return accept;
+                                            }
+                                            reject
+                                        }
+                                    }
                                     row-ta := TouchArea {
                                         mouse-cursor: pointer;
                                         clicked => {
+                                            row-keys.focus();
                                             root.select-entry(item.uuid);
                                             if (root.layout-compact) {
                                                 root.compact-show-detail = true;
@@ -2836,6 +3086,7 @@ export component AppWindow inherits Window {
                                             icon: @image-url("icons/copy.svg");
                                             icon-size: 15px;
                                             colorize-icon: true;
+                                            accessible-label: @tr("Copy username");
                                             clicked => { root.copy-username(); }
                                         }
                                     }
@@ -2872,6 +3123,7 @@ export component AppWindow inherits Window {
                                             icon: @image-url("icons/copy.svg");
                                             icon-size: 15px;
                                             colorize-icon: true;
+                                            accessible-label: @tr("Copy password");
                                             clicked => { root.copy-password(); }
                                         }
                                         Button {
@@ -2879,6 +3131,7 @@ export component AppWindow inherits Window {
                                             icon: root.detail-password-revealed ? @image-url("icons/eye-off.svg") : @image-url("icons/eye.svg");
                                             icon-size: 15px;
                                             colorize-icon: true;
+                                            accessible-label: root.detail-password-revealed ? @tr("Hide password") : @tr("Reveal password");
                                             clicked => { root.toggle-password-reveal(); }
                                         }
                                     }
@@ -3104,6 +3357,25 @@ export component AppWindow inherits Window {
                 horizontal-stretch: 0;
                 border-radius: 6px;
                 background: sync-pill-ta.has-hover ? root.surface-hover : transparent;
+                border-color: sync-pill-keys.has-focus ? root.accent : transparent;
+                border-width: sync-pill-keys.has-focus ? 1.5px : 0px;
+                accessible-role: button;
+                accessible-label: @tr("Sync status: ") + root.sync-label;
+                accessible-enabled: root.sync-state != "syncing";
+                accessible-action-default => {
+                    if (root.sync-state != "syncing") {
+                        root.sync-now();
+                    }
+                }
+                sync-pill-keys := FocusScope {
+                    key-pressed(event) => {
+                        if ((event.text == Key.Return || event.text == Key.Space) && root.sync-state != "syncing") {
+                            root.sync-now();
+                            return accept;
+                        }
+                        reject
+                    }
+                }
                 sync-pill-ta := TouchArea {
                     mouse-cursor: root.sync-state == "syncing" ? default : pointer;
                     clicked => {
@@ -3149,6 +3421,7 @@ export component AppWindow inherits Window {
             }
 
             if root.sync-detail == "": Rectangle { horizontal-stretch: 1; background: transparent; }
+        }
         }
     }
 }

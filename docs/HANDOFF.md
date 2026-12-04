@@ -285,10 +285,12 @@ when its dependencies/code land:
 With Slint S0–S5 merged to `main` and Phase 4 (Browser Integration & Passkeys)
 implemented, the next milestones are:
 
-1. **Close remaining Slint lifecycle & cross-OS parity items** tracked in
-   [SLINT_PARITY.md](SLINT_PARITY.md) (idle-lock/quit waiting on admitted saves,
-   mutations, and clipboard clear; native tray/window and accessibility checks
-   per OS).
+1. **Remaining interactive platform release gates** tracked in
+   [SLINT_PARITY.md](SLINT_PARITY.md) & [HARDENING.md](HARDENING.md#verification-on-this-branch):
+   Slint keyboard shortcuts, focus traversal, `accessible-*` annotations, and
+   tray/window/idle-lock lifecycle barriers are implemented and tested in CI;
+   manual interactive macOS/Windows tray/window, OS screen-reader, native Windows
+   IPC ACL, and macOS pasteboard checks remain release-time gates.
 2. **[Phase 5 — Full Release Verification & v0.1.0 Launch](PLAN.md#phase-5--full-release-verification--v010-launch)**:
    follow the [pre-release security hardening plan](HARDENING.md) before tagging,
    run full `build.yml` packaging verification (macOS universal DMG + Homebrew

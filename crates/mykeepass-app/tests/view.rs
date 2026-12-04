@@ -5,7 +5,8 @@ use std::time::Duration;
 
 use mykeepass_app::{
     DialogWindows, FEEDBACK_AUTO_DISMISS_DURATION, apply_workspace_page, clear_workspace_secrets,
-    show_transient_feedback, tray_status_from_ui,
+    idle_lock_due, idle_lock_elapsed, reset_idle_activity, show_transient_feedback,
+    tray_status_from_ui,
 };
 use mykeepass_app_model::{ProjectionCache, ProjectionRequest};
 use mykeepass_core::{MasterCredentials, VaultService};
@@ -103,6 +104,29 @@ fn press(ui: &AppWindow, key: Key) {
         .dispatch_event(WindowEvent::KeyPressed { text: key.into() });
     ui.window()
         .dispatch_event(WindowEvent::KeyReleased { text: key.into() });
+}
+
+fn press_ctrl(ui: &AppWindow, ch: &str) {
+    ui.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Control.into(),
+    });
+    ui.window()
+        .dispatch_event(WindowEvent::KeyPressed { text: ch.into() });
+    ui.window()
+        .dispatch_event(WindowEvent::KeyReleased { text: ch.into() });
+    ui.window().dispatch_event(WindowEvent::KeyReleased {
+        text: Key::Control.into(),
+    });
+}
+
+fn type_text(ui: &AppWindow, text: &str) {
+    for ch in text.chars() {
+        let s: slint::SharedString = ch.to_string().into();
+        ui.window()
+            .dispatch_event(WindowEvent::KeyPressed { text: s.clone() });
+        ui.window()
+            .dispatch_event(WindowEvent::KeyReleased { text: s });
+    }
 }
 
 fn plain(value: &str) -> EntryValue {
@@ -625,6 +649,112 @@ fn software_layouts_about_and_s1_workspace() -> Result<(), Box<dyn std::error::E
         250,
         "Virtualized entry list must expose all matching rows continuously without Prev/Next paging"
     );
+
+    // 9. Keyboard shortcuts, keyboard-only traversal/activation, and idle-lock parity
+    {
+        ui.set_screen("workspace".into());
+        ui.set_editing_entry(false);
+        ui.set_sidebar_drawer_open(false);
+        ui.set_show_new_group_input(false);
+        ui.set_busy(false);
+        ui.set_mutating(false);
+        ui.set_search_query("".into());
+        let _ = render(&window, 1200, 760);
+
+        // Give focus inside the workspace FocusScope via Tab, then exercise shortcuts.
+        press(&ui, Key::Tab);
+        let _ = render(&window, 1200, 760);
+
+        let created = Rc::new(Cell::new(false));
+        let created_cb = Rc::clone(&created);
+        ui.on_start_new_entry(move || created_cb.set(true));
+        press_ctrl(&ui, "n");
+        assert!(created.get(), "Ctrl+N must trigger start-new-entry");
+
+        let settings_opened = Rc::new(Cell::new(false));
+        let settings_cb = Rc::clone(&settings_opened);
+        ui.on_open_settings(move || settings_cb.set(true));
+        press_ctrl(&ui, ",");
+        assert!(settings_opened.get(), "Ctrl+, must open settings");
+
+        // Escape dismisses editing, new-group input, and sidebar drawer in priority order.
+        let edit_cancelled = Rc::new(Cell::new(false));
+        let edit_cb = Rc::clone(&edit_cancelled);
+        ui.on_cancel_edit_entry(move || edit_cb.set(true));
+        ui.set_editing_entry(true);
+        press(&ui, Key::Escape);
+        assert!(
+            edit_cancelled.get(),
+            "Escape must cancel active entry editing"
+        );
+        ui.set_editing_entry(false);
+
+        let group_cancelled = Rc::new(Cell::new(false));
+        let group_cb = Rc::clone(&group_cancelled);
+        ui.on_cancel_new_group(move || group_cb.set(true));
+        ui.set_show_new_group_input(true);
+        press(&ui, Key::Escape);
+        assert!(group_cancelled.get(), "Escape must cancel new-group input");
+        ui.set_show_new_group_input(false);
+
+        ui.set_sidebar_drawer_open(true);
+        press(&ui, Key::Escape);
+        assert!(
+            !ui.get_sidebar_drawer_open(),
+            "Escape must close the collapsible sidebar drawer"
+        );
+
+        // Ctrl+F focuses the search LineEdit so subsequent typing updates search_query.
+        press_ctrl(&ui, "f");
+        let _ = render(&window, 1200, 760);
+        type_text(&ui, "acct");
+        assert_eq!(
+            ui.get_search_query().as_str(),
+            "acct",
+            "Ctrl+F must focus the search input for immediate keyboard filtering"
+        );
+
+        // Keyboard-only filter activation: Tab through focusable sidebar items and activate with Space.
+        let filter_selected = Rc::new(Cell::new(-1i32));
+        let filter_cb = Rc::clone(&filter_selected);
+        ui.on_select_filter(move |idx| filter_cb.set(idx));
+        let entry_selected = Rc::new(RefCell::new(String::new()));
+        let entry_cb = Rc::clone(&entry_selected);
+        ui.on_select_entry(move |uuid| *entry_cb.borrow_mut() = uuid.to_string());
+
+        // Traverse focusable controls in the workspace and verify keyboard focus + activation.
+        for _ in 0..30 {
+            press(&ui, Key::Tab);
+            press(&ui, Key::Space);
+            if filter_selected.get() >= 0 && !entry_selected.borrow().is_empty() {
+                break;
+            }
+        }
+        assert!(
+            filter_selected.get() >= 0,
+            "Tab + Space must activate a focusable sidebar filter row"
+        );
+        assert!(
+            !entry_selected.borrow().is_empty(),
+            "Tab + Space must activate a focusable entry list row"
+        );
+        let focus_shot = render(&window, 1200, 760);
+        capture("a11y-workspace-focus", &focus_shot)?;
+
+        // Ctrl+L locks the vault from anywhere in the workspace.
+        let locked = Rc::new(Cell::new(false));
+        let lock_cb = Rc::clone(&locked);
+        ui.on_lock_vault(move || lock_cb.set(true));
+        press_ctrl(&ui, "l");
+        assert!(locked.get(), "Ctrl+L must trigger vault lock");
+
+        // Idle lock boundary conditions.
+        assert!(!idle_lock_elapsed(0, Duration::from_secs(599)));
+        assert!(!idle_lock_elapsed(5, Duration::from_secs(299)));
+        assert!(idle_lock_elapsed(5, Duration::from_secs(300)));
+        reset_idle_activity();
+        assert!(!idle_lock_due(1));
+    }
 
     // Locking clears all secrets, responsive navigation flags, and models from the Slint view.
     ui.set_sidebar_drawer_open(true);
