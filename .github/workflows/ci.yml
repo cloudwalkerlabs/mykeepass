@@ -170,6 +170,36 @@ jobs:
           name: slint-windows-software-layouts
           path: ${{ runner.temp }}/slint-screenshots
 
+  android:
+    name: Android debug APK and instrumentation APK
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+          targets: aarch64-linux-android, x86_64-linux-android
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: ./.github/actions/android-toolchain
+      - name: Cross-compile the Slint Android shell
+        run: |
+          cargo ndk -p 26 -t arm64-v8a -t x86_64 -o mobile/android/app/src/main/jniLibs \
+            build -p mykeepass-android --locked
+      - name: Assemble APKs
+        working-directory: mobile/android
+        run: gradle --no-daemon assembleDebug assembleDebugAndroidTest
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: android-debug-apks
+          path: |
+            mobile/android/app/build/outputs/apk/debug/app-debug.apk
+            mobile/android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+          if-no-files-found: error
+
   # Every dependency's license must be one about.toml accepts: the packages
   # ship their notices, and a new license needs a decision first.
   licenses:
