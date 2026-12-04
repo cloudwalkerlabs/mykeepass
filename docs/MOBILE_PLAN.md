@@ -88,17 +88,25 @@ flowchart TB
      importing custom root CA PEM certificates — streaming bytes directly into
      zeroized buffers on workers without assuming raw filesystem paths.
 
-4. **Touch-First Slint View (`mykeepass-slint-mobile-view`)**:
-   - Generated-only crate (`unsafe_code = "deny"`, enforced by
-     `tools/check_slint_policy.py`), separate from desktop
-     `mykeepass-slint-view` so desktop layouts stay undisturbed.
-   - Single-pane navigation stack: Vault Chooser -> Unlock -> Virtualized Entry
-     List (with top search + group filter sheet) -> Entry Detail ->
-     Edit / Generator / Storage / Settings.
-   - Platform-neutral inset & lifecycle properties (`top-inset`, `bottom-inset`,
-     `keyboard-height`, `back-requested`) so both Android `WindowInsets` and
-     future iOS `safeAreaInsets` map cleanly without platform conditionals in
-     `.slint` files.
+4. **Shared Responsive Slint UI + Thin Shell Views (`mykeepass-slint-view` & `mykeepass-slint-mobile-view`)**:
+   - **Share core UI modules instead of duplicating pages:** Starting in M2,
+     extract reusable responsive `.slint` modules (brand theme tokens, SVG icons,
+     presentation structs like `VaultRow`/`EntryRow`/`GroupRow`, buttons/cards,
+     Vault Chooser, Unlock, Onboarding, Entry List, Entry Detail, Entry Editor,
+     Generator panel, Storage/Settings panel, and About panel) into a shared
+     Slint library directory imported by **both** `mykeepass-slint-view` and
+     `mykeepass-slint-mobile-view`.
+   - **Thin shell-specific wrappers only:**
+     - `mykeepass-slint-view` (desktop) wraps Settings, Generator, About, and
+       Browser Approval in native multi-window `Dialog`s, enables the Browser
+       Native Messaging tab, and uses the `fluent` style.
+     - `mykeepass-slint-mobile-view` (mobile, generated-only with
+       `unsafe_code = "deny"` enforced by `tools/check_slint_policy.py`) hosts
+       the same shared responsive pages inside a single `Window` with Slint's
+       built-in `Window.safe-area-insets` and `Window.virtual-keyboard-size`
+       (plus optional `top-inset`/`bottom-inset`/`keyboard-height`/`back-requested`
+       overrides), renders Settings/Generator/About as full-screen pages/sheets,
+       hides desktop-only Browser IPC, and enforces touch target sizes (≥44 px).
 
 ---
 
@@ -181,21 +189,32 @@ clearing.
 
 ---
 
-### M2 — Core Vault MVP UI (Onboarding, Unlock, Browse, Search, Copy)
-**Goal:** Complete read-only + onboarding + unlock flow in touch-first Slint.
+### M2 — Shared Responsive Slint UI & Core Vault MVP (Onboarding, Unlock, Browse, Search, Copy)
+**Goal:** Extract shared responsive `.slint` pages/components from desktop
+`app.slint` so desktop and mobile share the same core UI, and complete the
+read-only + onboarding + unlock flow on Android.
 
-1. **Vault Chooser & Onboarding:** Create/Open vault -> WebDAV or Device/Cloud
-   File (SAF) -> master password + optional keyfile -> returning offline unlock
-   and missing private-copy recovery.
-2. **Biometric Quick-Unlock:** Enrollment toggle, biometric unlock prompt on
+1. **Shared `.slint` Component & Page Extraction:** Split reusable tokens
+   (`docs/BRAND.md` light/dark palette), icons, presentation structs, and
+   responsive pages (Vault Chooser, Unlock, Onboarding, Entry List, Entry
+   Detail) out of `crates/mykeepass-slint-view/ui/app.slint` into shared `.slint`
+   modules imported by both `mykeepass-slint-view` (desktop) and
+   `mykeepass-slint-mobile-view` (mobile), keeping desktop tests/screenshots
+   green.
+2. **Vault Chooser & Onboarding:** Reuse the shared Create/Open vault & Unlock
+   pages with a platform-mode switch for WebDAV or Device/Cloud File (Android
+   SAF / future iOS Document Picker) -> master password + optional keyfile ->
+   returning offline unlock and missing private-copy recovery.
+3. **Biometric Quick-Unlock:** Enrollment toggle, biometric unlock prompt on
    returning unlock, graceful fallback to master password on cancel or biometric
    invalidation.
-3. **Workspace:** Virtualized Entry List (`ENTRY_PAGE_SIZE`, 120ms debounced
-   search, group filter bottom sheet, Recycle Bin indicator, passkey &
-   attachment badges), Entry Detail (tap-to-reveal password, one-tap copy with
-   expiry countdown banner, custom fields, tags, notes, URL launch, read-only
-   passkey metadata without exposing `KPEX_PASSKEY_PRIVATE_KEY_PEM`), and
-   light/dark theme + safe-area/keyboard handling.
+4. **Workspace:** Reuse the shared responsive single-pane Entry List
+   (`ENTRY_PAGE_SIZE`, 120ms debounced search, group filter drawer/sheet,
+   Recycle Bin indicator, passkey & attachment badges) and Entry Detail
+   (tap-to-reveal password, one-tap copy with expiry countdown banner, custom
+   fields, tags, notes, URL launch, read-only passkey metadata without exposing
+   `KPEX_PASSKEY_PRIVATE_KEY_PEM`), with `Window.safe-area-insets` /
+   `Window.virtual-keyboard-size` and light/dark theme handling.
 
 **Exit Gate:** Real KeePassXC 4.1 fixture vaults (with attachments, history,
 browser settings, passkeys) unlock, search, copy, lock, and reopen offline and
@@ -206,10 +225,12 @@ via WebDAV on Android emulator/device.
 ### M3 — Full Editing, Generator, Attachments & History
 **Goal:** Full vault authoring parity with desktop core features.
 
-1. Entry & Group CRUD (create, edit, rename, move, delete, custom fields plain &
-   protected, tags, recycle-bin restore/empty, dirty-draft protection, debounced
-   autosave via `VaultWorker`).
-2. Mobile Password & Passphrase Generator sheet (`mykeepass-core::generator`).
+1. Reuse the shared responsive Entry & Group Editor components (create, edit,
+   rename, move, delete, custom fields plain & protected, tags, recycle-bin
+   restore/empty, dirty-draft protection, debounced autosave via `VaultWorker`).
+2. Reuse the shared Password & Passphrase Generator panel
+   (`mykeepass-core::generator`) presented as an in-window sheet/page on mobile
+   (and as `GeneratorDialog` on desktop).
 3. Attachments (`<Binaries>` import/export/remove via `FilePickerPort` with
    zeroized worker buffers and cancellation on lock), Entry History viewer &
    restore, keyfile generation, and KDBX 3.1 -> 4.1 upgrade.
@@ -224,11 +245,13 @@ unknown XML, `CustomData`, `KeePassXC-Browser Settings`, `KPEX_PASSKEY_*`,
 **Goal:** Complete ADR 0009 storage UX, offline/conflict resilience, and
 device qualification.
 
-1. Per-vault Storage & Sync UI: **Saved on this device** vs **Synced to
-   storage**, last sync timestamp, pending/offline/error badges, **Sync now** /
-   **Retry**, WebDAV credential repair, SAF permission re-grant, storage
-   provider switching (merge or create-only before switching), and vault removal
-   warnings.
+1. Reuse the shared Storage & Sync and About panels (presented as in-window
+   pages on mobile and `SettingsDialog`/`AboutDialog` on desktop; desktop-only
+   Browser Native Messaging tab hidden on mobile): **Saved on this device** vs
+   **Synced to storage**, last sync timestamp, pending/offline/error badges,
+   **Sync now** / **Retry**, WebDAV credential repair, SAF permission re-grant,
+   storage provider switching (merge or create-only before switching), and vault
+   removal warnings.
 2. Foreground unlocked background sync (unlock check, debounced save, periodic
    poll while active, exponential backoff).
 3. Security & UX hardening: lock-during-unlock/sync/backgrounding tests,

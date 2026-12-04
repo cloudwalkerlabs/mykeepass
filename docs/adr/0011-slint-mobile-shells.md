@@ -44,12 +44,14 @@ Adopt **Slint** for the main mobile application UI, calling
 adapters and lifecycle hooks. Do not reintroduce a cross-language domain bridge
 or JSON-RPC service.
 
-Add a dedicated generated-only mobile view crate (`mykeepass-slint-mobile-view`)
-with touch-first layouts, safe-area inset properties, and bottom-sheet
-navigation, sharing brand tokens, SVG icons, and non-secret presentation structs
-with desktop where practical. Subject `mykeepass-slint-mobile-view` to the same
-strict generated-only `deny(unsafe_code)` policy and `tools/check_slint_policy.py`
-enforcement as `mykeepass-slint-view`.
+Add a dedicated generated-only mobile shell view crate (`mykeepass-slint-mobile-view`)
+subject to the same strict generated-only `deny(unsafe_code)` policy and
+`tools/check_slint_policy.py` enforcement as `mykeepass-slint-view`. Rather than
+duplicating pages across platforms, extract shared responsive `.slint` modules
+(brand tokens, SVG icons, presentation structs, and core vault/onboarding/editor/generator/settings
+pages) imported by **both** `mykeepass-slint-view` (desktop multi-window `Dialog`s +
+Browser IPC tab) and `mykeepass-slint-mobile-view` (single-window mobile navigation,
+`Window.safe-area-insets`, touch sizing, and platform-picker switches).
 
 ### 2. Android-first delivery via GitHub Releases; iOS-compatible boundaries
 
