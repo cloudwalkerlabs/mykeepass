@@ -247,6 +247,12 @@ Biometric enrollment seals the verified password of a password-only vault.
 Cancellation or an invalidated seal leaves password unlock available. The
 Android window keeps `FLAG_SECURE` throughout these flows.
 
+The isolated Pixel 7 run verified SAF and loopback WebDAV import of the
+full KeePassXC fixture, entry search, clipboard copy, lock, and WebDAV reopen
+after restart with the connection removed. Both imported private copies matched
+the original ciphertext. The secure APK also passed SAF, clipboard and screen
+privacy instrumentation. Hardware-backed biometric qualification remains open.
+
 **Exit Gate:** Real KeePassXC 4.1 fixture vaults (with attachments, history,
 browser settings, passkeys) unlock, search, copy, lock, and reopen offline and
 via WebDAV on Android emulator/device. See the
