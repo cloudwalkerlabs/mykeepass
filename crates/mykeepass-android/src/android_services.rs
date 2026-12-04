@@ -1,6 +1,7 @@
 //! Worker-side Android adapters. The Activity owns the native OS interactions.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use jni::errors::{Error, JniError, Result as JniResult};
 use jni::objects::{JByteArray, JObject, JString};
@@ -8,6 +9,7 @@ use jni::refs::Global;
 use jni::signature::MethodSignature;
 use jni::strings::JNIStr;
 use jni::{Env, JValue, JValueOwned, JavaVM, jni_sig, jni_str};
+use mykeepass_app_config::AppPaths;
 use mykeepass_app_model::ControllerConfig;
 use mykeepass_app_model::services::{ClipboardPort, FilePickerPort, PickedBytes, PickedDocument};
 use secrecy::{ExposeSecret, SecretString};
@@ -19,29 +21,44 @@ use zeroize::Zeroizing;
 pub(crate) struct AndroidServices {
     vm: JavaVM,
     activity: Global<JObject<'static>>,
+    authenticating: AtomicUsize,
 }
 
 impl AndroidServices {
     pub(crate) fn new(vm: JavaVM, activity: Global<JObject<'static>>) -> Self {
-        Self { vm, activity }
+        Self {
+            vm,
+            activity,
+            authenticating: AtomicUsize::new(0),
+        }
     }
 
-    pub(crate) fn secret_store(self: &Arc<Self>) -> Arc<dyn SecretStore> {
-        Arc::new(AndroidSecretStore {
-            services: Arc::clone(self),
-            sealed: false,
-        })
-    }
-
-    pub(crate) fn configure(self: &Arc<Self>, config: &mut ControllerConfig) {
+    pub(crate) fn controller_config(self: &Arc<Self>, paths: AppPaths) -> ControllerConfig {
+        let mut config = ControllerConfig::new(
+            paths,
+            Arc::new(AndroidSecretStore {
+                services: self.clone(),
+                sealed: false,
+            }),
+        );
         config.biometric_secrets = Some(Arc::new(AndroidSecretStore {
-            services: Arc::clone(self),
+            services: self.clone(),
             sealed: true,
         }));
         config.biometrics = Some(self.clone());
         config.clipboard = Some(self.clone());
         config.file_picker = Some(self.clone());
         config.document_storage = Some(Arc::new(AndroidSafFactory(self.clone())));
+        config
+    }
+
+    pub(crate) fn authenticating(&self) -> bool {
+        self.authenticating.load(Ordering::Acquire) != 0
+    }
+
+    fn begin_authentication(&self) -> Authentication<'_> {
+        self.authenticating.fetch_add(1, Ordering::AcqRel);
+        Authentication(&self.authenticating)
     }
 
     fn call<T>(
@@ -76,6 +93,14 @@ impl AndroidServices {
                 PlatformError::Backend(operation.into())
             }
         })
+    }
+}
+
+struct Authentication<'a>(&'a AtomicUsize);
+
+impl Drop for Authentication<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -131,6 +156,7 @@ struct AndroidSecretStore {
 
 impl SecretStore for AndroidSecretStore {
     fn get_secret(&self, key: &str) -> Result<Option<Zeroizing<Vec<u8>>>, PlatformError> {
+        let _authentication = self.sealed.then(|| self.services.begin_authentication());
         self.services
             .call("Android Keystore could not read the secret", |call| {
                 let key = call.env.new_string(key)?;
@@ -157,6 +183,7 @@ impl SecretStore for AndroidSecretStore {
     }
 
     fn set_secret(&self, key: &str, secret: &[u8]) -> Result<(), PlatformError> {
+        let _authentication = self.sealed.then(|| self.services.begin_authentication());
         self.services
             .call("Android Keystore could not save the secret", |call| {
                 let key = call.env.new_string(key)?;
@@ -198,6 +225,7 @@ impl BiometricGate for AndroidServices {
     }
 
     fn verify(&self, reason: &str) -> Result<(), PlatformError> {
+        let _authentication = self.begin_authentication();
         self.call("Biometric authentication unavailable", |call| {
             let reason = call.env.new_string(reason)?;
             call.invoke(

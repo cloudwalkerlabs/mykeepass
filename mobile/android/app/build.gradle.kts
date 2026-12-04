@@ -11,7 +11,8 @@ android {
         minSdk = 26
         targetSdk = 36
         versionCode = 1
-        versionName = "0.1.0-m0"
+        versionName = "0.1.0-m1"
+        testInstrumentationRunner = "dev.fanchao.mykeepass.AdapterInstrumentation"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")

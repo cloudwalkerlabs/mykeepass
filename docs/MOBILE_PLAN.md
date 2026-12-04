@@ -72,14 +72,15 @@ flowchart TB
    - Inject a `DocumentStorageFactory` trait into `mykeepass-app-model` that
      turns a `PlatformDocument` binding into an `Arc<dyn StorageProvider>`:
      - **Android (v1):** SAF `content://` URI with `takePersistableUriPermission`
-       and `ContentResolver` I/O, using SHA-256 content-digest revisions for
-       optimistic concurrency (`stat`/`download`/`upload_atomic`).
+       and `ContentResolver` reads, using SHA-256 content revisions for
+       `stat` and `download`. Generic SAF document URIs lack atomic conditional
+       replacement. Managed publication requires a backend with that guarantee.
      - **Future iOS:** Security-scoped bookmark resolved with
        `startAccessingSecurityScopedResource` + `NSFileCoordinator` (supporting
        iCloud Drive, Files.app, OneDrive, Google Drive).
-   - Both run through the exact same `mykeepass-sync::managed::ManagedSync`
-     pipeline (private encrypted working copy -> fetch -> lossless entry-level
-     merge -> rolling backup -> conditional publish).
+   - Both use the `mykeepass-sync::managed::ManagedSync` pipeline for the
+     private encrypted working copy, fetch, and merge. The publication step
+     requires a provider that can guarantee atomic conditional replacement.
 
 3. **Injected `FilePickerPort` trait**:
    - Add a platform-neutral async/callback `FilePickerPort` in
@@ -116,7 +117,7 @@ flowchart TB
 | --- | --- | --- | --- |
 | **Secret Storage** | `SecretStore` | Android Keystore (`AES/GCM/NoPadding` hardware-backed key) encrypting a private blob in `filesDir` (avoiding deprecated `EncryptedSharedPreferences`). | Keychain Services (`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`) in shared Keychain Access Group. |
 | **Biometric Quick-Unlock** | `BiometricGate` + sealed key | `BiometricPrompt` (`BIOMETRIC_STRONG`) authorizing a Keystore `Cipher` (`setUserAuthenticationRequired(true)`, `setInvalidatedByBiometricEnrollment(true)`). | Keychain item with `SecAccessControl` (`.biometryCurrentSet`) + `LAContext` Face ID / Touch ID. |
-| **Scoped Files** | `StorageProvider` via `DocumentStorageFactory` | SAF `ACTION_OPEN_DOCUMENT` / `ACTION_CREATE_DOCUMENT` + persistable URI permissions + `ContentResolver` + SHA-256 revision checks. | `UIDocumentPickerViewController` + security-scoped bookmarks + `NSFileCoordinator`. |
+| **Scoped Files** | `StorageProvider` via `DocumentStorageFactory` | SAF document picker, persisted URI grants, and SHA-256 revisions for scoped reads. Generic managed writes are disabled. | `UIDocumentPickerViewController` + security-scoped bookmarks + `NSFileCoordinator`. |
 | **Keyfile / Attachment / CA Pickers** | `FilePickerPort` | SAF open/create streams into zeroized worker buffers. | `UIDocumentPickerViewController` + export sheet. |
 | **Clipboard Auto-Clear** | `ClipboardPort` | `ClipboardManager` with `ClipDescription.EXTRA_IS_SENSITIVE = true` (API 33+) + ownership hash check + `clearPrimaryClip()` (API 28+). | `UIPasteboard.general.setItems(..., options: [.localOnly: true, .expirationDate: ...])`. |
 | **Screen Privacy & Lifecycle** | Shell lifecycle hooks | `FLAG_SECURE` on `Window` (blocks screenshots & recents thumbnails); `android:allowBackup="false"`; `onPause`/`onStop` flushes admitted saves and arms auto-lock. | Privacy overlay blur in `sceneWillResignActive`; `beginBackgroundTask` flush; `NSURLIsExcludedFromBackupKey`. |
@@ -171,21 +172,32 @@ checks pass.
 **Goal:** Implement and test all Android platform capabilities behind the
 injected traits.
 
-1. `AndroidSecretStore` (hardware-backed Android Keystore AES-GCM).
-2. `AndroidBiometricGate` (`BiometricPrompt` + `CryptoObject` key unsealing).
-3. `AndroidSafStorageProvider` (`StorageProvider` over SAF `content://` URI with
-   persistable permissions and SHA-256 revision checks).
-4. `AndroidClipboardPort` (`EXTRA_IS_SENSITIVE`, ownership-aware clear).
-5. `AndroidFilePickerPort` (SAF open/create for vaults, keyfiles, attachments,
-   custom CA PEM).
-6. `FLAG_SECURE`, `android:allowBackup="false"`, safe-area `WindowInsets` /
-   keyboard height forwarding, and `onPause`/`onStop`/`onResume` wiring to
-   `AppController` flush & auto-lock barriers.
+- [x] Hardware-backed Android Keystore AES-GCM for named secrets. Sealed
+  biometric credentials use per-vault keys and require strong system biometric
+  authentication for each encryption and decryption operation on Android 11+.
+- [x] Sensitive Android clipboard entries with ownership tokens and SHA-256
+  checks. Clipboard cleanup retries on return to the foreground when Android
+  previously withheld clipboard access.
+- [x] SAF pickers for vaults, keyfiles, attachments, and custom CA PEM files.
+  Vault reads use persisted grants and SHA-256 revisions over bounded streams.
+- [x] Slint's Android backend forwards system insets and IME geometry. The
+  Android shell retains `FLAG_SECURE` and disables Android backup. Backgrounding
+  clears the password field and requests the controller's flush-and-lock
+  barrier. A transient biometric prompt can pause the activity, while a stop
+  triggers the barrier and cancels the prompt.
+- [ ] Managed SAF write support and full provider conformance. Android's
+  generic `ContentResolver` API has no operation that atomically replaces a
+  document only if its revision still matches. The adapter returns
+  `SyncError::Capability` for uploads and preserves the private working copy.
+  Track a conditional-write backend or a revision of the product scope before
+  enabling managed SAF creation/sync in onboarding. [Android ContentResolver reference](https://developer.android.com/reference/android/content/ContentResolver)
 
-**Exit Gate:** Shared `mykeepass-sync` provider conformance tests pass against
-the SAF adapter and loopback WebDAV (`127.0.0.1:0`); unit/instrumented tests
-cover Keystore round-trips, biometric cancellation, and clipboard ownership
-clearing.
+**Exit gate pending.** Loopback WebDAV and local-file provider conformance
+remain covered by the workspace suite. Managed SAF write conformance needs
+a backend with atomic conditional writes. Android instrumentation covers
+Keystore round-trips, clipboard ownership, screen privacy, document picking
+and digests, and biometric cancellation on devices with a strong biometric
+enrolled. See the [Android verification instructions](../mobile/android/README.md).
 
 ---
 

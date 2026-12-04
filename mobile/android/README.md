@@ -23,3 +23,29 @@ cd mobile/android
 gradle assembleDebug
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
+
+## Verify the native adapters
+
+Use a fresh, isolated Android emulator or test device with English as the
+system language. Install both debug APKs on that device. The instrumentation
+uses synthetic data in the application's private sandbox and in a document
+it creates through the Android file picker.
+
+```sh
+gradle assembleDebug assembleDebugAndroidTest
+adb -s "$test_device" install -r app/build/outputs/apk/debug/app-debug.apk
+adb -s "$test_device" install -r app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+adb -s "$test_device" shell am instrument -w \
+  dev.fanchao.mykeepass.test/dev.fanchao.mykeepass.AdapterInstrumentation
+```
+
+For biometric cancellation verification, enroll a strong biometric on the
+isolated device and add `-e biometrics required` to the instrumentation command.
+The ordinary run reports a skip if a strong biometric is unavailable. Both
+Keystore modes require hardware-backed keys.
+
+Add `-e capture true` to write verification screenshots to the test app's
+private cache. Retrieve them outside the repository with
+`adb -s "$test_device" exec-out run-as dev.fanchao.mykeepass cat cache/<name>.png`.
+The privacy capture shows the secure app surface redacted. The document picker
+and biometric prompt are Android system surfaces.

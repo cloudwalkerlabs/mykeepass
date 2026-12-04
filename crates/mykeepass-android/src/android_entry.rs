@@ -1,13 +1,16 @@
 //! Audited Android entry point and borrowed Activity reference conversion.
 
+use std::cell::{Cell, OnceCell};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use jni::JavaVM;
 use jni::objects::JObject;
 use jni::refs::Global;
-use mykeepass_app_model::ControllerConfig;
+use mykeepass_app_model::{AppCommand, AppController};
 use mykeepass_slint_mobile_view::MobileAppWindow;
 use slint::ComponentHandle;
+use slint::android::android_activity::{MainEvent, PollEvent};
 
 use crate::android_services::AndroidServices;
 use crate::shell::{mobile_app_paths, wire_mobile_window};
@@ -24,7 +27,15 @@ pub extern "Rust" fn android_main(app: slint::android::AndroidApp) {
         tracing::error!("Failed to bind Android Activity services");
         return;
     };
-    if slint::android::init(app).is_err() {
+    let lifecycle = Rc::new(OnceCell::<Lifecycle>::new());
+    let events = lifecycle.clone();
+    if slint::android::init_with_event_listener(app, move |event| {
+        if let (Some(lifecycle), PollEvent::Main(event)) = (events.get(), event) {
+            lifecycle.handle(event);
+        }
+    })
+    .is_err()
+    {
         tracing::error!("Failed to initialize Slint Android backend");
         return;
     }
@@ -33,17 +44,60 @@ pub extern "Rust" fn android_main(app: slint::android::AndroidApp) {
         tracing::error!("Failed to construct MobileAppWindow");
         return;
     };
-
-    let mut config = ControllerConfig::new(mobile_app_paths(&data_dir), services.secret_store());
-    services.configure(&mut config);
-    let Ok(_controller) = wire_mobile_window(&window, config, "Slint Android · Skia Renderer")
+    let config = services.controller_config(mobile_app_paths(&data_dir));
+    let Ok(controller) = wire_mobile_window(&window, config, "Slint Android · Skia Renderer")
     else {
         tracing::error!("Failed to initialize AppController");
         return;
     };
+    let _ = lifecycle.set(Lifecycle {
+        services,
+        controller: Arc::downgrade(&controller),
+        window: window.as_weak(),
+        cleanup_on_focus: Cell::new(false),
+    });
 
     if window.run().is_err() {
         tracing::error!("Slint mobile event loop exited with error");
+    }
+}
+
+struct Lifecycle {
+    services: Arc<AndroidServices>,
+    controller: std::sync::Weak<AppController>,
+    window: slint::Weak<MobileAppWindow>,
+    cleanup_on_focus: Cell<bool>,
+}
+
+impl Lifecycle {
+    fn handle(&self, event: &MainEvent<'_>) {
+        let Some(controller) = self.controller.upgrade() else {
+            return;
+        };
+        match event {
+            MainEvent::Pause => {
+                if let Some(window) = self.window.upgrade() {
+                    window.set_password_input(slint::SharedString::default());
+                }
+                // A system biometric prompt may pause the Activity without stopping it.
+                if !self.services.authenticating() {
+                    self.background(&controller);
+                }
+            }
+            MainEvent::Stop => self.background(&controller),
+            MainEvent::GainedFocus if self.cleanup_on_focus.replace(false) => {
+                // Android can deny clipboard reads while the Activity lacks focus.
+                controller.submit(AppCommand::ClearClipboard);
+            }
+            _ => {}
+        }
+    }
+
+    fn background(&self, controller: &AppController) {
+        self.cleanup_on_focus.set(true);
+        // The controller invalidates in-flight results immediately, then saves and
+        // clears on workers. Neither Android's UI thread nor Slint waits for I/O.
+        controller.submit(AppCommand::LockVault);
     }
 }
 
