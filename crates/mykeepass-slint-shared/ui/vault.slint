@@ -1,0 +1,249 @@
+import { Button, LineEdit } from "std-widgets.slint";
+
+export struct VaultRow {
+    id: string,
+    name: string,
+    provider: string,
+    offline-present: bool,
+    pending: bool,
+}
+
+export struct GroupRow {
+    uuid: string,
+    name: string,
+    depth: int,
+    count: int,
+    is-recycle-bin: bool,
+    selected: bool,
+}
+
+export struct EntryRow {
+    uuid: string,
+    title: string,
+    username: string,
+    url: string,
+    has-passkey: bool,
+    attachment-count: int,
+    selected: bool,
+}
+
+export struct CustomFieldRow {
+    key: string,
+    value: string,
+    is-protected: bool,
+}
+
+export struct AttachmentRow {
+    name: string,
+    size-label: string,
+}
+
+export global Brand {
+    public pure function ink(dark: bool) -> color { return dark ? #EEEAE3 : #1F2430; }
+    public pure function muted(dark: bool) -> color { return dark ? #A3A8B4 : #5D6370; }
+    public pure function surface(dark: bool) -> color { return dark ? #1F2430 : #ffffff; }
+    public pure function surface-alt(dark: bool) -> color { return dark ? #1B1F28 : #FBF9F5; }
+    public pure function surface-hover(dark: bool) -> color { return dark ? #272C39 : #F6F1EA; }
+    public pure function line(dark: bool) -> color { return dark ? #343A48 : #E3DCD1; }
+    public pure function accent(dark: bool) -> color { return dark ? #A9BCE0 : #405A84; }
+    public pure function accent-soft(dark: bool) -> color { return dark ? #283247 : #E9EDF4; }
+    public pure function background(dark: bool) -> color { return dark ? #16181E : #F5F1EA; }
+}
+
+export component MasterPasswordFields inherits VerticalLayout {
+    in property <bool> dark;
+    in property <bool> busy;
+    in property <bool> focus-on-enable;
+    in property <length> action-height: 0px;
+    in-out property <string> password;
+    in-out property <bool> show-password;
+    callback accepted();
+
+    spacing: 6px;
+    Text {
+        text: @tr("Master password");
+        color: Brand.ink(root.dark);
+        font-weight: 600;
+    }
+    HorizontalLayout {
+        spacing: 6px;
+        LineEdit {
+            horizontal-stretch: 1;
+            min-height: root.action-height;
+            text <=> root.password;
+            input-type: root.show-password ? InputType.text : InputType.password;
+            placeholder-text: @tr("Enter master password");
+            accessible-label: @tr("Master password");
+            enabled: !root.busy;
+            init => { if (self.enabled && root.focus-on-enable) { self.focus(); } }
+            changed enabled => { if (self.enabled && root.focus-on-enable) { self.focus(); } }
+            accepted => { root.accepted(); }
+        }
+        Button {
+            min-height: root.action-height;
+            icon: root.show-password ? @image-url("icons/eye-off.svg") : @image-url("icons/eye.svg");
+            icon-size: 15px;
+            colorize-icon: true;
+            accessible-label: root.show-password ? @tr("Hide password") : @tr("Show password");
+            enabled: !root.busy;
+            clicked => { root.show-password = !root.show-password; }
+        }
+    }
+}
+
+export component EntryListRow inherits Rectangle {
+    in property <EntryRow> item;
+    in property <bool> dark;
+    callback selected(string);
+    height: 60px;
+    background: transparent;
+    Rectangle {
+        x: 0px;
+        y: 2px;
+        width: parent.width - 6px;
+        height: parent.height - 4px;
+        background: root.item.selected ? Brand.accent-soft(root.dark)
+            : row-ta.has-hover ? Brand.surface-hover(root.dark) : transparent;
+        border-color: row-keys.has-focus ? Brand.accent(false) : transparent;
+        border-width: row-keys.has-focus ? 1.5px : 0px;
+        border-radius: 8px;
+        accessible-role: list-item;
+        accessible-label: (root.item.title != "" ? root.item.title : "(Untitled)")
+            + (root.item.username != "" ? ", " + root.item.username : "")
+            + (root.item.has-passkey ? ", Passkey" : "");
+        accessible-action-default => {
+            root.selected(root.item.uuid);
+        }
+        row-keys := FocusScope {
+            key-pressed(event) => {
+                if (event.text == Key.Return || event.text == Key.Space) {
+                    root.selected(root.item.uuid);
+                    return accept;
+                }
+                reject
+            }
+        }
+        row-ta := TouchArea {
+            mouse-cursor: pointer;
+            clicked => {
+                row-keys.focus();
+                root.selected(root.item.uuid);
+            }
+        }
+        HorizontalLayout {
+            padding-left: 10px;
+            padding-right: 10px;
+            spacing: 10px;
+
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 32px; height: 32px;
+                    border-radius: 8px;
+                    background: root.item.selected
+                        ? (root.dark ? #34425E : #DCE3EE)
+                        : (root.dark ? #2B303C : #EFEAE2);
+                    Image {
+                        source: root.item.has-passkey ? @image-url("icons/shield.svg") : @image-url("icons/key.svg");
+                        width: 15px; height: 15px;
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        colorize: root.item.has-passkey || root.item.selected
+                            ? (root.dark ? #A9BCE0 : Brand.accent(false))
+                            : Brand.muted(root.dark);
+                    }
+                }
+            }
+
+            VerticalLayout {
+                horizontal-stretch: 1;
+                spacing: 2px;
+                alignment: center;
+                HorizontalLayout {
+                    spacing: 6px;
+                    Text {
+                        text: root.item.title != "" ? root.item.title : "(Untitled)";
+                        color: Brand.ink(root.dark); font-weight: 600; font-size: 14px;
+                        horizontal-stretch: 1;
+                        overflow: elide;
+                        vertical-alignment: center;
+                    }
+                    if root.item.has-passkey: VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            height: 18px;
+                            border-radius: 5px;
+                            background: root.dark ? #2E3A52 : #DCE3EE;
+                            HorizontalLayout {
+                                padding-left: 6px; padding-right: 6px;
+                                Text {
+                                    text: "Passkey";
+                                    color: root.dark ? #A9BCE0 : Brand.accent(false);
+                                    font-size: 10px; font-weight: 700;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+                    if root.item.attachment-count > 0: HorizontalLayout {
+                        spacing: 3px;
+                        VerticalLayout {
+                            alignment: center;
+                            Image {
+                                source: @image-url("icons/paperclip.svg");
+                                width: 11px; height: 11px;
+                                colorize: Brand.muted(root.dark);
+                            }
+                        }
+                        Text {
+                            text: root.item.attachment-count;
+                            color: Brand.muted(root.dark); font-size: 11px;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+                Text {
+                    text: root.item.username != "" ? root.item.username : root.item.url;
+                    color: Brand.muted(root.dark); font-size: 12px;
+                    overflow: elide;
+                }
+            }
+        }
+    }
+}
+
+export component EntryPasswordActions inherits HorizontalLayout {
+    in property <bool> dark;
+    in property <bool> revealed;
+    in property <string> password;
+    in property <length> action-height: 0px;
+    callback copy();
+    callback toggle();
+    spacing: 6px;
+    Text {
+        text: root.revealed ? root.password : "••••••••••••";
+        color: Brand.ink(root.dark);
+        font-size: 14px;
+        vertical-alignment: center;
+        horizontal-stretch: 1;
+        wrap: word-wrap;
+    }
+    Button {
+        min-height: root.action-height;
+        text: @tr("Copy");
+        icon: @image-url("icons/copy.svg");
+        icon-size: 15px;
+        colorize-icon: true;
+        accessible-label: @tr("Copy password");
+        clicked => { root.copy(); }
+    }
+    Button {
+        min-height: root.action-height;
+        text: root.revealed ? @tr("Hide") : @tr("Reveal");
+        icon: root.revealed ? @image-url("icons/eye-off.svg") : @image-url("icons/eye.svg");
+        icon-size: 15px;
+        colorize-icon: true;
+        accessible-label: root.revealed ? @tr("Hide password") : @tr("Reveal password");
+        clicked => { root.toggle(); }
+    }
+}
