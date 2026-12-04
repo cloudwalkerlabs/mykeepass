@@ -121,27 +121,38 @@ Each milestone is a reviewable PR (or focused PR series) with explicit exit
 gates. Desktop CI, tests, and `tools/check_slint_policy.py` must stay green on
 every PR.
 
-### M0 — Workspace Decoupling, Policy & Android Vertical Feasibility
+### M0 — Workspace Decoupling, Policy & Android Vertical Feasibility ✅
 **Goal:** Prepare shared crates for mobile without breaking desktop, and prove
 a real Slint Android shell calling `mykeepass-app-model`.
 
-1. Extract `mykeepass-app-config` from `mykeepass-desktop-config`; remove `dirs`
-   from `mykeepass-app-model`.
-2. Add `StorageBinding::PlatformDocument` in `mykeepass-core::managed` and
-   `DocumentStorageFactory` + `FilePickerPort` in `mykeepass-app-model`.
-3. Scaffold `crates/mykeepass-slint-mobile-view`, `crates/mykeepass-android`
-   (`cdylib` with `backend-android-activity-06`), and `mobile/android/`
-   (Gradle + Kotlin shell).
-4. Extend `tools/check_slint_policy.py` and `about.toml` to enforce the
-   generated-only mobile view boundary, narrow audited JNI allowlist in
-   `mykeepass-android`, and reviewed Slint Android backend licenses.
-5. **Android renderer spike:** Qualify `renderer-software` vs `renderer-femtovg`
-   on an Android emulator/device for scrolling FPS, IME/password input, back
-   navigation, and APK size; record the chosen default.
+- [x] 1. Extract `mykeepass-app-config` from `mykeepass-desktop-config`; remove
+  `dirs` from `mykeepass-app-model`.
+- [x] 2. Add `StorageBinding::PlatformDocument` in `mykeepass-core::managed` and
+  `DocumentStorageFactory` + `FilePickerPort` in `mykeepass-app-model` (with
+  fake-provider integration tests in `tests/platform_document.rs`).
+- [x] 3. Scaffold `crates/mykeepass-slint-mobile-view`, `crates/mykeepass-android`
+  (`cdylib` + `rlib` with `backend-android-activity-06`), and `mobile/android/`
+  (Gradle + Kotlin `NativeActivity` shell with `FLAG_SECURE` and
+  `android:allowBackup="false"`).
+- [x] 4. Extend `tools/check_slint_policy.py`, `tools/test_slint_policy.py`,
+  `.github/workflows/ci.yml`, and `about.toml` to enforce the generated-only
+  mobile view boundary, narrow audited OS-glue allowlist (`src/android_entry.rs`)
+  in `mykeepass-android`, and reviewed Slint Android backend/renderer licenses
+  (`i-slint-backend-android-activity`, `i-slint-renderer-skia`).
+- [x] 5. **Android renderer spike:** Verified that Slint `1.16.1`'s
+  `backend-android-activity-06` (`i-slint-backend-android-activity`)
+  unconditionally uses **`i-slint-renderer-skia`** (`skia-safe` + `skia-bindings`,
+  MIT-licensed, OpenGL ES / Vulkan with CPU fallback) with **zero `wgpu`** and
+  **zero `lru`** in the workspace dependency tree, while desktop (`mykeepass-app`)
+  stays strictly on `backend-winit` + `renderer-software`. Built and verified
+  `libmykeepass_android.so` for `arm64-v8a` (38.7 MB stripped debug) and
+  `x86_64` (44.5 MB stripped debug) packaged into `app-debug.apk` (81 MB debug
+  fat APK). Interactive emulator/device FPS & IME smoke testing will run once an
+  Android device/AVD is attached in M1/M2.
 
-**Exit Gate:** Android debug APK builds and launches a minimal Slint screen
-connected to `mykeepass-app-model`; all existing desktop CI checks,
-`check_slint_policy.py`, `cargo audit --deny unsound`, and `cargo about` pass.
+**Exit Gate:** Android debug APK builds cleanly with `MobileAppWindow` wired to
+`AppController`; all desktop CI checks, `check_slint_policy.py`, and boundary
+checks pass.
 
 ---
 

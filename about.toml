@@ -32,6 +32,8 @@ targets = [
     "aarch64-apple-darwin",
     "x86_64-apple-darwin",
     "x86_64-pc-windows-msvc",
+    "aarch64-linux-android",
+    "x86_64-linux-android",
 ]
 
 # MyKeePass's own workspace crates (publish = false) aren't third-party code.
@@ -123,5 +125,23 @@ accepted = ["LicenseRef-Slint-Royalty-free-2.0"]
 [i-slint-compiler.clarify]
 license = "LicenseRef-Slint-Royalty-free-2.0"
 [[i-slint-compiler.clarify.files]]
+path = "LICENSES/LicenseRef-Slint-Royalty-free-2.0.md"
+checksum = "5167f5056e850419106ab6265efbdca7cba4d99c849d1445ca0bbf6a1e2315fe"
+
+[i-slint-backend-android-activity]
+accepted = ["LicenseRef-Slint-Royalty-free-2.0"]
+
+[i-slint-backend-android-activity.clarify]
+license = "LicenseRef-Slint-Royalty-free-2.0"
+[[i-slint-backend-android-activity.clarify.files]]
+path = "LICENSES/LicenseRef-Slint-Royalty-free-2.0.md"
+checksum = "5167f5056e850419106ab6265efbdca7cba4d99c849d1445ca0bbf6a1e2315fe"
+
+[i-slint-renderer-skia]
+accepted = ["LicenseRef-Slint-Royalty-free-2.0"]
+
+[i-slint-renderer-skia.clarify]
+license = "LicenseRef-Slint-Royalty-free-2.0"
+[[i-slint-renderer-skia.clarify.files]]
 path = "LICENSES/LicenseRef-Slint-Royalty-free-2.0.md"
 checksum = "5167f5056e850419106ab6265efbdca7cba4d99c849d1445ca0bbf6a1e2315fe"

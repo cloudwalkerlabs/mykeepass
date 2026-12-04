@@ -88,9 +88,11 @@ enforcement as `mykeepass-slint-view`.
 
 ### 4. Licensing and renderer guardrails
 
-- Qualify Slint's Android renderer (`renderer-software` vs `renderer-femtovg`) in
-  M0 for scrolling responsiveness, IME input, APK size, and dependency graph
-  before committing to a production default. Retain the workspace-wide no-`wgpu`
+- **M0 renderer qualification result:** Slint `1.16.1`'s
+  `backend-android-activity-06` (`i-slint-backend-android-activity`)
+  unconditionally uses `i-slint-renderer-skia` (`skia-safe` + `skia-bindings`,
+  MIT-licensed) on Android, while desktop (`mykeepass-app`) remains strictly on
+  `backend-winit` + `renderer-software`. Retain the workspace-wide no-`wgpu`
   and no-`lru` guardrails.
 - Update `about.toml`, `about.hbs`, and `tools/check_slint_policy.py` for any
   reviewed Slint mobile backend crates under `LicenseRef-Slint-Royalty-free-2.0`,

@@ -27,7 +27,7 @@ mykeepass-passkey.workspace = true
 mykeepass-platform-desktop = { path = "../mykeepass-platform-desktop" }
 mykeepass-slint-view = { path = "../mykeepass-slint-view" }
 secrecy.workspace = true
-slint.workspace = true
+slint = { workspace = true, features = ["backend-winit", "renderer-software", "accessibility"] }
 tokio = { workspace = true, features = ["rt", "sync"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
