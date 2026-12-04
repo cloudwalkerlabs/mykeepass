@@ -2,7 +2,7 @@
 
 Detailed phased roadmap for `cloudwalkerlabs/mykeepass`. See
 [`docs/ARCHITECTURE.md`](ARCHITECTURE.md) for module designs and
-[`docs/HANDOFF.md`](HANDOFF.md) for current progress and the "done means"
+[`AGENTS.md`](../AGENTS.md#done-means-checklist) for the "done means"
 checklist.
 
 ## Immediate priority — Slint desktop replacement

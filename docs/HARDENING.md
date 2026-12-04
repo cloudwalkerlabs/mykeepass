@@ -62,7 +62,7 @@ The original client verified certificates by default and also permitted HTTP, an
 
 ## Release decision
 
-Land the three P0 items as separate changes with targeted tests and review. Record the P1 findings, residual risks, and Linux, macOS, and Windows qualification results before tagging. Run the full handoff checklist, including the workspace test suite under an isolated display and D-Bus session. Use fresh app data, synthetic vaults and credentials, test-only Native Messaging manifest directories, and ephemeral loopback services in automated verification. Preserve pure-Rust Portable Core boundaries, the generated-only Slint exception, lossless KDBX 4 handling, and the UI worker model throughout. [Handoff checklist](HANDOFF.md#done-means-checklist)
+Land the three P0 items as separate changes with targeted tests and review. Record the P1 findings, residual risks, and Linux, macOS, and Windows qualification results before tagging. Run the full verification checklist, including the workspace test suite under an isolated display and D-Bus session. Use fresh app data, synthetic vaults and credentials, test-only Native Messaging manifest directories, and ephemeral loopback services in automated verification. Preserve pure-Rust Portable Core boundaries, the generated-only Slint exception, lossless KDBX 4 handling, and the UI worker model throughout. [Verification checklist](../AGENTS.md#done-means-checklist)
 
 ## Verification on this branch
 
