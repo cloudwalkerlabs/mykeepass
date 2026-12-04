@@ -80,7 +80,9 @@ impl AndroidServices {
         f: impl FnOnce(&mut ActivityCall<'_, '_>) -> JniResult<T>,
     ) -> Result<T, PlatformError> {
         let mut cancelled = false;
-        let result = self.vm.with_local_frame(32, |env| {
+        // Controller workers are native Rust threads. Attach for the call and let
+        // JNI release the local references and detach on return when necessary.
+        let result = self.vm.attach_current_thread_for_scope(|env| {
             let result = f(&mut ActivityCall {
                 env,
                 activity: &self.activity,
