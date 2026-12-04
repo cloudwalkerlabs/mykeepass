@@ -109,7 +109,8 @@ flowchart TB
        built-in `Window.safe-area-insets` and `Window.virtual-keyboard-size`
        (plus optional `top-inset`/`bottom-inset`/`keyboard-height`/`back-requested`
        overrides), renders Settings/Generator/About as full-screen pages/sheets,
-       hides desktop-only Browser IPC, and enforces touch target sizes (≥44 px).
+       hides desktop-only Browser IPC, uses the same `fluent` widget style, and
+       enforces touch target sizes (≥44 px).
 
 ---
 
@@ -231,9 +232,33 @@ read-only + onboarding + unlock flow on Android.
    `KPEX_PASSKEY_PRIVATE_KEY_PEM`), with `Window.safe-area-insets` /
    `Window.virtual-keyboard-size` and light/dark theme handling.
 
+Both shells use the vault chooser actions and registry, unlock heading,
+credential forms, entry results, and credential detail from
+`crates/mykeepass-slint-shared/ui`. The shared slate buttons have a compact
+face and a 44 px touch target on Android. It binds SAF documents and zeroized keyfile
+bytes to the same controller used for desktop vault operations. Returning
+unlock uses the encrypted private copy. Recovery downloads and validates a
+replacement before registering it. A validated import or recovery records the
+downloaded ciphertext digest and provider revision as its synchronization
+baseline.
+
+The workspace presents one pane at a time and debounces search for 120 ms.
+The controller projects up to 200 entries per page and filters protected
+passkey material from the view. Passwords enter the view only on reveal.
+Biometric enrollment seals the verified password of a password-only vault.
+Cancellation or an invalidated seal leaves password unlock available. The
+Android window keeps `FLAG_SECURE` throughout these flows.
+
+The isolated Pixel 7 run verified SAF and loopback WebDAV import of the
+full KeePassXC fixture, entry search, clipboard copy, lock, and WebDAV reopen
+after restart with the connection removed. Both imported private copies matched
+the original ciphertext. The secure APK also passed SAF, clipboard and screen
+privacy instrumentation. Hardware-backed biometric qualification remains open.
+
 **Exit Gate:** Real KeePassXC 4.1 fixture vaults (with attachments, history,
 browser settings, passkeys) unlock, search, copy, lock, and reopen offline and
-via WebDAV on Android emulator/device.
+via WebDAV on Android emulator/device. See the
+[Android verification instructions](../mobile/android/README.md).
 
 ---
 

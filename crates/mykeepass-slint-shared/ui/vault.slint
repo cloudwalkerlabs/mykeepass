@@ -1,0 +1,761 @@
+import { LineEdit, ListView } from "std-widgets.slint";
+
+export struct VaultRow {
+    id: string,
+    name: string,
+    provider: string,
+    offline-present: bool,
+    pending: bool,
+}
+
+export struct GroupRow {
+    uuid: string,
+    name: string,
+    depth: int,
+    count: int,
+    is-recycle-bin: bool,
+    selected: bool,
+}
+
+export struct EntryRow {
+    uuid: string,
+    title: string,
+    username: string,
+    url: string,
+    has-passkey: bool,
+    attachment-count: int,
+    selected: bool,
+}
+
+export struct CustomFieldRow {
+    key: string,
+    value: string,
+    is-protected: bool,
+}
+
+export struct AttachmentRow {
+    name: string,
+    size-label: string,
+}
+
+export global Brand {
+    public pure function warning(dark: bool) -> color { return dark ? #f2c97d : #7a4f01; }
+    public pure function ink(dark: bool) -> color { return dark ? #EEEAE3 : #1F2430; }
+    public pure function muted(dark: bool) -> color { return dark ? #A3A8B4 : #5D6370; }
+    public pure function surface(dark: bool) -> color { return dark ? #1F2430 : #ffffff; }
+    public pure function surface-alt(dark: bool) -> color { return dark ? #1B1F28 : #FBF9F5; }
+    public pure function surface-hover(dark: bool) -> color { return dark ? #272C39 : #F6F1EA; }
+    public pure function line(dark: bool) -> color { return dark ? #343A48 : #E3DCD1; }
+    public pure function accent(dark: bool) -> color { return dark ? #A9BCE0 : #405A84; }
+    public pure function accent-soft(dark: bool) -> color { return dark ? #283247 : #E9EDF4; }
+    public pure function background(dark: bool) -> color { return dark ? #16181E : #F5F1EA; }
+}
+
+// Use the same face on either shell. Touch layouts add a hit area around it.
+export component VaultButton inherits Rectangle {
+    in property <bool> dark;
+    in property <string> text;
+    in property <image> icon;
+    in property <length> icon-size: 16px;
+    in property <bool> enabled: true;
+    in property <bool> primary;
+    in property <length> touch-target;
+    callback clicked();
+
+    min-width: max(root.touch-target, content.min-width);
+    min-height: max(root.touch-target, face.height);
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if (root.enabled) { root.clicked(); } }
+    forward-focus: keys;
+
+    keys := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == Key.Space) {
+                if (!event.repeat) { root.clicked(); }
+                return accept;
+            }
+            reject
+        }
+    }
+
+    face := Rectangle {
+        width: 100%;
+        height: max(32px, content.min-height);
+        y: (root.height - self.height) / 2;
+        border-radius: 6px;
+        border-width: keys.has-focus ? 2px : 1px;
+        border-color: keys.has-focus ? (root.primary ? self.foreground : Brand.accent(root.dark))
+            : root.primary && root.enabled ? transparent : Brand.line(root.dark);
+        background: root.primary && root.enabled ? Brand.accent(root.dark)
+            : touch.has-hover && root.enabled ? Brand.surface-hover(root.dark) : Brand.surface(root.dark);
+        opacity: !root.enabled ? 0.55 : touch.pressed ? 0.8 : 1;
+        property <color> foreground: root.primary && root.enabled
+            ? (root.dark ? #1F2430 : #ffffff) : Brand.ink(root.dark);
+
+        content := HorizontalLayout {
+            alignment: center;
+            padding-left: root.text == "" ? 8px : 12px;
+            padding-right: root.text == "" ? 8px : 12px;
+            spacing: 6px;
+            if root.icon.width > 0: VerticalLayout {
+                alignment: center;
+                Image {
+                    source: root.icon;
+                    width: root.icon-size;
+                    height: root.icon-size;
+                    colorize: face.foreground;
+                }
+            }
+            if root.text != "": Text {
+                text: root.text;
+                color: face.foreground;
+                font-size: 13px;
+                font-weight: 600;
+                vertical-alignment: center;
+            }
+        }
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { keys.focus(); root.clicked(); }
+    }
+}
+
+export component MasterPasswordFields inherits VerticalLayout {
+    in property <bool> dark;
+    in property <bool> busy;
+    in property <bool> focus-on-enable;
+    in property <bool> native-reveal;
+    in property <length> action-height: 0px;
+    in-out property <string> password;
+    in-out property <bool> show-password;
+    callback accepted();
+
+    spacing: 6px;
+    Text {
+        text: @tr("Master password");
+        color: Brand.ink(root.dark);
+        font-weight: 600;
+    }
+    HorizontalLayout {
+        spacing: 6px;
+        LineEdit {
+            horizontal-stretch: 1;
+            min-height: root.action-height;
+            text <=> root.password;
+            input-type: root.show-password && !root.native-reveal ? InputType.text : InputType.password;
+            placeholder-text: @tr("Enter master password");
+            accessible-label: @tr("Master password");
+            enabled: !root.busy;
+            init => { if (self.enabled && root.focus-on-enable) { self.focus(); } }
+            changed enabled => { if (self.enabled && root.focus-on-enable) { self.focus(); } }
+            accepted => { root.accepted(); }
+        }
+        if !root.native-reveal: VaultButton {
+            dark: root.dark;
+            touch-target: root.action-height;
+            icon: root.show-password ? @image-url("icons/eye-off.svg") : @image-url("icons/eye.svg");
+            icon-size: 15px;
+            accessible-label: root.show-password ? @tr("Hide password") : @tr("Show password");
+            enabled: !root.busy;
+            clicked => { root.show-password = !root.show-password; }
+        }
+    }
+}
+
+export component EntryListRow inherits Rectangle {
+    in property <EntryRow> item;
+    in property <bool> dark;
+    callback selected(string);
+    height: 60px;
+    background: transparent;
+    Rectangle {
+        x: 0px;
+        y: 2px;
+        width: parent.width - 6px;
+        height: parent.height - 4px;
+        background: root.item.selected ? Brand.accent-soft(root.dark)
+            : row-ta.has-hover ? Brand.surface-hover(root.dark) : transparent;
+        border-color: row-keys.has-focus ? Brand.accent(false) : transparent;
+        border-width: row-keys.has-focus ? 1.5px : 0px;
+        border-radius: 8px;
+        accessible-role: list-item;
+        accessible-label: (root.item.title != "" ? root.item.title : "(Untitled)")
+            + (root.item.username != "" ? ", " + root.item.username : "")
+            + (root.item.has-passkey ? ", Passkey" : "");
+        accessible-action-default => {
+            root.selected(root.item.uuid);
+        }
+        row-keys := FocusScope {
+            key-pressed(event) => {
+                if (event.text == Key.Return || event.text == Key.Space) {
+                    root.selected(root.item.uuid);
+                    return accept;
+                }
+                reject
+            }
+        }
+        row-ta := TouchArea {
+            mouse-cursor: pointer;
+            clicked => {
+                row-keys.focus();
+                root.selected(root.item.uuid);
+            }
+        }
+        HorizontalLayout {
+            padding-left: 10px;
+            padding-right: 10px;
+            spacing: 10px;
+
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 32px; height: 32px;
+                    border-radius: 8px;
+                    background: root.item.selected
+                        ? (root.dark ? #34425E : #DCE3EE)
+                        : (root.dark ? #2B303C : #EFEAE2);
+                    Image {
+                        source: root.item.has-passkey ? @image-url("icons/shield.svg") : @image-url("icons/key.svg");
+                        width: 15px; height: 15px;
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        colorize: root.item.has-passkey || root.item.selected
+                            ? (root.dark ? #A9BCE0 : Brand.accent(false))
+                            : Brand.muted(root.dark);
+                    }
+                }
+            }
+
+            VerticalLayout {
+                horizontal-stretch: 1;
+                spacing: 2px;
+                alignment: center;
+                HorizontalLayout {
+                    spacing: 6px;
+                    Text {
+                        text: root.item.title != "" ? root.item.title : "(Untitled)";
+                        color: Brand.ink(root.dark); font-weight: 600; font-size: 14px;
+                        horizontal-stretch: 1;
+                        overflow: elide;
+                        vertical-alignment: center;
+                    }
+                    if root.item.has-passkey: VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            height: 18px;
+                            border-radius: 5px;
+                            background: root.dark ? #2E3A52 : #DCE3EE;
+                            HorizontalLayout {
+                                padding-left: 6px; padding-right: 6px;
+                                Text {
+                                    text: "Passkey";
+                                    color: root.dark ? #A9BCE0 : Brand.accent(false);
+                                    font-size: 10px; font-weight: 700;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+                    if root.item.attachment-count > 0: HorizontalLayout {
+                        spacing: 3px;
+                        VerticalLayout {
+                            alignment: center;
+                            Image {
+                                source: @image-url("icons/paperclip.svg");
+                                width: 11px; height: 11px;
+                                colorize: Brand.muted(root.dark);
+                            }
+                        }
+                        Text {
+                            text: root.item.attachment-count;
+                            color: Brand.muted(root.dark); font-size: 11px;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+                Text {
+                    text: root.item.username != "" ? root.item.username : root.item.url;
+                    color: Brand.muted(root.dark); font-size: 12px;
+                    overflow: elide;
+                }
+            }
+        }
+    }
+}
+
+export component EntryPasswordActions inherits HorizontalLayout {
+    in property <bool> dark;
+    in property <bool> revealed;
+    in property <string> password;
+    in property <length> action-height: 0px;
+    callback copy();
+    callback toggle();
+    spacing: 6px;
+    Text {
+        text: root.revealed ? root.password : "••••••••••••";
+        color: Brand.ink(root.dark);
+        font-size: 14px;
+        vertical-alignment: center;
+        horizontal-stretch: 1;
+        wrap: word-wrap;
+    }
+    VaultButton {
+        dark: root.dark;
+        touch-target: root.action-height;
+        text: @tr("Copy");
+        icon: @image-url("icons/copy.svg");
+        icon-size: 15px;
+        accessible-label: @tr("Copy password");
+        clicked => { root.copy(); }
+    }
+    VaultButton {
+        dark: root.dark;
+        touch-target: root.action-height;
+        text: root.revealed ? @tr("Hide") : @tr("Reveal");
+        icon: root.revealed ? @image-url("icons/eye-off.svg") : @image-url("icons/eye.svg");
+        icon-size: 15px;
+        accessible-label: root.revealed ? @tr("Hide password") : @tr("Reveal password");
+        clicked => { root.toggle(); }
+    }
+}
+
+export component VaultListRow inherits Rectangle {
+    in property <VaultRow> item;
+    in property <bool> dark;
+    in property <bool> compact;
+    callback selected(string);
+
+    background: touch.pressed || touch.has-hover ? Brand.surface-hover(root.dark) : Brand.surface(root.dark);
+    border-radius: 10px;
+    border-width: keys.has-focus ? 1.5px : 1px;
+    border-color: keys.has-focus ? Brand.accent(false) : Brand.line(root.dark);
+    accessible-role: list-item;
+    accessible-label: root.item.name + ", " + root.item.provider + (!root.item.offline-present ? ", recovery needed" : root.item.pending ? ", sync pending" : "");
+    accessible-action-default => { root.selected(root.item.id); }
+    keys := FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == Key.Space) {
+                root.selected(root.item.id);
+                return accept;
+            }
+            reject
+        }
+    }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { keys.focus(); root.selected(root.item.id); }
+    }
+    if root.compact: HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 10px;
+        spacing: 10px;
+        VerticalLayout {
+            alignment: center;
+            Image {
+                source: @image-url("icons/database.svg");
+                width: 22px; height: 22px;
+                colorize: Brand.accent(root.dark);
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            spacing: 3px;
+            horizontal-stretch: 1;
+            Text { text: root.item.name; color: Brand.ink(root.dark); font-weight: 700; overflow: elide; }
+            Text {
+                text: root.item.provider + (!root.item.offline-present ? " · Recovery needed" : root.item.pending ? " · Sync pending" : "");
+                color: Brand.muted(root.dark); font-size: 12px; overflow: elide;
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            Image {
+                source: root.item.offline-present ? @image-url("icons/lock.svg") : @image-url("icons/sync.svg");
+                width: 16px; height: 16px;
+                colorize: Brand.muted(root.dark);
+            }
+        }
+    }
+    if !root.compact: HorizontalLayout {
+            padding-left: 16px;
+            padding-right: 16px;
+            spacing: 14px;
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 42px; height: 42px;
+                    border-radius: 10px;
+                    background: Brand.accent-soft(root.dark);
+                    Image {
+                        source: @image-url("icons/database.svg");
+                        width: 20px; height: 20px;
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        colorize: root.dark ? #A9BCE0 : Brand.accent(root.dark);
+                    }
+                }
+            }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                spacing: 4px;
+                alignment: center;
+                Text { text: root.item.name; color: Brand.ink(root.dark); font-size: 16px; font-weight: 600; }
+                Text {
+                    text: root.item.offline-present ? root.item.provider : root.item.provider + " · recovery needed";
+                    color: root.item.offline-present ? Brand.muted(root.dark) : Brand.warning(root.dark);
+                    font-size: 13px;
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                VaultButton {
+                    dark: root.dark;
+                    text: root.item.offline-present ? @tr("Unlock") : @tr("Recover");
+                    icon: root.item.offline-present ? @image-url("icons/lock.svg") : @image-url("icons/sync.svg");
+                    icon-size: 15px;
+                            primary: root.item.offline-present;
+                    clicked => {
+                        root.selected(root.item.id);
+                    }
+                }
+            }
+        }
+}
+
+export component EntryDetailField inherits VerticalLayout {
+    in property <bool> dark;
+    in property <string> label;
+    in property <string> value;
+    in property <bool> wrap-words;
+    spacing: 6px;
+    Text { text: root.label; color: Brand.muted(root.dark); font-size: 12px; font-weight: 600; }
+    Text { text: root.value; color: Brand.ink(root.dark); font-size: 13.5px; wrap: root.wrap-words ? word-wrap : char-wrap; }
+}
+
+
+export component PasskeyDetails inherits Rectangle {
+    in property <bool> dark;
+    in property <string> relying-party;
+    in property <string> user;
+    in property <string> credential;
+    background: Brand.accent-soft(root.dark); border-color: Brand.line(root.dark); border-width: 1px; border-radius: 9px;
+    VerticalLayout {
+        padding: 14px; spacing: 6px;
+        HorizontalLayout {
+            spacing: 6px;
+            VerticalLayout {
+                alignment: center;
+                Image {
+                    source: @image-url("icons/shield.svg");
+                    width: 14px; height: 14px;
+                    colorize: Brand.accent(root.dark);
+                }
+            }
+            Text { text: @tr("WebAuthn Passkey"); color: Brand.ink(root.dark); font-weight: 700; font-size: 13px; vertical-alignment: center; }
+        }
+        Text { text: "Relying Party: " + root.relying-party; color: Brand.ink(root.dark); font-size: 12.5px; wrap: word-wrap; }
+        Text { text: "User: " + root.user; color: Brand.muted(root.dark); font-size: 12px; wrap: word-wrap; }
+        Text { text: "Credential: " + root.credential; color: Brand.muted(root.dark); font-size: 12px; wrap: char-wrap; }
+    }
+}
+
+export component EntrySearch inherits LineEdit {
+    in property <int> focus-sequence;
+    changed focus-sequence => { self.focus(); }
+    placeholder-text: @tr("Search entries…");
+    accessible-label: @tr("Search entries");
+}
+
+export component WebDavFields inherits VerticalLayout {
+    in property <bool> dark;
+    in property <bool> busy;
+    in property <bool> compact;
+    in-out property <string> server;
+    in-out property <string> path;
+    in-out property <string> username;
+    in-out property <string> secret;
+
+    spacing: root.compact ? 6px : 10px;
+    Text { text: @tr("WebDAV server URL"); color: Brand.ink(root.dark); font-weight: 600; }
+    LineEdit {
+        text <=> root.server;
+        placeholder-text: "https://cloud.example/dav/";
+        accessible-label: @tr("WebDAV server URL");
+        min-height: root.compact ? 48px : 0px;
+        enabled: !root.busy;
+    }
+    Text { text: @tr("Remote vault path"); color: Brand.ink(root.dark); font-weight: 600; }
+    LineEdit {
+        text <=> root.path;
+        placeholder-text: "Passwords/vault.kdbx";
+        accessible-label: @tr("Remote vault path");
+        min-height: root.compact ? 48px : 0px;
+        enabled: !root.busy;
+    }
+    if !root.compact: HorizontalLayout {
+        spacing: 12px;
+        VerticalLayout {
+            horizontal-stretch: 1; spacing: 6px;
+            Text { text: @tr("WebDAV Username (optional)"); color: Brand.ink(root.dark); font-weight: 600; }
+            LineEdit { text <=> root.username; enabled: !root.busy; }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1; spacing: 6px;
+            Text { text: @tr("WebDAV Password / Token"); color: Brand.ink(root.dark); font-weight: 600; }
+            LineEdit {
+                text <=> root.secret;
+                input-type: password;
+                enabled: !root.busy;
+            }
+        }
+    }
+    if root.compact: Text { text: @tr("WebDAV username (optional)"); color: Brand.ink(root.dark); font-weight: 600; }
+    if root.compact: LineEdit {
+        min-height: 48px;
+        text <=> root.username;
+        accessible-label: @tr("WebDAV username (optional)");
+        enabled: !root.busy;
+    }
+    if root.compact: Text { text: @tr("WebDAV password or token"); color: Brand.ink(root.dark); font-weight: 600; }
+    if root.compact: LineEdit {
+        min-height: 48px;
+        text <=> root.secret;
+        input-type: InputType.password;
+        accessible-label: @tr("WebDAV password or token");
+        enabled: !root.busy;
+    }
+}
+
+export component VaultChooserActions inherits HorizontalLayout {
+    in property <bool> dark;
+    in property <bool> touch-layout;
+    callback start(bool);
+
+    spacing: 8px;
+    VaultButton {
+        dark: root.dark;
+        touch-target: root.touch-layout ? 44px : 0px;
+        text: @tr("Create Vault");
+        icon: @image-url("icons/plus.svg");
+        primary: true;
+        horizontal-stretch: root.touch-layout ? 1 : 0;
+        clicked => { root.start(true); }
+    }
+    VaultButton {
+        dark: root.dark;
+        touch-target: root.touch-layout ? 44px : 0px;
+        text: @tr("Open Vault");
+        icon: @image-url("icons/folder.svg");
+        horizontal-stretch: root.touch-layout ? 1 : 0;
+        clicked => { root.start(false); }
+    }
+}
+
+export component VaultRegistry inherits ListView {
+    in property <[VaultRow]> rows;
+    in property <bool> dark;
+    in property <bool> compact;
+    callback selected(VaultRow);
+
+    for vault in root.rows: Rectangle {
+        height: root.compact ? 72px : 92px;
+        VaultListRow {
+            y: root.compact ? 3px : 4px;
+            width: root.compact ? parent.width : parent.width - 6px;
+            height: parent.height - 2 * self.y;
+            item: vault;
+            dark: root.dark;
+            compact: root.compact;
+            selected => { root.selected(vault); }
+        }
+    }
+}
+
+export component VaultSubmitAction inherits VaultButton {
+    in property <bool> returning;
+    in property <bool> recovery;
+    in property <bool> creating;
+    in property <string> busy-label;
+    primary: true;
+    icon: @image-url("icons/lock.svg");
+    text: root.busy-label != "" ? root.busy-label : root.returning
+        ? (root.recovery ? @tr("Recover & Unlock") : @tr("Unlock Vault"))
+        : (root.creating ? @tr("Create & Unlock") : @tr("Open & Unlock"));
+}
+
+export component EntryResults inherits VerticalLayout {
+    in property <[EntryRow]> entries;
+    in property <bool> dark;
+    in property <int> matching-count;
+    callback selected(string);
+
+    spacing: 8px;
+    HorizontalLayout {
+        padding-left: 4px;
+        Text {
+            text: root.matching-count == 1 ? @tr("1 entry") : @tr("{} entries", root.matching-count);
+            color: Brand.muted(root.dark);
+            font-size: 12px;
+            font-weight: 500;
+            horizontal-stretch: 1;
+            vertical-alignment: center;
+        }
+    }
+
+    if root.entries.length == 0: VerticalLayout {
+        vertical-stretch: 1;
+        alignment: center;
+        spacing: 10px;
+        HorizontalLayout {
+            alignment: center;
+            Image {
+                source: @image-url("icons/search.svg");
+                width: 24px;
+                height: 24px;
+                colorize: Brand.muted(root.dark);
+            }
+        }
+        Text {
+            text: @tr("No matching entries");
+            color: Brand.muted(root.dark);
+            horizontal-alignment: center;
+        }
+    }
+
+    if root.entries.length > 0: ListView {
+        vertical-stretch: 1;
+        for item in root.entries: EntryListRow {
+            item: item;
+            dark: root.dark;
+            selected(id) => { root.selected(id); }
+        }
+    }
+}
+
+export component VaultUnlockHeading inherits VerticalLayout {
+    in property <bool> dark;
+    in property <bool> compact;
+    in property <bool> recovery;
+    in property <string> name;
+    in property <string> provider;
+
+    spacing: root.compact ? 4px : 10px;
+    if !root.compact: HorizontalLayout {
+        alignment: center;
+        Rectangle {
+            width: 58px;
+            height: 58px;
+            border-radius: 16px;
+            border-width: 1px;
+            border-color: Brand.line(root.dark);
+            background: Brand.accent-soft(root.dark);
+            Image {
+                source: @image-url("icons/lock.svg");
+                width: 26px;
+                height: 26px;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                colorize: Brand.accent(root.dark);
+            }
+        }
+    }
+    Text {
+        text: root.name;
+        color: Brand.ink(root.dark);
+        font-size: 22px;
+        font-weight: 700;
+        horizontal-alignment: root.compact ? left : center;
+        wrap: word-wrap;
+    }
+    Text {
+        text: root.recovery ? @tr("Restore the private copy from {}.", root.provider) : root.provider;
+        color: Brand.muted(root.dark);
+        font-size: 13px;
+        horizontal-alignment: root.compact ? left : center;
+        wrap: word-wrap;
+    }
+}
+
+component EntryFieldHeading inherits HorizontalLayout {
+    in property <bool> dark;
+    in property <string> label;
+    in property <image> icon;
+    spacing: 6px;
+    VerticalLayout {
+        alignment: center;
+        Image {
+            source: root.icon;
+            width: 13px;
+            height: 13px;
+            colorize: Brand.muted(root.dark);
+        }
+    }
+    Text {
+        text: root.label;
+        color: Brand.muted(root.dark);
+        font-size: 12px;
+        font-weight: 600;
+        vertical-alignment: center;
+    }
+}
+
+export component EntryCredentials inherits VerticalLayout {
+    in property <bool> dark;
+    in property <string> username;
+    in property <bool> show-password: true;
+    in property <bool> revealed;
+    in property <string> password;
+    in property <length> touch-target;
+    callback copy-user();
+    callback copy-password();
+    callback toggle();
+
+    spacing: 8px;
+    if root.username != "": VerticalLayout {
+        spacing: 6px;
+        EntryFieldHeading { dark: root.dark; label: @tr("Username"); icon: @image-url("icons/user.svg"); }
+        HorizontalLayout {
+            spacing: 8px;
+            Text {
+                text: root.username;
+                color: Brand.ink(root.dark);
+                font-size: 14px;
+                wrap: char-wrap;
+                horizontal-stretch: 1;
+                vertical-alignment: center;
+            }
+            VaultButton {
+                dark: root.dark;
+                touch-target: root.touch-target;
+                text: @tr("Copy");
+                icon: @image-url("icons/copy.svg");
+                accessible-label: @tr("Copy username");
+                clicked => { root.copy-user(); }
+            }
+        }
+    }
+    if root.username != "" && root.show-password: Rectangle {
+        height: 1px;
+        background: Brand.line(root.dark);
+    }
+    if root.show-password: VerticalLayout {
+        spacing: 6px;
+        EntryFieldHeading { dark: root.dark; label: @tr("Password"); icon: @image-url("icons/key.svg"); }
+        EntryPasswordActions {
+            dark: root.dark;
+            revealed: root.revealed;
+            password: root.password;
+            action-height: root.touch-target;
+            copy => { root.copy-password(); }
+            toggle => { root.toggle(); }
+        }
+    }
+}

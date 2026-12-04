@@ -5,10 +5,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use mykeepass_app_config::{AppConfig, AppPaths, ThemePreference, WebDavSyncSettings};
+use mykeepass_app_config::{
+    AppConfig, AppPaths, ThemePreference, WebDavAuthKind, WebDavSyncSettings,
+};
 use mykeepass_app_model::{
     AppCommand, AppController, AppEvent, AutoSyncConfig, ClipboardPort, ControllerConfig,
-    EntryDraftInput, MemoryClipboardPort, StorageDestination,
+    EntryDraftInput, ManagedVaultTarget, MemoryClipboardPort, PickedBytes, StorageDestination,
+    SyncStatusKind,
 };
 use mykeepass_core::{BiometricGate, PlatformError, SecretStore};
 use secrecy::SecretString;
@@ -45,6 +48,33 @@ impl SecretStore for MemorySecretStore {
             .map_err(|_| PlatformError::Unavailable("lock poisoned".into()))?;
         guard.remove(key);
         Ok(())
+    }
+}
+
+#[derive(Default)]
+struct FakeSealedStore {
+    inner: MemorySecretStore,
+    cancelled: AtomicBool,
+}
+
+impl SecretStore for FakeSealedStore {
+    fn get_secret(&self, key: &str) -> Result<Option<Zeroizing<Vec<u8>>>, PlatformError> {
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err(PlatformError::Cancelled);
+        }
+        self.inner.get_secret(key)
+    }
+
+    fn contains_secret(&self, key: &str) -> Result<bool, PlatformError> {
+        Ok(self.inner.get_secret(key)?.is_some())
+    }
+
+    fn set_secret(&self, key: &str, value: &[u8]) -> Result<(), PlatformError> {
+        self.inner.set_secret(key, value)
+    }
+
+    fn delete_secret(&self, key: &str) -> Result<(), PlatformError> {
+        self.inner.delete_secret(key)
     }
 }
 
@@ -105,6 +135,27 @@ async fn recv_timeout(rx: &mut UnboundedReceiver<AppEvent>) -> Result<AppEvent, 
         .await
         .map_err(|_| "Timed out waiting for AppEvent".to_owned())?
         .ok_or_else(|| "AppEvent channel closed".to_owned())
+}
+
+#[test]
+fn anonymous_webdav_leaves_the_secret_store_untouched() -> Result<(), Box<dyn std::error::Error>> {
+    let settings = WebDavSyncSettings {
+        base_url: "https://vault.example.invalid/".into(),
+        auth_kind: WebDavAuthKind::None,
+        ..WebDavSyncSettings::default()
+    };
+    let credential_key = settings.credential_key.clone();
+    let binding = mykeepass_app_model::build_storage_binding(StorageDestination::WebDav(settings))?;
+    let secrets = MemorySecretStore::default();
+    let (_, resource) = mykeepass_app_model::provider::prepare_storage_provider(
+        &binding,
+        &secrets,
+        &SecretString::default(),
+        None,
+    )?;
+    assert_eq!(resource, "vault.kdbx");
+    assert!(!secrets.contains_secret(&credential_key)?);
+    Ok(())
 }
 
 #[tokio::test]
@@ -505,6 +556,118 @@ async fn biometrics_enroll_revoke_and_settings_persistence()
         other => return Err(format!("Unexpected settings load: {other:?}").into()),
     }
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn scoped_keyfile_unlocks_keepassxc_fixture_and_blocks_biometric_enrollment()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let vault = dir.path().join("keyfile.kdbx");
+    std::fs::write(
+        &vault,
+        include_bytes!("../../../tests/fixtures/keepassxc-v41-keyfile.kdbx"),
+    )?;
+    let mut config = ControllerConfig::new(
+        AppPaths::from_data_dir(dir.path().join("data")),
+        Arc::new(MemorySecretStore::default()),
+    );
+    config.biometrics = Some(Arc::new(FakeBiometrics {
+        available: true,
+        allow_verify: false,
+    }));
+    let sealed = Arc::new(FakeSealedStore::default());
+    config.biometric_secrets = Some(sealed.clone());
+    let (controller, mut rx) = AppController::with_channel(config)?;
+    controller.submit(AppCommand::OpenScopedVault {
+        target: ManagedVaultTarget::OpenExternal {
+            destination: StorageDestination::LocalFile(vault),
+        },
+        password: SecretString::from("keyfile-pass-42"),
+        keyfile: Some(Arc::new(PickedBytes {
+            display_name: "fixture.keyx".into(),
+            bytes: Zeroizing::new(
+                include_bytes!("../../../tests/fixtures/keepassxc-v41.keyx").to_vec(),
+            ),
+        })),
+        webdav_secret: SecretString::default(),
+    });
+    let AppEvent::VaultOpened {
+        result: Ok(opened), ..
+    } = recv_timeout(&mut rx).await?
+    else {
+        return Err("Expected KeePassXC fixture to unlock with a scoped keyfile".into());
+    };
+
+    assert_eq!(opened.sync_status.kind, SyncStatusKind::Synced);
+    controller.submit(AppCommand::EnrollVerifiedBiometric);
+    assert!(matches!(
+        recv_timeout(&mut rx).await?,
+        AppEvent::BiometricStatusUpdated { result: Err(error), .. } if error.contains("password-only")
+    ));
+    assert!(!sealed.contains_secret(&format!("quick-unlock:{}", opened.vault_id))?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn sealed_quick_unlock_uses_the_verified_password_and_falls_back_after_cancellation()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let mut config = ControllerConfig::new(
+        AppPaths::from_data_dir(dir.path().join("data")),
+        Arc::new(MemorySecretStore::default()),
+    );
+    config.biometrics = Some(Arc::new(FakeBiometrics {
+        available: true,
+        allow_verify: false,
+    }));
+    let sealed = Arc::new(FakeSealedStore::default());
+    config.biometric_secrets = Some(sealed.clone());
+    config.use_fast_test_kdf = true;
+    let (controller, mut rx) = AppController::with_channel(config)?;
+    controller.submit(AppCommand::CreateManagedVault {
+        name: "Sealed".into(),
+        destination: StorageDestination::LocalFile(dir.path().join("vault.kdbx")),
+        password: SecretString::from("fixture-password"),
+        keyfile: None,
+        webdav_secret: SecretString::default(),
+    });
+    let AppEvent::VaultOpened {
+        result: Ok(opened), ..
+    } = recv_timeout(&mut rx).await?
+    else {
+        return Err("Expected the vault to open".into());
+    };
+    let vault_id = opened.vault_id;
+
+    controller.submit(AppCommand::EnrollVerifiedBiometric);
+    assert!(matches!(recv_timeout(&mut rx).await?,
+        AppEvent::BiometricStatusUpdated { result: Ok(status), .. } if status.enrolled
+    ));
+    controller.submit(AppCommand::LockVault);
+    while !matches!(recv_timeout(&mut rx).await?, AppEvent::VaultLocked { .. }) {}
+
+    controller.submit(AppCommand::CheckRegisteredBiometrics {
+        vault_id: vault_id.clone(),
+    });
+    assert!(matches!(recv_timeout(&mut rx).await?,
+        AppEvent::BiometricStatusUpdated { result: Ok(status), .. } if status.enrolled
+    ));
+    sealed.cancelled.store(true, Ordering::Release);
+    controller.submit(AppCommand::UnlockWithBiometric {
+        vault_id: vault_id.clone(),
+    });
+    assert!(matches!(recv_timeout(&mut rx).await?,
+        AppEvent::VaultOpened { result: Err(error), .. } if error.contains("master password")
+    ));
+    assert!(controller.active_vault().is_none());
+
+    sealed.cancelled.store(false, Ordering::Release);
+    controller.submit(AppCommand::UnlockWithBiometric { vault_id });
+    assert!(matches!(
+        recv_timeout(&mut rx).await?,
+        AppEvent::VaultOpened { result: Ok(_), .. }
+    ));
     Ok(())
 }
 

@@ -51,3 +51,30 @@ private cache. Retrieve them outside the repository with
 `adb -s "$test_device" exec-out run-as dev.fanchao.mykeepass cat cache/<name>.png`.
 The privacy capture shows the secure app surface redacted. The document picker
 and biometric prompt are Android system surfaces.
+
+
+## Verify vault onboarding and browsing
+
+On the isolated emulator or test device, use the synthetic
+[KeePassXC test fixtures](../../tests/fixtures/README.md).
+
+1. Copy both fixture vaults and the `.keyx` keyfile into Downloads. Use
+   **Open vault** → **Device / cloud file** to select the full fixture. Enter
+   its fixture password and unlock. Search for GitHub, open the entry, and
+   verify the attachment, passkey metadata, masked password, and copy expiry.
+2. Lock, restart the app offline, and unlock the same vault from the chooser.
+   Repeat with the password-plus-keyfile fixture. Select its keyfile before
+   entering the password, since launching the system picker clears the input.
+3. Serve the full fixture from a temporary WebDAV server bound to
+   `127.0.0.1:0`. Use `adb reverse` on the isolated emulator to map that port,
+   then import it from **Open vault** → **WebDAV**. Stop the server and verify
+   offline unlock. To exercise recovery, close the app, remove only that
+   synthetic vault's private `working.kdbx` via `run-as`, restart the server,
+   and choose **Recover vault**.
+4. On a physical device with strong biometrics and a hardware-backed Keystore,
+   unlock the password-only fixture and enable **Quick unlock**. Lock the app,
+   cancel a biometric unlock, and confirm password fallback. Repeat and
+   authenticate to verify that the biometric seal opens the private copy.
+
+Android keeps the app surface private in screenshots. To capture the layout,
+render the shared mobile view with synthetic data on a private host display.

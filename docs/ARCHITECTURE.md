@@ -175,6 +175,16 @@ text/native buffers need explicit lifetime review and clear-on-lock behavior.
 See [ADR 0010](adr/0010-slint-desktop-ui.md) and the
 [module map and gates](SLINT_MIGRATION.md#rust-integration-and-module-ownership).
 
+The Android shell hosts the read-only mobile workspace in
+`mykeepass-slint-mobile-view`. Both Slint shells import credential inputs,
+vault rows, search and entry presentation from `crates/mykeepass-slint-shared/ui`.
+The mobile shell owns form state and single-pane navigation. The controller
+owns scoped-document and WebDAV onboarding, offline unlock, encrypted-copy
+recovery, and session-guarded workspace projections. Android's OS adapters
+supply scoped keyfiles, sealed biometric credentials, and the clipboard. The
+mobile shell clears its view state when the app backgrounds, and the controller
+flushes and locks the vault on workers.
+
 The former `mykeepass-service` JSON-RPC dispatcher, native bridge and KMP client
 are retired. This does not change the external KeePassXC-Browser Native Messaging
 protocol. Historical design/evidence is retained in Git, not as an active runtime.

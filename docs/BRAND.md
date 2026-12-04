@@ -37,3 +37,7 @@ and icons keep at least 5:1 contrast on every surface.
 Official Slint buttons marked `primary` keep the operating system's accent
 colour (Fluent blue where the OS provides none); Slint does not let the app
 override it.
+
+
+The shared vault screens use slate actions on desktop and Android. Mobile
+actions provide a minimum 44 px touch target around the compact button face.

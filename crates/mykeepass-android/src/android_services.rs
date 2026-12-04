@@ -56,6 +56,19 @@ impl AndroidServices {
         self.authenticating.load(Ordering::Acquire) != 0
     }
 
+    pub(crate) fn open_url(&self, url: &str) -> Result<(), String> {
+        self.call("No app could open this link", |call| {
+            let link = call.env.new_string(url)?;
+            call.invoke(
+                jni_str!("openWebLink"),
+                jni_sig!((JString) -> void),
+                &[JValue::Object(link.as_ref())],
+            )?;
+            Ok(())
+        })
+        .map_err(|error| error.to_string())
+    }
+
     fn begin_authentication(&self) -> Authentication<'_> {
         self.authenticating.fetch_add(1, Ordering::AcqRel);
         Authentication(&self.authenticating)
@@ -67,7 +80,9 @@ impl AndroidServices {
         f: impl FnOnce(&mut ActivityCall<'_, '_>) -> JniResult<T>,
     ) -> Result<T, PlatformError> {
         let mut cancelled = false;
-        let result = self.vm.with_local_frame(32, |env| {
+        // Controller workers are native Rust threads. Attach for the call and let
+        // JNI release the local references and detach on return when necessary.
+        let result = self.vm.attach_current_thread_for_scope(|env| {
             let result = f(&mut ActivityCall {
                 env,
                 activity: &self.activity,

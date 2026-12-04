@@ -222,19 +222,61 @@ pub fn prepare_storage_provider(
     input: &SecretString,
     document_factory: Option<&dyn DocumentStorageFactory>,
 ) -> Result<(Arc<dyn StorageProvider>, String), String> {
+    let prepared = resolve_storage_provider(binding, secrets, input, document_factory)?;
+    if let Some(auth) = prepared.webdav_credentials {
+        auth.save(secrets)?;
+    }
+    Ok((prepared.provider, prepared.resource))
+}
+
+pub(crate) struct PreparedStorage {
+    pub(crate) provider: Arc<dyn StorageProvider>,
+    pub(crate) resource: String,
+    pub(crate) webdav_credentials: Option<WebDavCredentials>,
+}
+
+pub(crate) struct WebDavCredentials {
+    key: String,
+    auth: WebDavAuth,
+}
+
+impl WebDavCredentials {
+    pub(crate) fn save(self, secrets: &dyn SecretStore) -> Result<(), String> {
+        self.auth
+            .save_to_secret_store(secrets, &self.key)
+            .map_err(|e| e.to_string())
+    }
+}
+
+pub(crate) fn resolve_storage_provider(
+    binding: &StorageBinding,
+    secrets: &dyn SecretStore,
+    input: &SecretString,
+    document_factory: Option<&dyn DocumentStorageFactory>,
+) -> Result<PreparedStorage, String> {
     match binding {
-        StorageBinding::LocalFile(path) => Ok((
-            Arc::new(LocalFileStorage::coordinated()),
-            path.display().to_string(),
-        )),
+        StorageBinding::LocalFile(path) => Ok(PreparedStorage {
+            provider: Arc::new(LocalFileStorage::coordinated()),
+            resource: path.display().to_string(),
+            webdav_credentials: None,
+        }),
         StorageBinding::WebDav { .. } => {
             let mut config = AppConfig::default();
             restore_webdav_config(binding, &mut config)?;
             let auth = resolve_webdav_auth(&config, input, secrets)?;
             let client = build_webdav_client(&config, auth.clone())?;
-            auth.save_to_secret_store(secrets, &config.webdav.credential_key)
-                .map_err(|e| e.to_string())?;
-            Ok((client, config.webdav.remote_path))
+            let webdav_credentials = match auth {
+                WebDavAuth::None => None,
+                auth => Some(WebDavCredentials {
+                    key: config.webdav.credential_key,
+                    auth,
+                }),
+            };
+            Ok(PreparedStorage {
+                provider: client,
+                resource: config.webdav.remote_path,
+                webdav_credentials,
+            })
         }
         StorageBinding::PlatformDocument {
             id,
@@ -244,7 +286,12 @@ pub fn prepare_storage_provider(
             let factory = document_factory.ok_or_else(|| {
                 "Platform document storage is not available in this shell".to_owned()
             })?;
-            factory.open_document(id, display_name, provider_hint)
+            let (provider, resource) = factory.open_document(id, display_name, provider_hint)?;
+            Ok(PreparedStorage {
+                provider,
+                resource,
+                webdav_credentials: None,
+            })
         }
     }
 }

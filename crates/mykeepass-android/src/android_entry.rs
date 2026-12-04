@@ -45,8 +45,9 @@ pub extern "Rust" fn android_main(app: slint::android::AndroidApp) {
         return;
     };
     let config = services.controller_config(mobile_app_paths(&data_dir));
-    let Ok(controller) = wire_mobile_window(&window, config, "Slint Android · Skia Renderer")
-    else {
+    let url_services = services.clone();
+    let open_url = Arc::new(move |url: &str| url_services.open_url(url));
+    let Ok(controller) = wire_mobile_window(&window, config, open_url) else {
         tracing::error!("Failed to initialize AppController");
         return;
     };
@@ -78,6 +79,8 @@ impl Lifecycle {
             MainEvent::Pause => {
                 if let Some(window) = self.window.upgrade() {
                     window.set_password_input(slint::SharedString::default());
+                    window.set_webdav_secret(slint::SharedString::default());
+                    window.set_show_password(false);
                 }
                 // A system biometric prompt may pause the Activity without stopping it.
                 if !self.services.authenticating() {
@@ -95,9 +98,12 @@ impl Lifecycle {
 
     fn background(&self, controller: &AppController) {
         self.cleanup_on_focus.set(true);
-        // The controller invalidates in-flight results immediately, then saves and
-        // clears on workers. Neither Android's UI thread nor Slint waits for I/O.
-        controller.submit(AppCommand::LockVault);
+        if let Some(window) = self.window.upgrade() {
+            // Clear the visible session synchronously, then flush and lock on workers.
+            window.invoke_backgrounded();
+        } else {
+            controller.submit(AppCommand::LockVault);
+        }
     }
 }
 
