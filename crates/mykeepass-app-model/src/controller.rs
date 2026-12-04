@@ -27,6 +27,7 @@ use crate::editing::{EntryDraftInput, apply_draft_to_entry};
 use crate::projection::{EntryFilter, ProjectionCache, ProjectionRequest, WorkspacePage};
 use crate::provider::{
     DocumentStorageFactory, StorageDestination, build_storage_binding, prepare_storage_provider,
+    resolve_storage_provider,
 };
 use crate::services::{
     BiometricQuickUnlockStatus, ClipboardPort, ClipboardStatus, ClipboardTracker, FilePickerPort,
@@ -2494,6 +2495,7 @@ async fn run_open_managed(
 
     let needs_fetch = (!existing_flag && !is_create) || (existing_flag && missing_copy);
     let mut prepared = None;
+    let mut webdav_credentials = None;
     let mut staged_path: Option<PathBuf> = None;
 
     if !existing_flag || needs_fetch {
@@ -2501,8 +2503,8 @@ async fn run_open_managed(
         let secrets = Arc::clone(&params.secret_store);
         let input = params.webdav_secret.clone();
         let document_storage = params.document_storage.clone();
-        let (provider, remote_path) = tokio::task::spawn_blocking(move || {
-            prepare_storage_provider(
+        let resolved = tokio::task::spawn_blocking(move || {
+            resolve_storage_provider(
                 &binding,
                 secrets.as_ref(),
                 &input,
@@ -2512,6 +2514,9 @@ async fn run_open_managed(
         .await
         .map_err(|e| e.to_string())??;
 
+        let provider = resolved.provider;
+        let remote_path = resolved.resource;
+        webdav_credentials = resolved.webdav_credentials;
         if is_create
             && let Ok(Some(metadata)) = provider.stat(&remote_path).await
             && !provider.is_initial_upload_placeholder(&metadata)
@@ -2550,6 +2555,7 @@ async fn run_open_managed(
     let password = params.password.clone();
     let keyfile = params.keyfile;
     let biometric_store = params.biometric_secrets;
+    let secrets = params.secret_store;
     let vault_id = record.id.clone();
     let backup = Arc::clone(&params.backup_store);
     let db_config = if params.use_fast_test_kdf {
@@ -2624,12 +2630,15 @@ async fn run_open_managed(
             if !existing_flag && !is_create {
                 record_copy.initial_publication = false;
             }
-            store_copy.save(&record_copy).map_err(|e| e.to_string())?;
-
             let mut cache = ProjectionCache::default();
             let initial_page = ProjectionRequest::initial()
                 .build_page(&vault, &mut cache)
                 .map_err(|e| e.to_string())?;
+
+            if let Some(auth) = webdav_credentials {
+                auth.save(secrets.as_ref())?;
+            }
+            store_copy.save(&record_copy).map_err(|e| e.to_string())?;
 
             let managed = ManagedSync {
                 store: store_copy,
