@@ -150,9 +150,7 @@ a real Slint Android shell calling `mykeepass-app-model`.
   fat APK). Verified on a read-only Android 16 (Pixel 7 `x86_64`) emulator:
   cold launch (~2.15 s), Material password `LineEdit` + Android IME soft
   keyboard input, and end-to-end KDBX 4.1 vault creation & registry reload via
-  `AppController` (screenshots:
-  [`docs/screenshots/mobile-m0-launch.png`](screenshots/mobile-m0-launch.png),
-  [`docs/screenshots/mobile-m0-vault-created.png`](screenshots/mobile-m0-vault-created.png)).
+  `AppController` (verification screenshots attached to the M0 PR).
   *(Note: Android 16 enforces edge-to-edge under `targetSdk = 36`, so forwarding
   `WindowInsets` to `top-inset`/`bottom-inset` in M1 will clear the status bar
   overlap visible in M0.)*
