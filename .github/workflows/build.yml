@@ -449,8 +449,10 @@ jobs:
         run: |
           verify_home=$(mktemp -d)
           trap 'rm -rf "$verify_home"' EXIT
-          gpg --homedir "$verify_home" --batch --dearmor +            --output "$verify_home/release-key.gpg" packaging/release-key.asc
-          gpgv --homedir "$verify_home" --keyring "$verify_home/release-key.gpg" +            dist/SHA256SUMS.asc dist/SHA256SUMS
+          gpg --homedir "$verify_home" --batch \
+            --output "$verify_home/release-key.gpg" --dearmor packaging/release-key.asc
+          gpgv --homedir "$verify_home" --keyring "$verify_home/release-key.gpg" \
+            dist/SHA256SUMS.asc dist/SHA256SUMS
           (cd dist && sha256sum --check --strict SHA256SUMS)
       - env:
           GH_TOKEN: ${{ github.token }}
