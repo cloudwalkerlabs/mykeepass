@@ -1,16 +1,17 @@
 # Agent instructions
 
-Start with [`docs/HANDOFF.md`](docs/HANDOFF.md) for current project status,
-ground rules, the "done means" checklist, and what to build next.
+Engineering invariants, isolation rules, and the PR verification checklist for
+`mykeepass`.
 
 ## Documentation map
 
 | Document | Purpose |
 | --- | --- |
-| [`docs/HANDOFF.md`](docs/HANDOFF.md) | Current milestone, ground rules, verification checklist, and next tasks |
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | System architecture, two-tier mobile-ready boundary, module map, sync/merge, browser protocol, CI & OS packaging |
-| [`docs/SLINT_MIGRATION.md`](docs/SLINT_MIGRATION.md) | Active desktop Slint migration, direct Rust integration, parity and cutover gates |
-| [`docs/PLAN.md`](docs/PLAN.md) | Phased implementation roadmap (Phase 0 through Phase 6+) and acceptance criteria |
+| [`docs/SLINT_MIGRATION.md`](docs/SLINT_MIGRATION.md) | Desktop Slint architecture, direct Rust integration, parity and cutover record |
+| [`docs/SLINT_PARITY.md`](docs/SLINT_PARITY.md) | Desktop parity and platform verification checklist |
+| [`docs/HARDENING.md`](docs/HARDENING.md) | Pre-release security hardening record and qualification gates |
+| [`docs/PLAN.md`](docs/PLAN.md) | Phased implementation roadmap and acceptance criteria |
 | [`docs/DEPENDENCY_SECURITY.md`](docs/DEPENDENCY_SECURITY.md) | Zero-`unsafe` policy, dependency audit rules (`cargo-audit`, `cargo-about`), and renderer/TLS guardrails |
 | [`docs/adr/README.md`](docs/adr/README.md) | Architecture Decision Records explaining why foundational choices were made |
 | [`docs/BRAND.md`](docs/BRAND.md) | Logo meaning, icon sources and the light/dark colour palette |
@@ -86,6 +87,23 @@ collide with another session:
 
 - **Processes.** Track the exact PIDs you spawn and terminate only those —
   never run `pkill -f <pattern>`.
+
+## "Done means" checklist
+
+Every PR must pass the applicable checks below before merge:
+
+- [ ] `cargo fmt --all --check`
+- [ ] `cargo clippy --workspace --all-targets --locked -- -D warnings`
+- [ ] `cargo test --workspace --all-targets --locked` (run GUI/clipboard tests
+      under `env -u WAYLAND_DISPLAY dbus-run-session -- xvfb-run --auto-servernum`)
+- [ ] `python3 tools/check_slint_policy.py` and `python3 -m unittest discover -s tools -p 'test_*.py'`
+- [ ] `cargo audit --deny unsound`
+- [ ] Dependency boundary checks pass:
+  - `lru`, `wgpu`, and `iced` are not in the workspace dependency tree
+  - desktop/UI crates are not in Portable Core crates, `mykeepass-app-model`, or
+    `mykeepass-proxy`
+- [ ] `cargo about generate --locked --fail about.hbs -o THIRD_PARTY_LICENSES.html`
+- [ ] Relevant docs (`docs/ARCHITECTURE.md`, ADRs, etc.) updated
 
 ## Worktrees
 

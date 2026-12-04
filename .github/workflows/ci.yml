@@ -1,4 +1,4 @@
-# Checks every change: the "Done means" list in docs/HANDOFF.md.
+# Checks every change: the "Done means" checklist in AGENTS.md.
 name: CI
 
 on:

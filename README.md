@@ -26,11 +26,11 @@ The lossless KDBX engine, managed local/WebDAV storage with entry-level sync,
 Slint desktop interface (which has replaced the earlier Iced shell), and
 `keepassxc-browser` + WebAuthn Passkey integration are implemented.
 
-We are currently preparing for the **`v0.1.0`** release — closing remaining
-cross-OS lifecycle/parity items and verifying desktop release packaging
-(macOS universal DMG / Homebrew Cask, Windows NSIS, Debian `.deb` / APT, Arch
-`PKGBUILD`). See [`docs/HANDOFF.md`](docs/HANDOFF.md) and
-[`docs/SLINT_PARITY.md`](docs/SLINT_PARITY.md) for current milestones and gates.
+We are currently preparing desktop release packaging (macOS universal DMG /
+Homebrew Cask, Windows NSIS, Debian `.deb` / APT, Arch `PKGBUILD`). See
+[`docs/SLINT_PARITY.md`](docs/SLINT_PARITY.md) and
+[`docs/HARDENING.md`](docs/HARDENING.md) for platform parity and release
+qualification gates.
 
 Desktop YubiKey challenge-response support is deferred. Vaults requiring a
 hardware token must be opened with a compatible password manager. The portable
@@ -54,8 +54,7 @@ cargo test --workspace --all-targets --locked
 
 ## Documentation
 
-- [`AGENTS.md`](AGENTS.md) — Instructions and isolation rules for AI coding agents
-- [`docs/HANDOFF.md`](docs/HANDOFF.md) — Current status, verification checklist, and next milestone
+- [`AGENTS.md`](AGENTS.md) — Engineering invariants, isolation rules, and PR verification checklist
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Detailed system, sync, browser, CI, and packaging architecture
 - [`docs/SLINT_MIGRATION.md`](docs/SLINT_MIGRATION.md) — Desktop Slint architecture, policy, and cutover record
 - [`docs/SLINT_PARITY.md`](docs/SLINT_PARITY.md) — Remaining desktop parity & lifecycle checklist
