@@ -76,6 +76,8 @@ pub struct GroupNodeView {
     pub total_entries: usize,
     /// `true` if this is the Recycle Bin group.
     pub is_recycle_bin: bool,
+    /// Whether this group is the Recycle Bin or inside it.
+    pub in_recycle_bin: bool,
     /// `true` if this is the database root group.
     pub is_root: bool,
 }
@@ -259,6 +261,8 @@ pub struct WorkspacePage {
     pub query: String,
     /// Flattened group tree.
     pub groups: Arc<Vec<GroupNodeView>>,
+    /// Group UUID to flattened row index, built and cached on the worker.
+    pub group_index: Arc<HashMap<Uuid, usize>>,
     /// Total matching entries for the current query/filter.
     pub total_matching: usize,
     /// Zero-based page index.
@@ -400,6 +404,7 @@ impl ProjectionRequest {
             filter: self.filter,
             query: self.query.clone(),
             groups: snapshot.groups,
+            group_index: snapshot.group_index,
             total_matching,
             page,
             pages,
@@ -542,8 +547,20 @@ pub fn flatten_groups(
     recycle_bin_uuid: Option<Uuid>,
     out: &mut Vec<GroupNodeView>,
 ) {
+    flatten_group_subtree(group, depth, is_root, recycle_bin_uuid, false, out);
+}
+
+fn flatten_group_subtree(
+    group: &Group,
+    depth: usize,
+    is_root: bool,
+    recycle_bin_uuid: Option<Uuid>,
+    parent_in_bin: bool,
+    out: &mut Vec<GroupNodeView>,
+) {
     let index = out.len();
     let is_recycle_bin = recycle_bin_uuid == Some(group.uuid);
+    let inside_bin = parent_in_bin || is_recycle_bin;
     out.push(GroupNodeView {
         uuid: group.uuid,
         name: group.name.clone(),
@@ -551,12 +568,13 @@ pub fn flatten_groups(
         direct_entries: group.entries.len(),
         total_entries: group.entries.len(),
         is_recycle_bin,
+        in_recycle_bin: inside_bin,
         is_root,
     });
     let mut total = group.entries.len();
     for sub in &group.groups {
         let child_index = out.len();
-        flatten_groups(sub, depth + 1, false, recycle_bin_uuid, out);
+        flatten_group_subtree(sub, depth + 1, false, recycle_bin_uuid, inside_bin, out);
         if !out[child_index].is_recycle_bin {
             total += out[child_index].total_entries;
         }

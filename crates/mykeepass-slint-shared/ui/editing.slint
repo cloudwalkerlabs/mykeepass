@@ -1,0 +1,181 @@
+import { CheckBox, LineEdit, TextEdit } from "std-widgets.slint";
+import { Brand, CustomFieldRow, VaultButton } from "vault.slint";
+
+export struct HistoryRow {
+    index: int,
+    title: string,
+    username: string,
+    modified: string,
+    password-differs: bool,
+}
+
+export component GroupNameField inherits LineEdit {
+    placeholder-text: "Group name";
+    accessible-label: "Group name";
+}
+
+export component EntryEditor inherits VerticalLayout {
+    in property <bool> dark;
+    in property <length> touch-target;
+    in property <bool> busy;
+    in-out property <string> title;
+    in-out property <string> username;
+    in-out property <string> password;
+    in-out property <bool> show-password;
+    in-out property <string> url;
+    in-out property <string> tags;
+    in-out property <string> notes;
+    in property <bool> custom-fields-enabled;
+    in property <[CustomFieldRow]> custom-fields;
+
+    callback edited();
+    callback open-generator();
+    callback add-field();
+    callback remove-field(int);
+    callback change-field(int, string, string, bool);
+
+    spacing: 12px;
+
+    VerticalLayout {
+        spacing: 5px;
+        Text { text: @tr("Title"); color: Brand.muted(root.dark); font-size: 12px; font-weight: 600; }
+        LineEdit { text <=> root.title; accessible-label: @tr("Title"); min-height: root.touch-target; enabled: !root.busy; edited => { root.edited(); } placeholder-text: "Entry title"; }
+    }
+
+    VerticalLayout {
+        spacing: 5px;
+        Text { text: @tr("Username"); color: Brand.muted(root.dark); font-size: 12px; font-weight: 600; }
+        LineEdit { text <=> root.username; accessible-label: @tr("Username"); min-height: root.touch-target; enabled: !root.busy; edited => { root.edited(); } placeholder-text: "username or email"; }
+    }
+
+    VerticalLayout {
+        spacing: 5px;
+        Text { text: @tr("Password"); color: Brand.muted(root.dark); font-size: 12px; font-weight: 600; }
+        HorizontalLayout {
+            spacing: 6px;
+            LineEdit {
+                horizontal-stretch: 1;
+                text <=> root.password; accessible-label: @tr("Password"); min-height: root.touch-target; enabled: !root.busy; edited => { root.edited(); }
+                input-type: root.show-password ? InputType.text : InputType.password;
+                placeholder-text: "Password";
+            }
+            VaultButton { dark: root.dark; touch-target: root.touch-target;
+                text: root.show-password ? @tr("Hide") : @tr("Show");
+                icon: root.show-password ? @image-url("icons/eye-off.svg") : @image-url("icons/eye.svg");
+                icon-size: 15px;
+                clicked => { root.show-password = !root.show-password; }
+            }
+            VaultButton { dark: root.dark; touch-target: root.touch-target;
+                text: @tr("Gen");
+                icon: @image-url("icons/key.svg");
+                icon-size: 15px;
+                enabled: !root.busy; clicked => { root.open-generator(); }
+            }
+        }
+    }
+
+    VerticalLayout {
+        spacing: 5px;
+        Text { text: @tr("URL"); color: Brand.muted(root.dark); font-size: 12px; font-weight: 600; }
+        LineEdit { text <=> root.url; accessible-label: @tr("URL"); min-height: root.touch-target; enabled: !root.busy; edited => { root.edited(); } placeholder-text: "https://example.com"; }
+    }
+
+    VerticalLayout {
+        spacing: 5px;
+        Text { text: @tr("Tags"); color: Brand.muted(root.dark); font-size: 12px; font-weight: 600; }
+        LineEdit { text <=> root.tags; accessible-label: @tr("Tags"); min-height: root.touch-target; enabled: !root.busy; edited => { root.edited(); } placeholder-text: "work; finance"; }
+    }
+
+    VerticalLayout {
+        spacing: 5px;
+        Text { text: @tr("Notes"); color: Brand.muted(root.dark); font-size: 12px; font-weight: 600; }
+        TextEdit { wrap: word-wrap; text <=> root.notes; accessible-label: @tr("Notes"); min-height: root.touch-target; enabled: !root.busy; edited => { root.edited(); } placeholder-text: "Additional notes…"; }
+    }
+
+    if root.custom-fields-enabled: VerticalLayout {
+        spacing: 8px;
+        for field[index] in root.custom-fields: VerticalLayout {
+            spacing: 5px;
+            key := LineEdit {
+                text: field.key; placeholder-text: @tr("Field name");
+                accessible-label: @tr("Field name"); min-height: root.touch-target; enabled: !root.busy;
+                edited => { root.change-field(index, self.text, value.text, protected.checked); }
+            }
+            value := LineEdit {
+                text: field.value; placeholder-text: @tr("Field value");
+                accessible-label: @tr("Field value"); min-height: root.touch-target; enabled: !root.busy;
+                input-type: protected.checked ? InputType.password : InputType.text;
+                edited => { root.change-field(index, key.text, self.text, protected.checked); }
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                protected := CheckBox {
+                    text: @tr("Protected"); checked: field.is-protected; min-height: root.touch-target; enabled: !root.busy;
+                    toggled => { root.change-field(index, key.text, value.text, self.checked); }
+                }
+                VaultButton {
+                    dark: root.dark; touch-target: root.touch-target; text: @tr("Remove field"); enabled: !root.busy;
+                    clicked => { root.remove-field(index); }
+                }
+            }
+        }
+        VaultButton {
+            dark: root.dark; touch-target: root.touch-target; text: @tr("Add custom field"); enabled: !root.busy;
+            clicked => { root.add-field(); }
+        }
+    }
+}
+
+export component GeneratorPanel inherits VerticalLayout {
+    in property <bool> dark;
+    in property <length> touch-target;
+    in-out property <bool> generator-passphrase;
+    in property <string> generator-output;
+    in property <string> generator-entropy;
+    callback regenerate-secret(bool);
+
+    spacing: 14px;
+
+        HorizontalLayout {
+            spacing: 8px;
+            VaultButton { dark: root.dark; touch-target: root.touch-target;
+                text: @tr("Password");
+                icon: @image-url("icons/key.svg");
+                icon-size: 15px;
+                primary: !root.generator-passphrase;
+                clicked => {
+                    root.generator-passphrase = false;
+                    root.regenerate-secret(false);
+                }
+            }
+            VaultButton { dark: root.dark; touch-target: root.touch-target;
+                text: @tr("Passphrase");
+                icon: @image-url("icons/shield.svg");
+                icon-size: 15px;
+                primary: root.generator-passphrase;
+                clicked => {
+                    root.generator-passphrase = true;
+                    root.regenerate-secret(true);
+                }
+            }
+            VaultButton { dark: root.dark; touch-target: root.touch-target;
+                text: @tr("Regenerate");
+                icon: @image-url("icons/sync.svg");
+                icon-size: 15px;
+                clicked => { root.regenerate-secret(root.generator-passphrase); }
+            }
+        }
+
+        Rectangle {
+            background: Brand.surface(root.dark); border-color: Brand.line(root.dark); border-width: 1px; border-radius: 8px;
+            vertical-stretch: 1;
+            VerticalLayout {
+                padding: 16px; spacing: 6px; alignment: center;
+                Text {
+                    text: root.generator-output != "" ? root.generator-output : "Generating…";
+                    color: Brand.ink(root.dark); font-size: 16px; font-weight: 600; wrap: char-wrap;
+                }
+                Text { text: root.generator-entropy; color: root.dark ? #A9BCE0 : Brand.accent(root.dark); font-size: 12px; font-weight: 600; }
+            }
+        }
+    }

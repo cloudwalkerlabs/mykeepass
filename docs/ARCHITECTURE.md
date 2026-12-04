@@ -175,15 +175,19 @@ text/native buffers need explicit lifetime review and clear-on-lock behavior.
 See [ADR 0010](adr/0010-slint-desktop-ui.md) and the
 [module map and gates](SLINT_MIGRATION.md#rust-integration-and-module-ownership).
 
-The Android shell hosts the read-only mobile workspace in
-`mykeepass-slint-mobile-view`. Both Slint shells import credential inputs,
-vault rows, search and entry presentation from `crates/mykeepass-slint-shared/ui`.
-The mobile shell owns form state and single-pane navigation. The controller
-owns scoped-document and WebDAV onboarding, offline unlock, encrypted-copy
-recovery, and session-guarded workspace projections. Android's OS adapters
-supply scoped keyfiles, sealed biometric credentials, and the clipboard. The
-mobile shell clears its view state when the app backgrounds, and the controller
-flushes and locks the vault on workers.
+The Android shell hosts a single-pane vault workspace in
+`mykeepass-slint-mobile-view`. Both shells import credential forms, vault rows,
+search, entry presentation, the entry editor and the generator from
+`crates/mykeepass-slint-shared/ui`. The Android shell owns navigation and drafts.
+The controller owns scoped-document and WebDAV onboarding, offline unlock,
+private-copy recovery, and serialized edits through `VaultWorker`.
+
+Android supplies scoped keyfiles and attachments, sealed biometric credentials,
+and the clipboard. A scoped export selects its destination before the worker
+reads attachment bytes. Imports and exports carry the session epoch so that a
+late picker result can be dropped after lock. A vault attachment picker gets a
+bounded focus-loss window. Other background transitions clear the UI and
+request flush-and-lock.
 
 The former `mykeepass-service` JSON-RPC dispatcher, native bridge and KMP client
 are retired. This does not change the external KeePassXC-Browser Native Messaging

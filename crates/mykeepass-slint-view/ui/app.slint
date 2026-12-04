@@ -3,13 +3,8 @@ import { AboutSlint, Button, CheckBox, LineEdit, ListView, Palette, ScrollView, 
 import { VaultRow, GroupRow, EntryRow, CustomFieldRow, AttachmentRow, EntryResults, MasterPasswordFields, EntryPasswordActions, EntryCredentials, EntryDetailField, EntrySearch, PasskeyDetails, VaultChooserActions, VaultRegistry, VaultSubmitAction, VaultUnlockHeading, WebDavFields, Brand } from "../../mykeepass-slint-shared/ui/vault.slint";
 export { VaultRow, GroupRow, EntryRow, CustomFieldRow, AttachmentRow }
 
-export struct HistoryRow {
-    index: int,
-    title: string,
-    username: string,
-    modified: string,
-    password-differs: bool,
-}
+import { EntryEditor, GeneratorPanel, GroupNameField, HistoryRow } from "../../mykeepass-slint-shared/ui/editing.slint";
+export { HistoryRow }
 
 export struct BrowserManifestRow {
     browser: string,
@@ -479,53 +474,12 @@ export component GeneratorDialog inherits Dialog {
 
     VerticalLayout {
         padding: 20px;
-        spacing: 14px;
-
-        HorizontalLayout {
-            spacing: 8px;
-            Button {
-                text: @tr("Random Password");
-                icon: @image-url("../../mykeepass-slint-shared/ui/icons/key.svg");
-                icon-size: 15px;
-                colorize-icon: true;
-                primary: !root.generator-passphrase;
-                clicked => {
-                    root.generator-passphrase = false;
-                    root.regenerate-secret(false);
-                }
-            }
-            Button {
-                text: @tr("Diceware Passphrase");
-                icon: @image-url("../../mykeepass-slint-shared/ui/icons/shield.svg");
-                icon-size: 15px;
-                colorize-icon: true;
-                primary: root.generator-passphrase;
-                clicked => {
-                    root.generator-passphrase = true;
-                    root.regenerate-secret(true);
-                }
-            }
-            Rectangle { horizontal-stretch: 1; background: transparent; }
-            Button {
-                text: @tr("Regenerate");
-                icon: @image-url("../../mykeepass-slint-shared/ui/icons/sync.svg");
-                icon-size: 15px;
-                colorize-icon: true;
-                clicked => { root.regenerate-secret(root.generator-passphrase); }
-            }
-        }
-
-        Rectangle {
-            background: root.surface; border-color: root.line; border-width: 1px; border-radius: 8px;
-            vertical-stretch: 1;
-            VerticalLayout {
-                padding: 16px; spacing: 6px; alignment: center;
-                Text {
-                    text: root.generator-output != "" ? root.generator-output : "Generating…";
-                    color: root.ink; font-size: 16px; font-weight: 600; wrap: char-wrap;
-                }
-                Text { text: root.generator-entropy; color: root.dark ? #A9BCE0 : root.accent; font-size: 12px; font-weight: 600; }
-            }
+        GeneratorPanel {
+            dark: root.dark;
+            generator-passphrase <=> root.generator-passphrase;
+            generator-output: root.generator-output;
+            generator-entropy: root.generator-entropy;
+            regenerate-secret(passphrase) => { root.regenerate-secret(passphrase); }
         }
     }
 
@@ -2492,62 +2446,16 @@ export component AppWindow inherits Window {
 
                         if root.error != "": Text { text: root.error; color: root.danger; wrap: word-wrap; }
 
-                        VerticalLayout {
-                            spacing: 5px;
-                            Text { text: @tr("Title"); color: root.muted; font-size: 12px; font-weight: 600; }
-                            LineEdit { text <=> root.editor-title; placeholder-text: "Entry title"; }
-                        }
-
-                        VerticalLayout {
-                            spacing: 5px;
-                            Text { text: @tr("Username"); color: root.muted; font-size: 12px; font-weight: 600; }
-                            LineEdit { text <=> root.editor-username; placeholder-text: "username or email"; }
-                        }
-
-                        VerticalLayout {
-                            spacing: 5px;
-                            Text { text: @tr("Password"); color: root.muted; font-size: 12px; font-weight: 600; }
-                            HorizontalLayout {
-                                spacing: 6px;
-                                LineEdit {
-                                    horizontal-stretch: 1;
-                                    text <=> root.editor-password;
-                                    input-type: root.editor-show-password ? text : password;
-                                    placeholder-text: "Password";
-                                }
-                                Button {
-                                    text: root.editor-show-password ? @tr("Hide") : @tr("Show");
-                                    icon: root.editor-show-password ? @image-url("../../mykeepass-slint-shared/ui/icons/eye-off.svg") : @image-url("../../mykeepass-slint-shared/ui/icons/eye.svg");
-                                    icon-size: 15px;
-                                    colorize-icon: true;
-                                    clicked => { root.editor-show-password = !root.editor-show-password; }
-                                }
-                                Button {
-                                    text: @tr("Gen");
-                                    icon: @image-url("../../mykeepass-slint-shared/ui/icons/key.svg");
-                                    icon-size: 15px;
-                                    colorize-icon: true;
-                                    clicked => { root.open-generator(); }
-                                }
-                            }
-                        }
-
-                        VerticalLayout {
-                            spacing: 5px;
-                            Text { text: @tr("URL"); color: root.muted; font-size: 12px; font-weight: 600; }
-                            LineEdit { text <=> root.editor-url; placeholder-text: "https://example.com"; }
-                        }
-
-                        VerticalLayout {
-                            spacing: 5px;
-                            Text { text: @tr("Tags"); color: root.muted; font-size: 12px; font-weight: 600; }
-                            LineEdit { text <=> root.editor-tags; placeholder-text: "work; finance"; }
-                        }
-
-                        VerticalLayout {
-                            spacing: 5px;
-                            Text { text: @tr("Notes"); color: root.muted; font-size: 12px; font-weight: 600; }
-                            LineEdit { text <=> root.editor-notes; placeholder-text: "Additional notes…"; }
+                        EntryEditor {
+                            dark: root.dark; busy: root.mutating;
+                            title <=> root.editor-title;
+                            username <=> root.editor-username;
+                            password <=> root.editor-password;
+                            show-password <=> root.editor-show-password;
+                            url <=> root.editor-url;
+                            tags <=> root.editor-tags;
+                            notes <=> root.editor-notes;
+                            open-generator => { root.open-generator(); }
                         }
                     }
                 }

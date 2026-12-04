@@ -72,6 +72,7 @@ async fn groups_entries_attachments_history_and_reopen_roundtrip()
 
     let mut cfg = ControllerConfig::new(paths, secrets);
     cfg.use_fast_test_kdf = true;
+    cfg.auto_sync.enabled = false;
     let (controller, mut rx) = AppController::with_channel(cfg)?;
 
     controller.submit(AppCommand::CreateManagedVault {
@@ -293,6 +294,41 @@ async fn groups_entries_attachments_history_and_reopen_roundtrip()
         other => return Err(format!("Unexpected recycle bin query: {other:?}").into()),
     }
 
+    for command in [
+        AppCommand::MoveEntry {
+            entry_uuid,
+            target_group_uuid: servers_uuid,
+        },
+        AppCommand::DeleteGroup {
+            group_uuid: servers_uuid,
+            permanent: false,
+        },
+        AppCommand::MoveGroup {
+            group_uuid: servers_uuid,
+            target_parent_uuid: root_uuid,
+        },
+        AppCommand::DeleteGroup {
+            group_uuid: servers_uuid,
+            permanent: false,
+        },
+        AppCommand::EmptyRecycleBin,
+    ] {
+        controller.submit(command);
+        assert!(matches!(
+            recv_timeout(&mut rx).await?,
+            AppEvent::MutationApplied { .. }
+        ));
+    }
+    let active = controller.active_vault().ok_or("Missing active vault")?;
+    let service = active.lock().await;
+    let db = service.database()?;
+    for uuid in [entry_uuid, servers_uuid] {
+        assert!(
+            db.deleted_objects
+                .iter()
+                .any(|tombstone| tombstone.uuid == uuid)
+        );
+    }
     Ok(())
 }
 
@@ -306,6 +342,7 @@ async fn generators_keyfile_creation_and_kdbx_v3_upgrade() -> Result<(), Box<dyn
 
     let mut cfg = ControllerConfig::new(paths, secrets);
     cfg.use_fast_test_kdf = true;
+    cfg.auto_sync.enabled = false;
     let (controller, mut rx) = AppController::with_channel(cfg)?;
 
     // 1. Password generator
@@ -395,56 +432,307 @@ async fn generators_keyfile_creation_and_kdbx_v3_upgrade() -> Result<(), Box<dyn
     let _ = recv_timeout(&mut rx).await?;
 
     // 4. Upgrade real KeePassXC KDBX 3.1 fixture to KDBX 4.1 and reopen
-    let fixture =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/keepassxc_v3_1.kdbx");
-    if fixture.is_file() {
-        controller.submit(AppCommand::OpenManagedVault {
-            destination: StorageDestination::LocalFile(fixture),
-            password: SecretString::from("testpass123".to_owned()),
-            keyfile: None,
-            webdav_secret: SecretString::from(String::new()),
-        });
-        let v3_id = match recv_timeout(&mut rx).await? {
-            AppEvent::VaultOpened {
-                result: Ok(summary),
-                ..
-            } => {
-                assert!(summary.workspace.is_legacy_v3);
-                summary.vault_id
-            }
-            other => return Err(format!("Unexpected v3 open: {other:?}").into()),
-        };
-
-        controller.submit(AppCommand::UpgradeVaultToV4_1);
-        match recv_timeout(&mut rx).await? {
-            AppEvent::MutationApplied { page, .. } => {
-                assert!(!page.is_legacy_v3);
-                assert_eq!(page.format_label, "KDBX 4.1");
-            }
-            other => return Err(format!("Unexpected v3 upgrade: {other:?}").into()),
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/keepassxc-v31-legacy.kdbx");
+    controller.submit(AppCommand::OpenManagedVault {
+        destination: StorageDestination::LocalFile(fixture),
+        password: SecretString::from("legacy-v31-pass".to_owned()),
+        keyfile: None,
+        webdav_secret: SecretString::from(String::new()),
+    });
+    let v3_id = match recv_timeout(&mut rx).await? {
+        AppEvent::VaultOpened {
+            result: Ok(summary),
+            ..
+        } => {
+            assert!(summary.workspace.is_legacy_v3);
+            summary.vault_id
         }
+        other => return Err(format!("Unexpected v3 open: {other:?}").into()),
+    };
 
-        controller.submit(AppCommand::LockVault);
-        let _ = recv_timeout(&mut rx).await?;
-
-        controller.submit(AppCommand::UnlockRegisteredVault {
-            vault_id: v3_id,
-            password: SecretString::from("testpass123".to_owned()),
-            keyfile: None,
-            webdav_secret: SecretString::from(String::new()),
-            recover: false,
-        });
-        match recv_timeout(&mut rx).await? {
-            AppEvent::VaultOpened {
-                result: Ok(summary),
-                ..
-            } => {
-                assert!(!summary.workspace.is_legacy_v3);
-                assert_eq!(summary.workspace.format_label, "KDBX 4.1");
-            }
-            other => return Err(format!("Unexpected upgraded reopen: {other:?}").into()),
+    controller.submit(AppCommand::UpgradeVaultToV4_1);
+    match recv_timeout(&mut rx).await? {
+        AppEvent::MutationApplied { page, .. } => {
+            assert!(!page.is_legacy_v3);
+            assert_eq!(page.format_label, "KDBX 4.1");
         }
+        other => return Err(format!("Unexpected v3 upgrade: {other:?}").into()),
     }
 
+    controller.submit(AppCommand::LockVault);
+    let _ = recv_timeout(&mut rx).await?;
+
+    controller.submit(AppCommand::UnlockRegisteredVault {
+        vault_id: v3_id,
+        password: SecretString::from("legacy-v31-pass".to_owned()),
+        keyfile: None,
+        webdav_secret: SecretString::from(String::new()),
+        recover: false,
+    });
+    match recv_timeout(&mut rx).await? {
+        AppEvent::VaultOpened {
+            result: Ok(summary),
+            ..
+        } => {
+            assert!(!summary.workspace.is_legacy_v3);
+            assert_eq!(summary.workspace.format_label, "KDBX 4.1");
+        }
+        other => return Err(format!("Unexpected upgraded reopen: {other:?}").into()),
+    }
+
+    Ok(())
+}
+
+/// Writes only to granted names within the test's isolated output directory.
+struct TestOutput(PathBuf);
+
+impl mykeepass_app_model::FilePickerPort for TestOutput {
+    fn pick_open_vault(&self) -> Result<Option<mykeepass_app_model::PickedDocument>, String> {
+        Ok(None)
+    }
+
+    fn pick_create_vault(
+        &self,
+        _: &str,
+    ) -> Result<Option<mykeepass_app_model::PickedDocument>, String> {
+        Ok(None)
+    }
+
+    fn pick_keyfile_bytes(&self) -> Result<Option<mykeepass_app_model::PickedBytes>, String> {
+        Ok(None)
+    }
+
+    fn pick_import_attachment(&self) -> Result<Option<mykeepass_app_model::PickedBytes>, String> {
+        Ok(None)
+    }
+
+    fn pick_output(&self, name: &str) -> Result<Option<String>, String> {
+        Ok(Some(name.into()))
+    }
+
+    fn write_output(&self, id: &str, bytes: &[u8]) -> Result<(), String> {
+        if !matches!(id, "output.txt" | "generated.keyx") {
+            return Err("Unknown test grant".into());
+        }
+        std::fs::write(self.0.join(id), bytes).map_err(|error| error.to_string())
+    }
+
+    fn pick_custom_ca_pem(&self) -> Result<Option<mykeepass_app_model::PickedBytes>, String> {
+        Ok(None)
+    }
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn scoped_edits_preserve_keepassxc_data_after_publish_and_reopen()
+-> Result<(), Box<dyn std::error::Error>> {
+    use mykeepass_app_model::PickedBytes;
+    use mykeepass_kdbx::{CompositeKey, Database, EntryValue, KeyFile, XmlElement};
+    use uuid::Uuid;
+
+    let dir = tempfile::tempdir()?;
+    let paths = AppPaths::from_data_dir(dir.path().join("data"));
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/keepassxc-v41-full.kdbx");
+    let password = "test-master-password";
+    let key = CompositeKey::from_password(password);
+    let entry_uuid = Uuid::from_bytes([0x11; 16]);
+    let mut before = Database::open_file(&fixture, &key)?;
+    before
+        .find_entry_mut(entry_uuid)
+        .ok_or("Missing fixture entry")?
+        .unknown_elements
+        .push(XmlElement {
+            name: "ProtectedPluginData".into(),
+            attributes: vec![("Protected".into(), "True".into())],
+            children: Vec::new(),
+            protected_value: Some(SecretString::from("fixture plugin content")),
+        });
+    let external = dir.path().join("fixture.kdbx");
+    std::fs::write(&external, before.to_bytes(&key)?)?;
+
+    let mut config = ControllerConfig::new(paths, Arc::new(MemorySecretStore::default()));
+    config.file_picker = Some(Arc::new(TestOutput(dir.path().to_owned())));
+    config.use_fast_test_kdf = true;
+    config.auto_sync.enabled = false;
+    let (controller, mut events) = AppController::with_channel(config)?;
+    controller.submit(AppCommand::OpenManagedVault {
+        destination: StorageDestination::LocalFile(external.clone()),
+        password: SecretString::from(password),
+        keyfile: None,
+        webdav_secret: SecretString::default(),
+    });
+    let vault_id = match recv_timeout(&mut events).await? {
+        AppEvent::VaultOpened {
+            result: Ok(opened), ..
+        } => opened.vault_id,
+        event => return Err(format!("Open failed: {event:?}").into()),
+    };
+    controller.submit(AppCommand::QueryWorkspace {
+        group: None,
+        selected: Some(entry_uuid),
+        query: String::new(),
+        filter: EntryFilter::All,
+        page: 0,
+    });
+    let entry = match recv_timeout(&mut events).await? {
+        AppEvent::WorkspaceProjected { page, .. } => page.selected_entry.ok_or("Missing entry")?,
+        event => return Err(format!("Query failed: {event:?}").into()),
+    };
+    let mut draft = EntryDraftInput {
+        editing_uuid: Some(entry_uuid),
+        group_uuid: entry.group_uuid,
+        title: "Edited fixture entry".into(),
+        username: entry.username.clone(),
+        password: entry.password.clone(),
+        url: entry.url.clone(),
+        tags: "fixture; edited".into(),
+        notes: entry.notes.clone(),
+        custom_fields: entry
+            .custom_fields
+            .iter()
+            .map(|field| CustomFieldInput {
+                key: field.key.clone(),
+                value: field.value.clone(),
+                protected: field.protected,
+            })
+            .collect(),
+    };
+    draft.custom_fields.push(CustomFieldInput {
+        key: "Recovery note".into(),
+        value: SecretString::from("synthetic private note"),
+        protected: true,
+    });
+    controller.submit(AppCommand::SaveEntry(draft));
+    assert!(matches!(
+        recv_timeout(&mut events).await?,
+        AppEvent::MutationApplied { .. }
+    ));
+
+    let payload = b"added via scoped attachment import";
+    controller.submit(AppCommand::ImportScopedAttachment {
+        entry_uuid,
+        file: PickedBytes {
+            display_name: "new.txt".into(),
+            bytes: Zeroizing::new(payload.to_vec()),
+        },
+    });
+    assert!(matches!(
+        recv_timeout(&mut events).await?,
+        AppEvent::MutationApplied { .. }
+    ));
+    controller.submit(AppCommand::ExportScopedAttachment {
+        entry_uuid,
+        name: "new.txt".into(),
+        destination: "output.txt".into(),
+    });
+    assert!(matches!(
+        recv_timeout(&mut events).await?,
+        AppEvent::ScopedOutputWritten { result: Ok(()), .. }
+    ));
+    assert_eq!(std::fs::read(dir.path().join("output.txt"))?, payload);
+    controller.submit(AppCommand::GenerateScopedKeyFile {
+        destination: "generated.keyx".into(),
+    });
+    assert!(matches!(
+        recv_timeout(&mut events).await?,
+        AppEvent::ScopedOutputWritten { result: Ok(()), .. }
+    ));
+    assert_eq!(
+        KeyFile::from_file(&dir.path().join("generated.keyx"))?.format(),
+        mykeepass_kdbx::KeyFileFormat::XmlV2
+    );
+
+    let original = before
+        .find_entry(entry_uuid)
+        .ok_or("Missing original entry")?;
+    let active = controller.active_vault().ok_or("Missing active vault")?;
+    let working_path = active
+        .lock()
+        .await
+        .path()
+        .ok_or("Missing private copy path")?
+        .to_owned();
+    let saved_copy = Database::open_file(&working_path, &key)?;
+    let saved_entry = saved_copy
+        .find_entry(entry_uuid)
+        .ok_or("Missing entry in saved private copy")?;
+    assert!(saved_entry.history.starts_with(&original.history));
+
+    let sync = controller.submit(AppCommand::SyncNow {
+        webdav_secret: SecretString::default(),
+    });
+    loop {
+        if let AppEvent::StorageSynced { op_id, result, .. } = recv_timeout(&mut events).await?
+            && op_id == sync
+        {
+            result?;
+            break;
+        }
+    }
+    controller.submit(AppCommand::LockVault);
+    assert!(matches!(
+        recv_timeout(&mut events).await?,
+        AppEvent::VaultLocked { result: Ok(_), .. }
+    ));
+    controller.submit(AppCommand::UnlockRegisteredVault {
+        vault_id,
+        password: SecretString::from(password),
+        keyfile: None,
+        webdav_secret: SecretString::default(),
+        recover: false,
+    });
+    assert!(matches!(
+        recv_timeout(&mut events).await?,
+        AppEvent::VaultOpened { result: Ok(_), .. }
+    ));
+
+    let reopened = Database::open_file(&external, &key)?;
+    let edited = reopened
+        .find_entry(entry_uuid)
+        .ok_or("Missing edited entry")?;
+    assert_eq!(edited.title(), Some("Edited fixture entry"));
+    assert_eq!(edited.tags, "fixture; edited");
+    assert!(
+        edited
+            .get_field("Recovery note")
+            .is_some_and(EntryValue::is_protected)
+    );
+    assert_eq!(original.unknown_elements, edited.unknown_elements);
+    assert_eq!(original.custom_data, edited.custom_data);
+    assert_eq!(
+        original.get_field("KPEX_PASSKEY_PRIVATE_KEY_PEM"),
+        edited.get_field("KPEX_PASSKEY_PRIVATE_KEY_PEM"),
+    );
+    // Publication sorts history and may remap binary pool indices.
+    for snapshot in &original.history {
+        assert!(edited.history.iter().any(|candidate| {
+            snapshot.times.last_modification_time == candidate.times.last_modification_time
+                && snapshot.strings == candidate.strings
+                && snapshot.tags == candidate.tags
+                && snapshot.unknown_elements == candidate.unknown_elements
+                && snapshot.custom_data == candidate.custom_data
+        }));
+    }
+    for file in &original.binaries {
+        let before_blob = before
+            .binaries
+            .get(file.ref_id)
+            .ok_or("Missing fixture binary")?;
+        let published_ref = edited
+            .binaries
+            .iter()
+            .find(|item| item.key == file.key)
+            .ok_or("Lost attachment reference")?;
+        let after_blob = reopened
+            .binaries
+            .get(published_ref.ref_id)
+            .ok_or("Lost fixture binary")?;
+        assert_eq!(before_blob.data, after_blob.data);
+    }
+    assert_eq!(before.root.custom_data, reopened.root.custom_data);
+    assert_eq!(before.meta.custom_data, reopened.meta.custom_data);
+    assert_eq!(before.deleted_objects, reopened.deleted_objects);
     Ok(())
 }

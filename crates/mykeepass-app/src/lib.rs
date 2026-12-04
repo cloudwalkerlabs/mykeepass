@@ -1854,6 +1854,7 @@ pub fn handle_event(
                 Err(error) => ui.set_error(error.into()),
             }
         }
+        AppEvent::ScopedOutputWritten { .. } => {}
         AppEvent::KeyFileGenerated { result, .. } => match result {
             Ok(path) => ui.set_notice(format!("Keyfile saved to {}", path.display()).into()),
             Err(error) => ui.set_error(error.into()),

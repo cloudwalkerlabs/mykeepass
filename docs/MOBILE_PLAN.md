@@ -275,6 +275,18 @@ via WebDAV on Android emulator/device. See the
    zeroized worker buffers and cancellation on lock), Entry History viewer &
    restore, keyfile generation, and KDBX 3.1 -> 4.1 upgrade.
 
+Android exposes entry and group editing, Recycle Bin restore to a selected
+group, and permanent deletion with confirmation. The editor keeps input as a
+draft until Save. Accepted edits persist to the private copy through the
+serialized worker. Publishing to the configured storage remains a separate
+action. Mobile uses the desktop generator panel in a full-screen page and
+supports copying a generated secret or applying it to an entry draft.
+
+Attachments and generated keyfiles use scoped documents. Export asks for a
+destination before reading attachment bytes. Pending selections are invalidated
+on lock. Entry history can be inspected and restored, and legacy vaults can be
+upgraded to KDBX 4.1 in the private copy.
+
 **Exit Gate:** Edit/save/reopen round-trips verify lossless preservation of
 unknown XML, `CustomData`, `KeePassXC-Browser Settings`, `KPEX_PASSKEY_*`,
 `History`, `DeletedObjects`, and `<Binaries>`.

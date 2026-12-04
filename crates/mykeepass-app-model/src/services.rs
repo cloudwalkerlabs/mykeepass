@@ -69,12 +69,17 @@ pub trait FilePickerPort: Send + Sync {
     /// Returns a human-readable error if the OS picker or stream read fails.
     fn pick_import_attachment(&self) -> Result<Option<PickedBytes>, String>;
 
-    /// Prompts the user to export attachment bytes to a user-chosen destination.
-    /// Returns `Ok(true)` if exported or `Ok(false)` if the user cancelled.
+    /// Prompts for a new output document (for a keyfile or attachment).
     ///
     /// # Errors
-    /// Returns a human-readable error if the OS picker or stream write fails.
-    fn pick_export_attachment(&self, suggested_name: &str, bytes: &[u8]) -> Result<bool, String>;
+    /// Returns a human-readable error if the picker fails.
+    fn pick_output(&self, suggested_name: &str) -> Result<Option<String>, String>;
+
+    /// Writes bytes to an output document granted by the picker.
+    ///
+    /// # Errors
+    /// Returns a human-readable error if the stream write fails.
+    fn write_output(&self, id: &str, bytes: &[u8]) -> Result<(), String>;
 
     /// Prompts the user to select a PEM-encoded custom root CA certificate.
     ///

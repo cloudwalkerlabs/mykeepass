@@ -3,6 +3,8 @@
 //! Updating an entry preserves all unknown XML elements, `History`,
 //! `<Binaries>`, and `KPEX_PASSKEY_*` attributes untouched.
 
+use std::collections::HashSet;
+
 use mykeepass_core::PASSKEY_ATTRIBUTE_PREFIX;
 use mykeepass_kdbx::{
     Entry, EntryString, EntryValue, FIELD_NOTES, FIELD_PASSWORD, FIELD_TITLE, FIELD_URL,
@@ -53,28 +55,7 @@ pub struct EntryDraftInput {
 /// Returns a validation error if the title is empty or a custom field uses a
 /// reserved key.
 pub fn apply_draft_to_entry(entry: &mut Entry, draft: &EntryDraftInput) -> Result<(), String> {
-    if draft.title.trim().is_empty() {
-        return Err("Entry title cannot be empty".into());
-    }
-    for cf in &draft.custom_fields {
-        let key = cf.key.trim();
-        if key.is_empty() {
-            return Err("Custom field name cannot be empty".into());
-        }
-        if key.starts_with(PASSKEY_ATTRIBUTE_PREFIX) {
-            return Err(
-                "Passkey attributes are managed internally and cannot be edited here".into(),
-            );
-        }
-        if matches!(
-            key,
-            FIELD_TITLE | FIELD_USERNAME | FIELD_PASSWORD | FIELD_URL | FIELD_NOTES
-        ) {
-            return Err(format!(
-                "'{key}' is a standard field and cannot be duplicated"
-            ));
-        }
-    }
+    validate_draft(draft)?;
 
     // Preserve any `KPEX_PASSKEY_*` attributes untouched for lossless round-tripping.
     let preserved_passkeys: Vec<EntryString> = entry
@@ -117,5 +98,36 @@ pub fn apply_draft_to_entry(entry: &mut Entry, draft: &EntryDraftInput) -> Resul
     }
 
     entry.strings.extend(preserved_passkeys);
+    Ok(())
+}
+
+pub(crate) fn validate_draft(draft: &EntryDraftInput) -> Result<(), String> {
+    if draft.title.trim().is_empty() {
+        return Err("Entry title cannot be empty".into());
+    }
+    let mut keys = HashSet::new();
+    for cf in &draft.custom_fields {
+        let key = cf.key.trim();
+        if key.is_empty() {
+            return Err("Custom field name cannot be empty".into());
+        }
+        if !keys.insert(key) {
+            return Err(format!("Custom field '{key}' is duplicated"));
+        }
+        if key.starts_with(PASSKEY_ATTRIBUTE_PREFIX) {
+            return Err(
+                "Passkey attributes are managed internally and cannot be edited here".into(),
+            );
+        }
+        if matches!(
+            key,
+            FIELD_TITLE | FIELD_USERNAME | FIELD_PASSWORD | FIELD_URL | FIELD_NOTES
+        ) {
+            return Err(format!(
+                "'{key}' is a standard field and cannot be duplicated"
+            ));
+        }
+    }
+
     Ok(())
 }

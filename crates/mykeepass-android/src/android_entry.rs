@@ -9,11 +9,11 @@ use jni::objects::JObject;
 use jni::refs::Global;
 use mykeepass_app_model::{AppCommand, AppController};
 use mykeepass_slint_mobile_view::MobileAppWindow;
-use slint::ComponentHandle;
 use slint::android::android_activity::{MainEvent, PollEvent};
+use slint::{ComponentHandle, Timer};
 
 use crate::android_services::AndroidServices;
-use crate::shell::{mobile_app_paths, wire_mobile_window};
+use crate::shell::{ATTACHMENT_PICKER_GRACE, mobile_app_paths, wire_mobile_window};
 
 /// Android `NativeActivity` entry point invoked by `android-activity`.
 #[allow(unsafe_code)]
@@ -56,6 +56,7 @@ pub extern "Rust" fn android_main(app: slint::android::AndroidApp) {
         controller: Arc::downgrade(&controller),
         window: window.as_weak(),
         cleanup_on_focus: Cell::new(false),
+        picker_timeout: Timer::default(),
     });
 
     if window.run().is_err() {
@@ -68,6 +69,7 @@ struct Lifecycle {
     controller: std::sync::Weak<AppController>,
     window: slint::Weak<MobileAppWindow>,
     cleanup_on_focus: Cell<bool>,
+    picker_timeout: Timer,
 }
 
 impl Lifecycle {
@@ -84,15 +86,49 @@ impl Lifecycle {
                 }
                 // A system biometric prompt may pause the Activity without stopping it.
                 if !self.services.authenticating() {
-                    self.background(&controller);
+                    self.pause_or_stop(&controller);
                 }
             }
-            MainEvent::Stop => self.background(&controller),
-            MainEvent::GainedFocus if self.cleanup_on_focus.replace(false) => {
-                // Android can deny clipboard reads while the Activity lacks focus.
-                controller.submit(AppCommand::ClearClipboard);
+            MainEvent::Stop => self.pause_or_stop(&controller),
+            MainEvent::GainedFocus => {
+                self.picker_timeout.stop();
+                if self.cleanup_on_focus.replace(false) {
+                    // Android can deny clipboard reads while the Activity lacks focus.
+                    controller.submit(AppCommand::ClearClipboard);
+                }
             }
             _ => {}
+        }
+    }
+
+    fn pause_or_stop(&self, controller: &AppController) {
+        let attachment_picker = self.services.picking_document()
+            && self
+                .window
+                .upgrade()
+                .is_some_and(|window| window.get_screen() == "files" && window.get_picker_busy());
+        if !attachment_picker {
+            self.background(controller);
+            return;
+        }
+        // The owned SAF activity can stop the main activity. Give it a bounded
+        // window and arm the normal flush-and-lock barrier if focus stays away.
+        if !self.picker_timeout.running() {
+            self.cleanup_on_focus.set(true);
+            controller.submit(AppCommand::ClearClipboard);
+            let window = self.window.clone();
+            let controller = self.controller.clone();
+            self.picker_timeout.start(
+                slint::TimerMode::SingleShot,
+                ATTACHMENT_PICKER_GRACE,
+                move || {
+                    if let Some(window) = window.upgrade() {
+                        window.invoke_backgrounded();
+                    } else if let Some(controller) = controller.upgrade() {
+                        controller.submit(AppCommand::LockVault);
+                    }
+                },
+            );
         }
     }
 

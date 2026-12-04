@@ -764,6 +764,42 @@ impl VaultService {
     // Entry CRUD, History & Attachments
     // -------------------------------------------------------------------------
 
+    /// Permanently removes every item in the Recycle Bin and records tombstones.
+    ///
+    /// # Errors
+    /// Returns [`VaultError::Locked`] if there is no active vault.
+    pub fn empty_recycle_bin(&mut self) -> Result<(), VaultError> {
+        let unlocked = self.state.as_mut().ok_or(VaultError::Locked)?;
+        let bin_uuid = unlocked.database.meta.recycle_bin_uuid;
+        if !unlocked.database.meta.recycle_bin_enabled
+            || bin_uuid.is_nil()
+            || bin_uuid == unlocked.database.root.uuid
+        {
+            return Ok(());
+        }
+        let Some(bin) = unlocked.database.find_group_mut(bin_uuid) else {
+            return Ok(());
+        };
+        if bin.entries.is_empty() && bin.groups.is_empty() {
+            return Ok(());
+        }
+        let entries = std::mem::take(&mut bin.entries);
+        let groups = std::mem::take(&mut bin.groups);
+        let now = Utc::now();
+        bin.times.touch_modified(now);
+        let tombstones = &mut unlocked.database.deleted_objects;
+        tombstones.extend(entries.into_iter().map(|entry| DeletedObject {
+            uuid: entry.uuid,
+            deletion_time: now,
+            unknown_elements: Vec::new(),
+        }));
+        for group in groups {
+            record_group_tombstones(&group, now, tombstones);
+        }
+        unlocked.mark_dirty();
+        Ok(())
+    }
+
     /// Inserts a new [`Entry`] into `group_uuid` and returns its UUID.
     ///
     /// # Errors

@@ -23,7 +23,7 @@ use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, watch};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::editing::{EntryDraftInput, apply_draft_to_entry};
+use crate::editing::{EntryDraftInput, apply_draft_to_entry, validate_draft};
 use crate::projection::{EntryFilter, ProjectionCache, ProjectionRequest, WorkspacePage};
 use crate::provider::{
     DocumentStorageFactory, StorageDestination, build_storage_binding, prepare_storage_provider,
@@ -279,6 +279,15 @@ pub enum AppCommand {
         /// `true` to permanently delete; `false` to move to Recycle Bin when enabled.
         permanent: bool,
     },
+    /// Move or restore a group by choosing its destination.
+    MoveGroup {
+        /// Group being moved.
+        group_uuid: Uuid,
+        /// New parent group.
+        target_parent_uuid: Uuid,
+    },
+    /// Permanently delete all contents of the Recycle Bin.
+    EmptyRecycleBin,
     /// Create or update an entry (preserving passkeys/history/unknown XML) and autosave.
     SaveEntry(EntryDraftInput),
     /// Delete or recycle an entry and autosave.
@@ -327,6 +336,27 @@ pub enum AppCommand {
         name: String,
         /// Destination file path on disk.
         output_path: PathBuf,
+    },
+    /// Attach bytes already selected with a scoped picker.
+    ImportScopedAttachment {
+        /// Target entry.
+        entry_uuid: Uuid,
+        /// Bounded, zeroized file contents and display name.
+        file: PickedBytes,
+    },
+    /// Export an attachment to a destination granted by the scoped picker.
+    ExportScopedAttachment {
+        /// Target entry.
+        entry_uuid: Uuid,
+        /// Attachment name within the entry.
+        name: String,
+        /// Granted destination identifier.
+        destination: String,
+    },
+    /// Generate and export an XML keyfile to a granted destination.
+    GenerateScopedKeyFile {
+        /// Granted destination identifier.
+        destination: String,
     },
     /// Remove an attachment from `entry_uuid` and autosave.
     RemoveAttachment {
@@ -441,6 +471,8 @@ pub enum AppEvent {
         op_id: u64,
         /// Error message.
         error: String,
+        /// The vault was already changed in memory. Retry the save, not the mutation.
+        changed: bool,
     },
     /// A password or passphrase was generated off the UI thread.
     SecretGenerated {
@@ -466,6 +498,15 @@ pub enum AppEvent {
         op_id: u64,
         /// Exported file path, or error.
         result: Result<PathBuf, String>,
+    },
+    /// A scoped document export completed.
+    ScopedOutputWritten {
+        /// Session epoch at admission.
+        epoch: u64,
+        /// Operation ID.
+        op_id: u64,
+        /// Success or user-facing error.
+        result: Result<(), String>,
     },
     /// Live synchronization state update (e.g. connecting, reconciling).
     SyncStatusChanged {
@@ -930,22 +971,48 @@ impl AppController {
                     Ok((msg.into(), None))
                 });
             }
+            AppCommand::MoveGroup {
+                group_uuid,
+                target_parent_uuid,
+            } => {
+                self.spawn_mutation(op_id, MutationSelection::Clear, move |vault| {
+                    vault
+                        .move_group(group_uuid, target_parent_uuid)
+                        .map_err(|e| e.to_string())?;
+                    vault.save().map_err(|e| e.to_string())?;
+                    Ok(("Group moved".into(), None))
+                });
+            }
+            AppCommand::EmptyRecycleBin => {
+                self.spawn_mutation(op_id, MutationSelection::Clear, |vault| {
+                    vault.empty_recycle_bin().map_err(|e| e.to_string())?;
+                    vault.save().map_err(|e| e.to_string())?;
+                    Ok(("Recycle Bin emptied".into(), None))
+                });
+            }
             AppCommand::SaveEntry(draft) => {
                 self.spawn_mutation(op_id, MutationSelection::Keep, move |vault| {
                     let target_uuid = if let Some(existing_uuid) = draft.editing_uuid {
-                        let mut apply_err = None;
+                        validate_draft(&draft)?;
+                        let db = vault.database().map_err(|e| e.to_string())?;
+                        let target = db
+                            .find_group(draft.group_uuid)
+                            .ok_or("The destination group no longer exists")?;
+                        let already_in_target = target
+                            .entries
+                            .iter()
+                            .any(|entry| entry.uuid == existing_uuid);
                         vault
                             .update_entry(existing_uuid, |entry| {
-                                if let Err(err) = apply_draft_to_entry(entry, &draft) {
-                                    apply_err = Some(err);
-                                }
+                                // Validated before recording a history snapshot.
+                                let _ = apply_draft_to_entry(entry, &draft);
                             })
                             .map_err(|e| e.to_string())?;
-                        if let Some(err) = apply_err {
-                            return Err(err);
+                        if !already_in_target {
+                            vault
+                                .move_entry(existing_uuid, draft.group_uuid)
+                                .map_err(|e| e.to_string())?;
                         }
-                        // Move entry if its group changed.
-                        let _ = vault.move_entry(existing_uuid, draft.group_uuid);
                         existing_uuid
                     } else {
                         let mut entry = Entry::new();
@@ -1021,6 +1088,41 @@ impl AppController {
                 name,
                 output_path,
             } => self.spawn_export_attachment(op_id, entry_uuid, name, output_path),
+            AppCommand::ImportScopedAttachment { entry_uuid, file } => {
+                self.spawn_mutation(op_id, MutationSelection::Select(entry_uuid), move |vault| {
+                    let entry = vault
+                        .database()
+                        .map_err(|e| e.to_string())?
+                        .find_entry(entry_uuid)
+                        .ok_or("The entry no longer exists")?;
+                    if file.display_name.trim().is_empty() {
+                        return Err("The selected attachment has no filename".into());
+                    }
+                    if entry
+                        .binaries
+                        .iter()
+                        .any(|file_ref| file_ref.key == file.display_name)
+                    {
+                        return Err("An attachment with that name already exists".into());
+                    }
+                    let name = file.display_name;
+                    vault
+                        .attach_file(entry_uuid, name.clone(), file.bytes.to_vec(), true)
+                        .and_then(|_| vault.save())
+                        .map_err(|e| e.to_string())?;
+                    Ok((format!("Attached '{name}'"), Some(entry_uuid)))
+                });
+            }
+            AppCommand::ExportScopedAttachment {
+                entry_uuid,
+                name,
+                destination,
+            } => {
+                self.spawn_scoped_output(op_id, destination, Some((entry_uuid, name)));
+            }
+            AppCommand::GenerateScopedKeyFile { destination } => {
+                self.spawn_scoped_output(op_id, destination, None);
+            }
             AppCommand::RemoveAttachment { entry_uuid, name } => {
                 self.spawn_mutation(op_id, MutationSelection::Select(entry_uuid), move |vault| {
                     vault
@@ -1388,6 +1490,7 @@ impl AppController {
                     epoch,
                     op_id,
                     error: "Vault is locked".into(),
+                    changed: false,
                 });
                 return;
             };
@@ -1408,9 +1511,10 @@ impl AppController {
                     if worker_epoch.load(Ordering::Acquire) != epoch {
                         return Err(mykeepass_core::VaultError::Locked);
                     }
+                    let revision = service.revision();
                     let (notice, selected) = match op(service) {
                         Ok(val) => val,
-                        Err(err) => return Ok(Err(err)),
+                        Err(err) => return Ok(Err((err, revision != service.revision()))),
                     };
                     let mut req = last_query
                         .lock()
@@ -1440,10 +1544,10 @@ impl AppController {
                     let page = req
                         .build_page(service, &mut cache_guard)
                         .map_err(|e| e.to_string());
-                    Ok(page.map(|p| (notice, p)))
+                    Ok(page.map(|p| (notice, p)).map_err(|error| (error, true)))
                 })
                 .await
-                .map_err(|e| e.to_string())
+                .map_err(|e| (e.to_string(), false))
                 .and_then(std::convert::identity);
 
             // Reject late completions after lock or session change.
@@ -1460,10 +1564,11 @@ impl AppController {
                         page,
                     });
                 }
-                Err(error) => sink(AppEvent::MutationFailed {
+                Err((error, changed)) => sink(AppEvent::MutationFailed {
                     epoch,
                     op_id,
                     error,
+                    changed,
                 }),
             }
         });
@@ -1532,6 +1637,68 @@ impl AppController {
         });
     }
 
+    fn spawn_scoped_output(
+        &self,
+        op_id: u64,
+        destination: String,
+        attachment: Option<(Uuid, String)>,
+    ) {
+        let epoch = self.session_epoch();
+        let session_epoch = Arc::clone(&self.session_epoch);
+        let file_writes = Arc::clone(&self.file_writes);
+        let sink = Arc::clone(&self.sink);
+        let picker = self.file_picker();
+        let vault = attachment.as_ref().and_then(|_| self.active_vault());
+        self.spawn_task(async move {
+            let result = async {
+                let picker = picker.ok_or("File picker unavailable")?;
+                let attachment = if let Some((uuid, name)) = attachment {
+                    let vault = vault.ok_or("Vault is locked")?;
+                    let worker_epoch = Arc::clone(&session_epoch);
+                    Some(
+                        VaultWorker::new(vault)
+                            .run(move |service| {
+                                if worker_epoch.load(Ordering::Acquire) != epoch {
+                                    return Err(mykeepass_core::VaultError::Locked);
+                                }
+                                service
+                                    .read_attachment(uuid, &name)
+                                    .map(|file| Zeroizing::new(file.data.to_vec()))
+                            })
+                            .await
+                            .map_err(|e| e.to_string())?,
+                    )
+                } else {
+                    None
+                };
+                let file_write = file_writes.lock_owned().await;
+                let worker_epoch = Arc::clone(&session_epoch);
+                tokio::task::spawn_blocking(move || {
+                    let _file_write = file_write;
+                    if worker_epoch.load(Ordering::Acquire) != epoch {
+                        return Err("Document export was cancelled".into());
+                    }
+                    if let Some(bytes) = attachment {
+                        picker.write_output(&destination, &bytes)
+                    } else {
+                        let (_key, xml) = KeyFile::generate_v2();
+                        picker.write_output(&destination, xml.as_bytes())
+                    }
+                })
+                .await
+                .map_err(|e| format!("Document worker failed: {e}"))?
+            }
+            .await;
+            if session_epoch.load(Ordering::Acquire) == epoch {
+                sink(AppEvent::ScopedOutputWritten {
+                    epoch,
+                    op_id,
+                    result,
+                });
+            }
+        });
+    }
+
     fn spawn_import_attachment(
         &self,
         op_id: u64,
@@ -1550,6 +1717,7 @@ impl AppController {
                     epoch,
                     op_id,
                     error: "Vault is locked".into(),
+                    changed: false,
                 });
                 return;
             };
@@ -1582,6 +1750,7 @@ impl AppController {
                             epoch,
                             op_id,
                             error,
+                            changed: false,
                         });
                     }
                     return;
@@ -1639,6 +1808,7 @@ impl AppController {
                     epoch,
                     op_id,
                     error,
+                    changed: false,
                 }),
             }
         });
