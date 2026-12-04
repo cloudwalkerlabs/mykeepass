@@ -51,6 +51,13 @@ pub extern "Rust" fn android_main(app: slint::android::AndroidApp) {
         tracing::error!("Failed to initialize AppController");
         return;
     };
+    let license_services = services.clone();
+    window.on_open_licenses(move || {
+        // The Activity posts the request to Android's UI thread.
+        if license_services.open_licenses().is_err() {
+            tracing::warn!("Failed to open third-party licenses");
+        }
+    });
     let _ = lifecycle.set(Lifecycle {
         services,
         controller: Arc::downgrade(&controller),

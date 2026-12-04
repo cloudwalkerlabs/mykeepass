@@ -421,6 +421,8 @@ Modeled directly on `cloudwalkerlabs/ferryapp`:
   The headless `iced_test` scenarios use temporary data directories and a loopback WebDAV server.
 - `packaging/linux/check_gui.sh` verifies the X11 `WM_CLASS` and `_NET_WM_ICON`
   of the desktop binary in CI and after installing the Debian package.
+- Android CI cross-compiles both shipped ABIs with cargo-ndk and assembles the
+  debug and instrumentation APKs.
 - `licenses` job: `cargo about generate --locked --fail about.hbs -o THIRD_PARTY_LICENSES.html`
 - `.github/dependabot.yml`: weekly `cargo` (with `iced*` grouped separately) and `github-actions` updates.
 
@@ -431,6 +433,9 @@ Triggered on `release: [published]` (`vMAJOR.MINOR.PATCH`) and `workflow_dispatc
 - **Windows x64 (`windows-2025` + NSIS):** Per-user NSIS installer (`%LOCALAPPDATA%\Programs\MyKeePass`, GUI + `mykeepass-proxy.exe` + `THIRD_PARTY_LICENSES.html` + `AppUserModelId` `dev.fanchao.MyKeePass`), verified via silent install (`//S`), smoke tests, and silent uninstall check.
 - **Linux `.deb` (`amd64` & `arm64` inside `debian:12` container):** Packages GUI + `mykeepass-proxy` + `.desktop` + icons + licenses; verified in `linux-check` on clean `debian:12` under `Xvfb`.
 - **Arch Linux (`archlinux:base-devel`):** Generates `PKGBUILD` repackaging the release `.deb`s, builds as non-root `builder` with `makepkg`, verifies `pacman -U` install + binary smoke tests.
+- **Android APK (`arm64-v8a` and `x86_64`):** Gradle packages both release
+  libraries and the offline About notices. The build signs and verifies the APK
+  with Android SDK tools before publishing it with the release checksums.
 - **Signing & Publishing:**
   - `SHA256SUMS` + GPG-signed `SHA256SUMS.asc` (`RELEASE_GPG_KEY`), attached to GitHub Release.
   - Full releases (non-prerelease) publish:
