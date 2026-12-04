@@ -78,3 +78,30 @@ On the isolated emulator or test device, use the synthetic
 
 Android keeps the app surface private in screenshots. To capture the layout,
 render the shared mobile view with synthetic data on a private host display.
+
+
+## Verify vault editing and tools
+
+Use copies of the synthetic fixtures on the isolated emulator or test device.
+
+1. Open the full fixture and edit the GitHub entry. Add a tag, a plain field,
+   and a protected field. Confirm that Back offers to discard unsaved changes.
+   Save the draft, inspect History, and restore the previous version.
+2. Generate a password and a passphrase. Copy a generated value and apply one
+   to a draft. Create a subgroup from the **Groups** screen, then move an entry
+   into it. Delete and restore the entry or subgroup by selecting a destination
+   in **Recycle Bin**. Empty the bin after confirming permanent deletion.
+3. On the entry’s **Attachments** page, import a small synthetic file and export
+   a copy through Android’s document picker. Compare the bytes and try cancelling
+   a picker. Lock while a picker result is outstanding and confirm the result
+   cannot change or export an entry after the session ends.
+4. During vault creation, generate a keyfile, add the saved file, and verify
+   that the resulting vault requires it on reopen. Open the legacy fixture,
+   upgrade it to KDBX 4.1, then lock and reopen the private copy.
+5. Publish fixture changes and open the published copy in KeePassXC. Verify
+   browser settings, entry metadata, passkeys, history and the remaining
+   attachments. The controller fixture test also checks unknown protected XML
+   and the original deletion tombstones after an edit and publish.
+
+Capture mobile layouts with synthetic data on a private host display.
+`FLAG_SECURE` stays enabled in the Android APK.
