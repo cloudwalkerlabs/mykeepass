@@ -1,6 +1,6 @@
 import { AboutSlint, Button, CheckBox, LineEdit, ListView, Palette, ScrollView, Spinner, StandardButton } from "std-widgets.slint";
 
-import { VaultRow, GroupRow, EntryRow, CustomFieldRow, AttachmentRow, EntryListRow, MasterPasswordFields, EntryPasswordActions, EntryDetailField, EntrySearch, PasskeyDetails, VaultListRow, WebDavFields, Brand } from "../../mykeepass-slint-shared/ui/vault.slint";
+import { VaultRow, GroupRow, EntryRow, CustomFieldRow, AttachmentRow, EntryResults, MasterPasswordFields, EntryPasswordActions, EntryCredentials, EntryDetailField, EntrySearch, PasskeyDetails, VaultChooserActions, VaultRegistry, VaultSubmitAction, VaultUnlockHeading, WebDavFields, Brand } from "../../mykeepass-slint-shared/ui/vault.slint";
 export { VaultRow, GroupRow, EntryRow, CustomFieldRow, AttachmentRow }
 
 export struct HistoryRow {
@@ -1664,23 +1664,9 @@ export component AppWindow inherits Window {
                 }
                 VerticalLayout {
                     alignment: center;
-                    HorizontalLayout {
-                        spacing: 8px;
-                        Button {
-                            text: @tr("Create Vault");
-                            icon: @image-url("../../mykeepass-slint-shared/ui/icons/plus.svg");
-                            icon-size: 15px;
-                            colorize-icon: true;
-                            primary: true;
-                            clicked => { root.start-onboarding(true); }
-                        }
-                        Button {
-                            text: @tr("Open Vault");
-                            icon: @image-url("../../mykeepass-slint-shared/ui/icons/folder.svg");
-                            icon-size: 15px;
-                            colorize-icon: true;
-                            clicked => { root.start-onboarding(false); }
-                        }
+                    VaultChooserActions {
+                        dark: root.dark;
+                        start(creating) => { root.start-onboarding(creating); }
                     }
                 }
             }
@@ -1723,19 +1709,11 @@ export component AppWindow inherits Window {
                 }
             }
 
-            if root.vaults.length > 0: ListView {
+            if root.vaults.length > 0: VaultRegistry {
                 vertical-stretch: 1;
-                for vault in root.vaults: Rectangle {
-                    height: 92px;
-                    VaultListRow {
-                        y: 4px;
-                        width: parent.width - 6px;
-                        height: parent.height - 8px;
-                        item: vault;
-                        dark: root.dark;
-                        selected => { root.choose-vault(vault.id, vault.name, vault.provider, vault.offline-present); }
-                    }
-                }
+                rows: root.vaults;
+                dark: root.dark;
+                selected(vault) => { root.choose-vault(vault.id, vault.name, vault.provider, vault.offline-present); }
             }
         }
 
@@ -1898,12 +1876,9 @@ export component AppWindow inherits Window {
                         }
                         if root.busy: Text { text: root.busy-message; color: root.muted; vertical-alignment: center; }
                         Rectangle { horizontal-stretch: 1; background: transparent; }
-                        Button {
-                            text: root.onboarding-create ? @tr("Create & Unlock") : @tr("Open & Unlock");
-                            icon: @image-url("../../mykeepass-slint-shared/ui/icons/lock.svg");
-                            icon-size: 15px;
-                            colorize-icon: true;
-                            primary: true;
+                        VaultSubmitAction {
+                            dark: root.dark;
+                            creating: root.onboarding-create;
                             enabled: !root.busy;
                             clicked => { root.submit-onboarding(); }
                         }
@@ -1967,67 +1942,10 @@ export component AppWindow inherits Window {
                         padding: 32px;
                         spacing: 18px;
 
-                        // Hero vault identity
-                        VerticalLayout {
-                            spacing: 10px;
-                            HorizontalLayout {
-                                alignment: center;
-                                Rectangle {
-                                    width: 58px;
-                                    height: 58px;
-                                    border-radius: 16px;
-                                    background: root.accent-soft;
-                                    border-color: root.line;
-                                    border-width: 1px;
-                                    Image {
-                                        source: @image-url("../../mykeepass-slint-shared/ui/icons/lock.svg");
-                                        width: 26px;
-                                        height: 26px;
-                                        x: (parent.width - self.width) / 2;
-                                        y: (parent.height - self.height) / 2;
-                                        colorize: root.dark ? #A9BCE0 : root.accent;
-                                    }
-                                }
-                            }
-                            Text {
-                                text: root.selected-vault-name;
-                                color: root.ink;
-                                font-size: 22px;
-                                font-weight: 700;
-                                horizontal-alignment: center;
-                                wrap: word-wrap;
-                            }
-                            HorizontalLayout {
-                                alignment: center;
-                                Rectangle {
-                                    border-radius: 999px;
-                                    background: root.surface-alt;
-                                    border-color: root.line;
-                                    border-width: 1px;
-                                    HorizontalLayout {
-                                        padding-left: 10px;
-                                        padding-right: 10px;
-                                        padding-top: 4px;
-                                        padding-bottom: 4px;
-                                        spacing: 6px;
-                                        VerticalLayout {
-                                            alignment: center;
-                                            Image {
-                                                source: @image-url("../../mykeepass-slint-shared/ui/icons/database.svg");
-                                                width: 12px;
-                                                height: 12px;
-                                                colorize: root.muted;
-                                            }
-                                        }
-                                        Text {
-                                            text: root.selected-vault-provider;
-                                            color: root.muted;
-                                            font-size: 12px;
-                                            vertical-alignment: center;
-                                        }
-                                    }
-                                }
-                            }
+                        VaultUnlockHeading {
+                            dark: root.dark;
+                            name: root.selected-vault-name;
+                            provider: root.selected-vault-provider;
                         }
 
                         if root.selected-vault-missing-copy: Rectangle {
@@ -2096,13 +2014,11 @@ export component AppWindow inherits Window {
                         // Primary unlock action + busy indicator
                         VerticalLayout {
                             spacing: 10px;
-                            Button {
-                                text: root.busy ? root.busy-message
-                                    : (root.unlock-recover ? @tr("Recover & Unlock") : @tr("Unlock Vault"));
-                                icon: @image-url("../../mykeepass-slint-shared/ui/icons/lock.svg");
-                                icon-size: 15px;
-                                colorize-icon: true;
-                                primary: true;
+                            VaultSubmitAction {
+                                dark: root.dark;
+                                returning: true;
+                                recovery: root.unlock-recover;
+                                busy-label: root.busy ? root.busy-message : "";
                                 enabled: !root.busy;
                                 clicked => { root.submit-unlock(); }
                             }
@@ -2489,45 +2405,15 @@ export component AppWindow inherits Window {
                             edited(val) => { root.search-changed(val); }
                         }
 
-                        HorizontalLayout {
-                            padding-left: 4px;
-                            Text {
-                                text: root.matching-count == 1 ? "1 entry" : root.matching-count + " entries";
-                                color: root.muted; font-size: 12px; font-weight: 500;
-                                horizontal-stretch: 1;
-                                vertical-alignment: center;
-                            }
-                        }
-
-                        if root.entries.length == 0: VerticalLayout {
+                        EntryResults {
                             vertical-stretch: 1;
-                            alignment: center;
-                            spacing: 10px;
-                            HorizontalLayout {
-                                alignment: center;
-                                Image {
-                                    source: @image-url("../../mykeepass-slint-shared/ui/icons/search.svg");
-                                    width: 24px; height: 24px;
-                                    colorize: root.muted;
-                                }
-                            }
-                            Text {
-                                text: @tr("No matching entries");
-                                color: root.muted;
-                                horizontal-alignment: center;
-                            }
-                        }
-
-                        if root.entries.length > 0: ListView {
-                            vertical-stretch: 1;
-                            for item in root.entries: EntryListRow {
-                                item: item;
-                                dark: root.dark;
-                                selected(uuid) => {
-                                    root.select-entry(uuid);
-                                    if (root.layout-compact) {
-                                        root.compact-show-detail = true;
-                                    }
+                            dark: root.dark;
+                            entries: root.entries;
+                            matching-count: root.matching-count;
+                            selected(uuid) => {
+                                root.select-entry(uuid);
+                                if (root.layout-compact) {
+                                    root.compact-show-detail = true;
                                 }
                             }
                         }
@@ -2780,57 +2666,14 @@ export component AppWindow inherits Window {
                                 padding: 14px;
                                 spacing: 14px;
 
-                                if root.detail-username != "": VerticalLayout {
-                                    spacing: 6px;
-                                    HorizontalLayout {
-                                        spacing: 6px;
-                                        VerticalLayout {
-                                            alignment: center;
-                                            Image {
-                                                source: @image-url("../../mykeepass-slint-shared/ui/icons/user.svg");
-                                                width: 13px; height: 13px;
-                                                colorize: root.muted;
-                                            }
-                                        }
-                                        Text { text: @tr("Username"); color: root.muted; font-size: 12px; font-weight: 600; vertical-alignment: center; }
-                                    }
-                                    HorizontalLayout {
-                                        spacing: 8px;
-                                        Text { text: root.detail-username; color: root.ink; font-size: 14px; wrap: word-wrap; horizontal-stretch: 1; vertical-alignment: center; }
-                                        Button {
-                                            text: @tr("Copy");
-                                            icon: @image-url("../../mykeepass-slint-shared/ui/icons/copy.svg");
-                                            icon-size: 15px;
-                                            colorize-icon: true;
-                                            accessible-label: @tr("Copy username");
-                                            clicked => { root.copy-username(); }
-                                        }
-                                    }
-                                }
-
-                                if root.detail-username != "": Rectangle { height: 1px; background: root.line; }
-
-                                VerticalLayout {
-                                    spacing: 6px;
-                                    HorizontalLayout {
-                                        spacing: 6px;
-                                        VerticalLayout {
-                                            alignment: center;
-                                            Image {
-                                                source: @image-url("../../mykeepass-slint-shared/ui/icons/key.svg");
-                                                width: 13px; height: 13px;
-                                                colorize: root.muted;
-                                            }
-                                        }
-                                        Text { text: @tr("Password"); color: root.muted; font-size: 12px; font-weight: 600; vertical-alignment: center; }
-                                    }
-                                    EntryPasswordActions {
-                                        dark: root.dark;
-                                        revealed: root.detail-password-revealed;
-                                        password: root.detail-password;
-                                        copy => { root.copy-password(); }
-                                        toggle => { root.toggle-password-reveal(); }
-                                    }
+                                EntryCredentials {
+                                    dark: root.dark;
+                                    username: root.detail-username;
+                                    revealed: root.detail-password-revealed;
+                                    password: root.detail-password;
+                                    copy-user => { root.copy-username(); }
+                                    copy-password => { root.copy-password(); }
+                                    toggle => { root.toggle-password-reveal(); }
                                 }
                             }
                         }

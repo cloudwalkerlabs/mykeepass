@@ -1,5 +1,5 @@
-import { Button, LineEdit, ListView, Palette, ScrollView } from "std-widgets.slint";
-import { AttachmentRow, Brand, CustomFieldRow, EntryDetailField, EntryListRow, EntryPasswordActions, EntrySearch, PasskeyDetails, EntryRow, GroupRow, MasterPasswordFields, VaultListRow, VaultRow, WebDavFields } from "../../mykeepass-slint-shared/ui/vault.slint";
+import { LineEdit, ListView, Palette, ScrollView } from "std-widgets.slint";
+import { AttachmentRow, Brand, CustomFieldRow, EntryCredentials, EntryDetailField, EntryResults, EntryPasswordActions, EntrySearch, PasskeyDetails, EntryRow, GroupRow, MasterPasswordFields, VaultButton, VaultChooserActions, VaultRegistry, VaultSubmitAction, VaultUnlockHeading, VaultRow, WebDavFields } from "../../mykeepass-slint-shared/ui/vault.slint";
 export { AttachmentRow, CustomFieldRow, EntryRow, GroupRow, VaultRow }
 
 component Field inherits LineEdit {
@@ -7,10 +7,8 @@ component Field inherits LineEdit {
     accessible-label: self.placeholder-text;
 }
 
-component Action inherits Button {
-    colorize-icon: true;
-    min-width: 48px;
-    min-height: 48px;
+component Action inherits VaultButton {
+    touch-target: 44px;
 }
 
 component Card inherits Rectangle {
@@ -28,13 +26,13 @@ component Pager inherits HorizontalLayout {
     in property <int> pages: 1;
     callback change-page(int);
     spacing: 8px;
-    Action { text: "Previous"; enabled: root.page > 0; clicked => { root.change-page(root.page - 1); } }
+    Action { dark: root.dark; text: "Previous"; enabled: root.page > 0; clicked => { root.change-page(root.page - 1); } }
     Text {
         text: (root.page + 1) + " / " + root.pages;
         color: Brand.muted(root.dark); horizontal-alignment: center; vertical-alignment: center;
         horizontal-stretch: 1;
     }
-    Action { text: "Next"; enabled: root.page + 1 < root.pages; clicked => { root.change-page(root.page + 1); } }
+    Action { dark: root.dark; text: "Next"; enabled: root.page + 1 < root.pages; clicked => { root.change-page(root.page + 1); } }
 }
 
 export component MobileAppWindow inherits Window {
@@ -149,7 +147,7 @@ export component MobileAppWindow inherits Window {
 
             HorizontalLayout {
                 spacing: 8px;
-                if root.screen != "chooser" && root.screen != "entries": Action {
+                if root.screen != "chooser" && root.screen != "entries": Action { dark: root.dark-mode;
                     icon: @image-url("../../mykeepass-slint-shared/ui/icons/chevron-left.svg");
                     accessible-label: "Back";
                     clicked => { root.back-requested(); }
@@ -164,7 +162,7 @@ export component MobileAppWindow inherits Window {
                     color: root.ink; font-size: 23px; font-weight: 700;
                     vertical-alignment: center; overflow: elide; horizontal-stretch: 1;
                 }
-                if root.workspace: Action {
+                if root.workspace: Action { dark: root.dark-mode;
                     icon: @image-url("../../mykeepass-slint-shared/ui/icons/lock.svg");
                     accessible-label: "Lock vault";
                     clicked => { root.lock-vault(); }
@@ -176,7 +174,7 @@ export component MobileAppWindow inherits Window {
             if root.screen == "entries" && root.publication != "": HorizontalLayout {
                 spacing: 6px;
                 Text { text: root.publication; color: root.ink; wrap: word-wrap; horizontal-stretch: 1; vertical-alignment: center; }
-                if root.can-publish: Action { text: "Retry"; clicked => { root.publish-vault(); } }
+                if root.can-publish: Action { dark: root.dark-mode; text: "Retry"; clicked => { root.publish-vault(); } }
             }
             if root.workspace && root.clipboard-banner != "": Card {
                 dark: root.dark-mode;
@@ -188,27 +186,22 @@ export component MobileAppWindow inherits Window {
 
             if root.screen == "chooser": VerticalLayout {
                 spacing: 10px;
-                HorizontalLayout {
-                    spacing: 8px;
-                    Action { text: "Open vault"; horizontal-stretch: 1; clicked => { root.navigate("open"); } }
-                    Action { text: "Create vault"; primary: true; horizontal-stretch: 1; clicked => { root.navigate("create"); } }
+                VaultChooserActions {
+                    dark: root.dark-mode;
+                    touch-layout: true;
+                    start(creating) => { root.navigate(creating ? "create" : "open"); }
                 }
                 Text { text: "Vaults on this device"; color: root.muted; font-size: 13px; font-weight: 600; }
                 if root.vaults.length == 0 && !root.busy: Text {
                     text: "Open a KeePass vault or create one.";
                     color: root.muted; wrap: word-wrap; vertical-stretch: 1;
                 }
-                if root.vaults.length > 0: ListView {
+                if root.vaults.length > 0: VaultRegistry {
                     vertical-stretch: 1;
-                    for row in root.vaults: Rectangle {
-                        height: 72px;
-                        VaultListRow {
-                            y: 3px; height: 66px;
-                            dark: root.dark-mode; compact: true;
-                            item: row;
-                            selected(id) => { root.choose-vault(id); }
-                        }
-                    }
+                    dark: root.dark-mode;
+                    compact: true;
+                    rows: root.vaults;
+                    selected(vault) => { root.choose-vault(vault.id); }
                 }
                 if root.registry-pages > 1: Pager {
                     dark: root.dark-mode; page: root.registry-page; pages: root.registry-pages;
@@ -220,20 +213,19 @@ export component MobileAppWindow inherits Window {
                 VerticalLayout {
                     alignment: start;
                     spacing: 10px;
-                    if root.screen == "unlock": VerticalLayout {
-                        spacing: 4px;
-                        Text { text: root.vault-name; color: root.ink; font-size: 20px; font-weight: 700; wrap: word-wrap; }
-                        Text {
-                            text: root.recovery ? "Restore the private copy from " + root.provider-label + "." : root.provider-label;
-                            color: root.muted; wrap: word-wrap;
-                        }
+                    if root.screen == "unlock": VaultUnlockHeading {
+                        dark: root.dark-mode;
+                        compact: true;
+                        name: root.vault-name;
+                        provider: root.provider-label;
+                        recovery: root.recovery;
                     }
                     if root.screen == "onboarding": VerticalLayout {
                         spacing: 8px;
                         HorizontalLayout {
                             spacing: 6px;
-                            Action { text: "Device / cloud file"; primary: !root.webdav; horizontal-stretch: 1; enabled: !root.busy && !root.picker-busy; clicked => { root.choose-storage(false); } }
-                            Action { text: "WebDAV"; primary: root.webdav; horizontal-stretch: 1; enabled: !root.busy && !root.picker-busy; clicked => { root.choose-storage(true); } }
+                            Action { dark: root.dark-mode; text: "Device / cloud file"; primary: !root.webdav; horizontal-stretch: 1; enabled: !root.busy && !root.picker-busy; clicked => { root.choose-storage(false); } }
+                            Action { dark: root.dark-mode; text: "WebDAV"; primary: root.webdav; horizontal-stretch: 1; enabled: !root.busy && !root.picker-busy; clicked => { root.choose-storage(true); } }
                         }
                         if root.creating: VerticalLayout {
                             spacing: 6px;
@@ -242,7 +234,7 @@ export component MobileAppWindow inherits Window {
                         }
                         if !root.webdav: VerticalLayout {
                             if root.document-name != "": Text { text: root.document-name; color: root.ink; wrap: char-wrap; }
-                            Action {
+                            Action { dark: root.dark-mode;
                                 text: root.document-name == "" ? "Choose vault file" : "Change vault file";
                                 enabled: !root.busy && !root.picker-busy;
                                 clicked => { root.pick-document(); }
@@ -269,7 +261,7 @@ export component MobileAppWindow inherits Window {
                             MasterPasswordFields {
                                 dark: root.dark-mode;
                                 busy: root.busy || root.picker-busy;
-                                action-height: 48px;
+                                action-height: 44px;
                                 native-reveal: true;
                                 password <=> root.password-input;
                                 show-password <=> root.show-password;
@@ -278,24 +270,28 @@ export component MobileAppWindow inherits Window {
                             if root.keyfile-name != "": Text { text: root.keyfile-name; color: root.ink; wrap: char-wrap; }
                             HorizontalLayout {
                                 spacing: 6px;
-                                Action {
+                                Action { dark: root.dark-mode;
                                     text: root.keyfile-name == "" ? "Add keyfile" : "Change keyfile";
                                     horizontal-stretch: 1; enabled: !root.busy && !root.picker-busy;
                                     clicked => { root.pick-keyfile(); }
                                 }
-                                if root.keyfile-name != "": Action {
+                                if root.keyfile-name != "": Action { dark: root.dark-mode;
                                     text: "Remove"; enabled: !root.busy && !root.picker-busy;
                                     clicked => { root.clear-keyfile(); }
                                 }
                             }
                         }
                     }
-                    Action {
-                        text: root.screen == "unlock" ? (root.recovery ? "Recover & unlock" : "Unlock") : (root.creating ? "Create & unlock" : "Open & unlock");
-                        primary: true; enabled: !root.busy && !root.picker-busy;
+                    VaultSubmitAction {
+                        dark: root.dark-mode;
+                        touch-target: 44px;
+                        returning: root.screen == "unlock";
+                        recovery: root.recovery;
+                        creating: root.creating;
+                        enabled: !root.busy && !root.picker-busy;
                         clicked => { root.submit-credentials(); }
                     }
-                    if root.screen == "unlock" && !root.recovery && root.biometric-available && root.biometric-enrolled: Action {
+                    if root.screen == "unlock" && !root.recovery && root.biometric-available && root.biometric-enrolled: Action { dark: root.dark-mode;
                         text: "Unlock with biometrics"; enabled: !root.busy && !root.picker-busy;
                         clicked => { root.unlock-biometric(); }
                     }
@@ -306,33 +302,25 @@ export component MobileAppWindow inherits Window {
                 EntrySearch { min-height: 48px; text <=> root.search-query; edited => { root.search-changed(); } }
                 HorizontalLayout {
                     spacing: 6px;
-                    Action {
+                    Action { dark: root.dark-mode;
                         text: root.group-label; horizontal-stretch: 1;
                         icon: @image-url("../../mykeepass-slint-shared/ui/icons/folder.svg");
                         clicked => { root.navigate("groups"); }
                     }
-                    if root.biometric-available: Action {
+                    if root.biometric-available: Action { dark: root.dark-mode;
                         text: "Quick unlock"; clicked => { root.navigate("quick-unlock"); }
                     }
                 }
-                Text {
-                    text: root.matching-count == 1 ? "1 entry" : root.matching-count + " entries";
-                    color: root.muted; font-size: 13px;
-                }
                 Card {
-                    dark: root.dark-mode; vertical-stretch: 1;
+                    dark: root.dark-mode;
+                    vertical-stretch: 1;
                     VerticalLayout {
-                        padding: 6px;
-                        if root.entries.length == 0: Text {
-                            text: "No matching entries"; color: root.muted;
-                            horizontal-alignment: center; vertical-alignment: center;
-                        }
-                        if root.entries.length > 0: ListView {
-                            vertical-stretch: 1;
-                            for row in root.entries: EntryListRow {
-                                item: row; dark: root.dark-mode;
-                                selected(id) => { root.select-entry(id); }
-                            }
+                        padding: 8px;
+                        EntryResults {
+                            dark: root.dark-mode;
+                            entries: root.entries;
+                            matching-count: root.matching-count;
+                            selected(id) => { root.select-entry(id); }
                         }
                     }
                 }
@@ -343,13 +331,13 @@ export component MobileAppWindow inherits Window {
             }
             if root.screen == "groups": VerticalLayout {
                 spacing: 6px;
-                Action { text: "All groups"; primary: root.filter == 0 && root.group-label == "All groups"; clicked => { root.select-group("", "All groups"); } }
+                Action { dark: root.dark-mode; text: "All groups"; primary: root.filter == 0 && root.group-label == "All groups"; clicked => { root.select-group("", "All groups"); } }
                 HorizontalLayout {
                     spacing: 6px;
-                    Action { text: "Passkeys"; primary: root.filter == 1; clicked => { root.select-filter(1); } }
-                    Action { text: "Attachments"; primary: root.filter == 2; clicked => { root.select-filter(2); } }
+                    Action { dark: root.dark-mode; text: "Passkeys"; primary: root.filter == 1; clicked => { root.select-filter(1); } }
+                    Action { dark: root.dark-mode; text: "Attachments"; primary: root.filter == 2; clicked => { root.select-filter(2); } }
                 }
-                Action {
+                Action { dark: root.dark-mode;
                     text: "Recycle Bin (" + root.recycle-bin-count + ")"; primary: root.filter == 3;
                     clicked => { root.select-filter(3); }
                 }
@@ -357,7 +345,7 @@ export component MobileAppWindow inherits Window {
                     vertical-stretch: 1;
                     for group in root.groups: HorizontalLayout {
                         padding-left: min(group.depth, 6) * 10px;
-                        if !group.is-recycle-bin: Action {
+                        if !group.is-recycle-bin: Action { dark: root.dark-mode;
                             text: group.name + " (" + group.count + ")";
                             primary: group.selected && root.filter == 0;
                             clicked => { root.select-group(group.uuid, group.name); }
@@ -368,6 +356,7 @@ export component MobileAppWindow inherits Window {
             if root.screen == "detail": ScrollView {
                 vertical-stretch: 1;
                 VerticalLayout {
+                    alignment: start;
                     spacing: 10px;
                     Text { text: root.entry-title; color: root.ink; font-size: 22px; font-weight: 700; wrap: word-wrap; }
                     if root.entry-path != "": Text { text: root.entry-path; color: root.muted; wrap: word-wrap; }
@@ -375,22 +364,20 @@ export component MobileAppWindow inherits Window {
                         dark: root.dark-mode;
                         VerticalLayout {
                             padding: 12px; spacing: 10px;
-                            if root.entry-username != "": HorizontalLayout {
-                                spacing: 6px;
-                                EntryDetailField { dark: root.dark-mode; label: "Username"; value: root.entry-username; horizontal-stretch: 1; }
-                                Action { text: "Copy"; accessible-label: "Copy username"; clicked => { root.copy-field("username", ""); } }
-                            }
-                            if root.has-entry-password: VerticalLayout {
-                                Text { text: "Password"; color: root.muted; font-size: 12px; font-weight: 600; }
-                                EntryPasswordActions {
-                                    dark: root.dark-mode; revealed: root.password-revealed; password: root.entry-password; action-height: 48px;
-                                    copy => { root.copy-field("password", ""); }
-                                    toggle => { root.toggle-password(); }
-                                }
+                            EntryCredentials {
+                                dark: root.dark-mode;
+                                touch-target: 44px;
+                                username: root.entry-username;
+                                show-password: root.has-entry-password;
+                                revealed: root.password-revealed;
+                                password: root.entry-password;
+                                copy-user => { root.copy-field("username", ""); }
+                                copy-password => { root.copy-field("password", ""); }
+                                toggle => { root.toggle-password(); }
                             }
                             if root.entry-url != "": VerticalLayout {
                                 EntryDetailField { dark: root.dark-mode; label: "URL"; value: root.entry-url; }
-                                Action { text: "Open link"; clicked => { root.open-entry-url(); } }
+                                Action { dark: root.dark-mode; text: "Open link"; clicked => { root.open-entry-url(); } }
                             }
                         }
                     }
@@ -403,7 +390,7 @@ export component MobileAppWindow inherits Window {
                             value: field.is-protected ? "••••••••" : field.value;
                             horizontal-stretch: 1;
                         }
-                        Action { text: "Copy"; accessible-label: "Copy " + field.key; clicked => { root.copy-field("custom", field.key); } }
+                        Action { dark: root.dark-mode; text: "Copy"; accessible-label: "Copy " + field.key; clicked => { root.copy-field("custom", field.key); } }
                     }
                     for file in root.attachments: EntryDetailField { dark: root.dark-mode; label: "Attachment"; value: file.name + " · " + file.size-label; }
                     if root.passkey-rp != "": PasskeyDetails {
@@ -420,7 +407,7 @@ export component MobileAppWindow inherits Window {
                     text: root.biometric-enrolled ? "Biometric quick unlock is enabled for this vault." : "Use Android biometrics to unlock this password-only vault on this device.";
                     color: root.ink; wrap: word-wrap;
                 }
-                Action {
+                Action { dark: root.dark-mode;
                     text: root.biometric-enrolled ? "Disable quick unlock" : "Enable quick unlock";
                     enabled: !root.biometric-busy;
                     clicked => { root.toggle-biometric(); }

@@ -109,7 +109,8 @@ flowchart TB
        built-in `Window.safe-area-insets` and `Window.virtual-keyboard-size`
        (plus optional `top-inset`/`bottom-inset`/`keyboard-height`/`back-requested`
        overrides), renders Settings/Generator/About as full-screen pages/sheets,
-       hides desktop-only Browser IPC, and enforces touch target sizes (≥44 px).
+       hides desktop-only Browser IPC, uses the same `fluent` widget style, and
+       enforces touch target sizes (≥44 px).
 
 ---
 
@@ -231,9 +232,10 @@ read-only + onboarding + unlock flow on Android.
    `KPEX_PASSKEY_PRIVATE_KEY_PEM`), with `Window.safe-area-insets` /
    `Window.virtual-keyboard-size` and light/dark theme handling.
 
-The Android shell uses the shared vault chooser rows, password and WebDAV
-fields, entry search and rows, and entry detail components from
-`crates/mykeepass-slint-shared/ui`. It binds SAF documents and zeroized keyfile
+Both shells use the vault chooser actions and registry, unlock heading,
+credential forms, entry results, and credential detail from
+`crates/mykeepass-slint-shared/ui`. The shared slate buttons have a compact
+face and a 44 px touch target on Android. It binds SAF documents and zeroized keyfile
 bytes to the same controller used for desktop vault operations. Returning
 unlock uses the encrypted private copy. Recovery downloads and validates a
 replacement before registering it. A validated import or recovery records the
