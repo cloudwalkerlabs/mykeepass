@@ -231,9 +231,26 @@ read-only + onboarding + unlock flow on Android.
    `KPEX_PASSKEY_PRIVATE_KEY_PEM`), with `Window.safe-area-insets` /
    `Window.virtual-keyboard-size` and light/dark theme handling.
 
+The Android shell uses the shared vault chooser rows, password and WebDAV
+fields, entry search and rows, and entry detail components from
+`crates/mykeepass-slint-shared/ui`. It binds SAF documents and zeroized keyfile
+bytes to the same controller used for desktop vault operations. Returning
+unlock uses the encrypted private copy. Recovery downloads and validates a
+replacement before registering it. A validated import or recovery records the
+downloaded ciphertext digest and provider revision as its synchronization
+baseline.
+
+The workspace presents one pane at a time and debounces search for 120 ms.
+The controller projects up to 200 entries per page and filters protected
+passkey material from the view. Passwords enter the view only on reveal.
+Biometric enrollment seals the verified password of a password-only vault.
+Cancellation or an invalidated seal leaves password unlock available. The
+Android window keeps `FLAG_SECURE` throughout these flows.
+
 **Exit Gate:** Real KeePassXC 4.1 fixture vaults (with attachments, history,
 browser settings, passkeys) unlock, search, copy, lock, and reopen offline and
-via WebDAV on Android emulator/device.
+via WebDAV on Android emulator/device. See the
+[Android verification instructions](../mobile/android/README.md).
 
 ---
 
