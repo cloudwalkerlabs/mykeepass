@@ -550,6 +550,8 @@ pub struct ControllerConfig {
     pub clipboard: Option<Arc<dyn ClipboardPort>>,
     /// Optional biometric gate override.
     pub biometrics: Option<Arc<dyn BiometricGate>>,
+    /// Store that biometrically authorizes each seal and unseal itself.
+    pub biometric_secrets: Option<Arc<dyn SecretStore>>,
     /// Optional platform document storage factory (Android SAF / future iOS bookmarks).
     pub document_storage: Option<Arc<dyn DocumentStorageFactory>>,
     /// Optional platform file/document picker port.
@@ -570,6 +572,7 @@ impl ControllerConfig {
             backup_store: None,
             clipboard: None,
             biometrics: None,
+            biometric_secrets: None,
             document_storage: None,
             file_picker: None,
             auto_sync: AutoSyncConfig::default(),
@@ -633,6 +636,7 @@ pub struct AppController {
     backup_store: Arc<dyn BackupStore>,
     clipboard: Arc<StdMutex<ClipboardTracker>>,
     biometrics: Option<Arc<dyn BiometricGate>>,
+    biometric_secrets: Option<Arc<dyn SecretStore>>,
     document_storage: Option<Arc<dyn DocumentStorageFactory>>,
     file_picker: Option<Arc<dyn FilePickerPort>>,
     auto_sync: AutoSyncConfig,
@@ -684,6 +688,7 @@ impl AppController {
             backup_store,
             clipboard: Arc::new(StdMutex::new(ClipboardTracker::new(clipboard_port))),
             biometrics: config.biometrics,
+            biometric_secrets: config.biometric_secrets,
             document_storage: config.document_storage,
             file_picker: config.file_picker,
             auto_sync: config.auto_sync,
@@ -2054,7 +2059,11 @@ impl AppController {
             .ok()
             .and_then(|g| g.as_ref().map(|s| s.vault_id.clone()));
         let biometrics = self.biometrics.clone();
-        let secrets = Arc::clone(&self.secret_store);
+        let secrets = Arc::clone(
+            self.biometric_secrets
+                .as_ref()
+                .unwrap_or(&self.secret_store),
+        );
         let session_epoch = Arc::clone(&self.session_epoch);
         let sink = Arc::clone(&self.sink);
 
@@ -2063,8 +2072,8 @@ impl AppController {
                 let available = biometrics.as_ref().is_some_and(|gate| gate.is_available());
                 let enrolled = if let Some(id) = vault_id {
                     secrets
-                        .get_secret(&format!("quick-unlock:{id}"))
-                        .is_ok_and(|v| v.is_some())
+                        .contains_secret(&format!("quick-unlock:{id}"))
+                        .unwrap_or(false)
                 } else {
                     false
                 };
@@ -2097,13 +2106,18 @@ impl AppController {
 
     fn spawn_enroll_biometric(&self, op_id: u64, password: SecretString) {
         let epoch = self.session_epoch();
+        let sealed_store = self.biometric_secrets.is_some();
         let vault_id = self
             .active_session
             .lock()
             .ok()
             .and_then(|g| g.as_ref().map(|s| s.vault_id.clone()));
         let biometrics = self.biometrics.clone();
-        let secrets = Arc::clone(&self.secret_store);
+        let secrets = Arc::clone(
+            self.biometric_secrets
+                .as_ref()
+                .unwrap_or(&self.secret_store),
+        );
         let session_epoch = Arc::clone(&self.session_epoch);
         let sink = Arc::clone(&self.sink);
 
@@ -2116,8 +2130,10 @@ impl AppController {
                 let Some(gate) = biometrics else {
                     return Err("Biometric hardware is unavailable".into());
                 };
-                gate.verify("Enroll MyKeePass vault for biometric quick-unlock")
-                    .map_err(|e| e.to_string())?;
+                if !sealed_store {
+                    gate.verify("Enroll MyKeePass vault for biometric quick-unlock")
+                        .map_err(|e| e.to_string())?;
+                }
                 if epoch_check.load(Ordering::Acquire) != epoch {
                     return Err("Session locked before keychain enrollment".into());
                 }
@@ -2155,7 +2171,11 @@ impl AppController {
             .ok()
             .and_then(|g| g.as_ref().map(|s| s.vault_id.clone()));
         let biometrics = self.biometrics.clone();
-        let secrets = Arc::clone(&self.secret_store);
+        let secrets = Arc::clone(
+            self.biometric_secrets
+                .as_ref()
+                .unwrap_or(&self.secret_store),
+        );
         let session_epoch = Arc::clone(&self.session_epoch);
         let sink = Arc::clone(&self.sink);
 
@@ -2392,7 +2412,10 @@ async fn run_open_managed(
         .await
         .map_err(|e| e.to_string())??;
 
-        if is_create && let Ok(Some(_)) = provider.stat(&remote_path).await {
+        if is_create
+            && let Ok(Some(metadata)) = provider.stat(&remote_path).await
+            && !provider.is_initial_upload_placeholder(&metadata)
+        {
             return Err(
                 "A vault already exists at this location. Open it or choose another location."
                     .into(),

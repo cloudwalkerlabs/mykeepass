@@ -49,8 +49,8 @@ entry-level reconciliation rather than unconditional replacement.
   entry/group/metadata/attachment merge against the latest private state.
   Identical content may short-circuit work; local storage never bypasses merge.
 - Preserve pre-merge encrypted backups, commit the merged private copy atomically,
-  then publish the merged encrypted KDBX atomically with the fetched revision as
-  a precondition. Reject stale worker completions and rebase concurrent local
+  then publish the merged encrypted KDBX with the fetched revision as a
+  precondition through the provider's documented write guarantees. Reject stale worker completions and rebase concurrent local
   edits through the authoritative writer. A failed publication leaves a durable
   private copy marked pending; do not mark it synchronized until publication is
   acknowledged. Recover an interrupted/ambiguous publication by fetching and
@@ -61,8 +61,9 @@ entry-level reconciliation rather than unconditional replacement.
   atomic replacement (sibling temp file, flush, replace for ordinary paths).
   Atomic replacement alone is not compare-and-swap: specify and test concurrent
   writer guarantees, including limitations with noncooperating external writers.
-  Unsupported coordination or conditional-write capability must produce a
-  recoverable capability/conflict error, never an unconditional overwrite.
+  Android SAF checks the revision immediately before writing, serializes app
+  writes, and verifies the stored bytes after close. A provider that cannot
+  complete the required checks returns a recoverable error.
 - First attachment to an existing target fetches and validates it before
   establishing the private copy. New-vault publication must be create-only;
   if the destination already exists, offer opening/merging it after validation
@@ -156,9 +157,15 @@ serializes cooperating processes and detects external changes observed before
 replacement. It **cannot** exclude an external client that ignores the lock and
 writes in the final check/rename window. The default local adapter therefore
 rejects replacement with a capability error; callers must explicitly select
-advisory coordination for ordinary desktop files. Filesystem/document providers
-that cannot offer these operations must report errors. Unconditional WebDAV
-writes are rejected too; MOVE uses a destination-tagged WebDAV `If` condition.
+advisory coordination for ordinary desktop files. WebDAV MOVE requires a
+destination-tagged WebDAV `If` condition.
+
+Android SAF uses a persisted read/write grant and SHA-256 revisions. Initial
+publication fills an empty document reserved by the system picker. For edits,
+the adapter checks the expected digest, writes the bytes, and re-reads the
+document to verify it before acknowledging publication. SAF can expose an
+incomplete write and permits external changes between the check and the
+write. Failed or ambiguous writes keep the encrypted working copy pending.
 
 Private state uses per-vault atomic records and owner-only directories/files on
 Unix. Publication acknowledgement contains the exact private ciphertext digest:

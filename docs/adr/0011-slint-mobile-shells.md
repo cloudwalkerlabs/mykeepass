@@ -85,8 +85,10 @@ Browser IPC tab) and `mykeepass-slint-mobile-view` (single-window mobile navigat
   `slint`'s `backend-android-activity-06`) and narrow JNI calls to Kotlin OS
   adapters. Confine any required `unsafe` FFI/JNI entry points to an explicitly
   allowlisted, audited OS-glue module inside `mykeepass-android` enforced by
-  `tools/check_slint_policy.py`. No handwritten `unsafe` is permitted anywhere
-  else in the workspace.
+  `tools/check_slint_policy.py`. The Android entry module promotes the borrowed
+  Activity reference to an owned JNI global reference while the original
+  `AndroidApp` remains live. The adapters use safe JNI calls from workers.
+  No handwritten `unsafe` is permitted anywhere else in the workspace.
 
 ### 4. Licensing and renderer guardrails
 

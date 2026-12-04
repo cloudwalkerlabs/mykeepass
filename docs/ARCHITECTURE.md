@@ -215,11 +215,16 @@ flowchart TB
     Merge --> KDBX
 ```
 
-Mobile implementation is planned separately in
-[ADR 0011](adr/0011-slint-mobile-shells.md) and [MOBILE_PLAN.md](MOBILE_PLAN.md)
-(Android-first Slint shell via GitHub Releases, keeping shared config,
-`StorageBinding::PlatformDocument`, `FilePickerPort`, and touch-first Slint
-views iOS-compatible without hooking up iOS builds/releases yet).
+The Android Slint shell injects Keystore, biometrics, clipboard, and document
+adapters into `AppController`. Kotlin owns Android OS APIs. Rust worker threads
+call those adapters through JNI, while the controller owns vault operations
+and the background flush-and-lock barrier. SAF uses persisted permissions
+and SHA-256 revisions. Managed SAF writes check the current revision and
+verify the stored bytes after publication. External writers can race the
+revision check because SAF offers no atomic conditional replacement.
+Shared config, document and picker interfaces, and
+touch-first Slint views remain available for an eventual iOS shell. See
+[ADR 0011](adr/0011-slint-mobile-shells.md) and the [mobile plan](MOBILE_PLAN.md).
 
 ---
 

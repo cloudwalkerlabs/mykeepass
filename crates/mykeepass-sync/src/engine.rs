@@ -127,7 +127,10 @@ pub async fn sync_once(
     .await?;
 
     let remote_stat = storage.stat(remote_path).await?;
-    if let Some(remote_meta) = remote_stat {
+    let may_initialize = !session.target_registered && session.last_synced_etag.is_none();
+    if let Some(remote_meta) = remote_stat
+        .filter(|metadata| !(may_initialize && storage.is_initial_upload_placeholder(metadata)))
+    {
         // Fast-path: when remote ETag and local revision both match the last
         // confirmed sync and there are no pending local changes, skip download
         // and Argon2id KDF decryption completely.
@@ -149,7 +152,7 @@ pub async fn sync_once(
         session.pending_upload = true;
     } else {
         session.pending_upload = true;
-        if session.target_registered || session.last_synced_etag.is_some() {
+        if !may_initialize {
             return Err(SyncError::NotFound(remote_path.to_owned()));
         }
         match try_initial_upload(vault, storage, remote_path, session).await {
@@ -301,7 +304,7 @@ async fn run_merge_retry_loop(
             continue;
         };
         accumulate_report(&mut cumulative, &final_report);
-        // 3e. Conditional atomic upload with 412 conflict retry.
+        // 3e. Conditional publication with conflict retry.
         match storage
             .upload_atomic(remote_path, transport_bytes, condition)
             .await
@@ -327,7 +330,7 @@ async fn run_merge_retry_loop(
                     path = remote_path,
                     attempt = attempt + 1,
                     max_retries = options.max_conflict_retries,
-                    "HTTP 412 conflict on upload; re-fetching and re-merging"
+                    "Revision conflict on upload; re-fetching and re-merging"
                 );
             }
             Err(err) => return Err(err),
@@ -748,39 +751,50 @@ mod worker_tests {
         Ok(())
     }
 
+    struct CountingStorage {
+        inner: crate::local::LocalFileStorage,
+        stats: std::sync::atomic::AtomicUsize,
+        downloads: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::RemoteStorage for CountingStorage {
+        async fn test_connection(&self) -> Result<crate::ServerCapabilities, SyncError> {
+            self.inner.test_connection().await
+        }
+        async fn stat(&self, path: &str) -> Result<Option<RemoteMetadata>, SyncError> {
+            self.stats.fetch_add(1, Ordering::SeqCst);
+            self.inner.stat(path).await
+        }
+        async fn download(&self, path: &str) -> Result<crate::RemoteBlob, SyncError> {
+            self.downloads.fetch_add(1, Ordering::SeqCst);
+            self.inner.download(path).await
+        }
+        fn is_initial_upload_placeholder(&self, metadata: &RemoteMetadata) -> bool {
+            metadata.content_length == Some(0)
+        }
+
+        async fn upload_atomic(
+            &self,
+            path: &str,
+            bytes: Vec<u8>,
+            condition: UploadCondition,
+        ) -> Result<RemoteMetadata, SyncError> {
+            let condition = if condition == UploadCondition::IfNoneMatchAny {
+                let placeholder = self.inner.stat(path).await?.ok_or(SyncError::Conflict)?;
+                if !self.is_initial_upload_placeholder(&placeholder) {
+                    return Err(SyncError::Conflict);
+                }
+                UploadCondition::IfMatch(placeholder.etag.ok_or(SyncError::Conflict)?)
+            } else {
+                condition
+            };
+            self.inner.upload_atomic(path, bytes, condition).await
+        }
+    }
+
     #[tokio::test(flavor = "current_thread")]
-    async fn sync_stat_fast_path_skips_download_when_etag_and_revision_unchanged() -> TestResult {
-        use std::sync::atomic::AtomicUsize;
-
-        struct CountingStorage {
-            inner: crate::local::LocalFileStorage,
-            stats: AtomicUsize,
-            downloads: AtomicUsize,
-        }
-
-        #[async_trait::async_trait]
-        impl crate::RemoteStorage for CountingStorage {
-            async fn test_connection(&self) -> Result<crate::ServerCapabilities, SyncError> {
-                self.inner.test_connection().await
-            }
-            async fn stat(&self, path: &str) -> Result<Option<RemoteMetadata>, SyncError> {
-                self.stats.fetch_add(1, Ordering::SeqCst);
-                self.inner.stat(path).await
-            }
-            async fn download(&self, path: &str) -> Result<crate::RemoteBlob, SyncError> {
-                self.downloads.fetch_add(1, Ordering::SeqCst);
-                self.inner.download(path).await
-            }
-            async fn upload_atomic(
-                &self,
-                path: &str,
-                bytes: Vec<u8>,
-                condition: UploadCondition,
-            ) -> Result<RemoteMetadata, SyncError> {
-                self.inner.upload_atomic(path, bytes, condition).await
-            }
-        }
-
+    async fn reserved_document_initializes_and_uses_revision_fast_path() -> TestResult {
         let dir = std::env::temp_dir().join(format!(
             "mkp-sync-fastpath-{}",
             uuid::Uuid::new_v4().simple()
@@ -789,6 +803,7 @@ mod worker_tests {
         let local_path = dir.join("private.kdbx");
         let remote_path = dir.join("remote.kdbx");
         let remote_str = remote_path.to_string_lossy().into_owned();
+        std::fs::write(&remote_path, [])?;
 
         let mut svc = VaultService::new();
         svc.create_with_config(
@@ -801,12 +816,12 @@ mod worker_tests {
 
         let storage = CountingStorage {
             inner: crate::local::LocalFileStorage::coordinated(),
-            stats: AtomicUsize::new(0),
-            downloads: AtomicUsize::new(0),
+            stats: std::sync::atomic::AtomicUsize::new(0),
+            downloads: std::sync::atomic::AtomicUsize::new(0),
         };
         let mut session = SyncSessionState::default();
 
-        // Initial upload
+        // Initial upload populates the system picker's empty reservation.
         let first = sync_once(
             &vault,
             &storage,
@@ -856,6 +871,21 @@ mod worker_tests {
         .await?;
         assert_eq!(third.action, SyncAction::MergedAndUploaded);
         assert_eq!(storage.downloads.load(Ordering::SeqCst), 1);
+        // An already registered target becoming empty must never be reinitialized.
+        std::fs::write(&remote_path, [])?;
+        assert!(
+            sync_once(
+                &vault,
+                &storage,
+                &remote_str,
+                &mut session,
+                None,
+                SyncCycleOptions::default(),
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(std::fs::metadata(&remote_path)?.len(), 0);
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }

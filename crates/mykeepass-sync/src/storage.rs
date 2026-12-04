@@ -45,7 +45,8 @@ pub struct RemoteBlob {
 pub enum UploadCondition {
     /// Upload only if the remote resource still has this exact `ETag` (`If-Match: <etag>`).
     IfMatch(String),
-    /// Upload only if the remote resource does not exist yet (`If-None-Match: *`).
+    /// Initialize an absent resource (`If-None-Match: *`) or populate the empty
+    /// document reserved by a provider's creation picker.
     IfNoneMatchAny,
     /// Legacy callers only; providers must reject unsupported unconditional writes.
     Unconditional,
@@ -67,7 +68,17 @@ pub trait StorageProvider: Send + Sync {
     /// Returns `Err(SyncError::NotFound(_))` if the remote file does not exist.
     async fn download(&self, path: &str) -> Result<RemoteBlob, SyncError>;
 
-    /// Atomically uploads `bytes` to `path` subject to `condition`.
+    /// Whether the provider uses a reserved, empty document for initial publication.
+    /// Registered targets still undergo the normal fetch and merge checks.
+    fn is_initial_upload_placeholder(&self, _metadata: &RemoteMetadata) -> bool {
+        false
+    }
+
+    /// Publishes `bytes` to `path` subject to `condition`.
+    ///
+    /// Providers advertise their atomic replacement capabilities separately.
+    /// A best-effort implementation must check the revision before writing and
+    /// verify the published contents before acknowledging success.
     ///
     /// Must return `Err(SyncError::Conflict)` on HTTP `412 Precondition Failed`
     /// so the sync engine can re-fetch, re-merge, and retry.

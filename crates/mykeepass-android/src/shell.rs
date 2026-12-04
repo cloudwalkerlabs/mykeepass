@@ -3,56 +3,17 @@
 //! This module forbids FFI and raw pointers so its controller orchestration can
 //! be unit-tested on any host platform.
 
-use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, OnceLock, Weak};
 
 use mykeepass_app_config::AppPaths;
 use mykeepass_app_model::{
     AppCommand, AppController, AppEvent, AutoSyncConfig, ControllerConfig, RegistryVaultSummary,
     StorageDestination,
 };
-use mykeepass_core::{PlatformError, SecretStore};
 use mykeepass_slint_mobile_view::{MobileAppWindow, MobileVaultItem};
 use secrecy::SecretString;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
-use zeroize::Zeroizing;
-
-/// Temporary in-memory secret store used for the M0 vertical feasibility slice.
-///
-/// Replaced in M1 by `AndroidSecretStore` backed by hardware Android Keystore AES-GCM.
-#[derive(Default)]
-pub struct VolatileSecretStore {
-    secrets: Mutex<HashMap<String, Vec<u8>>>,
-}
-
-impl SecretStore for VolatileSecretStore {
-    fn get_secret(&self, key: &str) -> Result<Option<Zeroizing<Vec<u8>>>, PlatformError> {
-        let guard = self
-            .secrets
-            .lock()
-            .map_err(|_| PlatformError::Unavailable("volatile secret lock poisoned".into()))?;
-        Ok(guard.get(key).cloned().map(Zeroizing::new))
-    }
-
-    fn set_secret(&self, key: &str, value: &[u8]) -> Result<(), PlatformError> {
-        let mut guard = self
-            .secrets
-            .lock()
-            .map_err(|_| PlatformError::Unavailable("volatile secret lock poisoned".into()))?;
-        guard.insert(key.to_owned(), value.to_vec());
-        Ok(())
-    }
-
-    fn delete_secret(&self, key: &str) -> Result<(), PlatformError> {
-        let mut guard = self
-            .secrets
-            .lock()
-            .map_err(|_| PlatformError::Unavailable("volatile secret lock poisoned".into()))?;
-        guard.remove(key);
-        Ok(())
-    }
-}
 
 /// Resolves [`AppPaths`] from the platform's internal app-private data directory
 /// (`Context.getFilesDir()` on Android).
@@ -85,31 +46,38 @@ pub fn to_mobile_vault_item(summary: &RegistryVaultSummary) -> MobileVaultItem {
 /// Returns an error if the controller's Tokio runtime fails to start.
 pub fn wire_mobile_window(
     window: &MobileAppWindow,
-    paths: &AppPaths,
+    mut config: ControllerConfig,
     renderer_label: &'static str,
 ) -> Result<Arc<AppController>, String> {
     window.set_renderer_label(SharedString::from(renderer_label));
     window.set_status_text(SharedString::from("Loading vaults…"));
 
     let weak = window.as_weak();
-    let mut config = ControllerConfig::new(paths.clone(), Arc::new(VolatileSecretStore::default()));
     config.auto_sync = AutoSyncConfig {
         enabled: false,
         ..AutoSyncConfig::default()
     };
 
+    let demo_dir = config.paths.config_dir.join("demo-vaults");
+    let controller_ref = Arc::new(OnceLock::<Weak<AppController>>::new());
+    let event_controller = controller_ref.clone();
     let controller = Arc::new(AppController::new(
         config,
         Arc::new(move |event| {
             let weak_for_ui = weak.clone();
+            let controller = event_controller.clone();
             let _ = slint::invoke_from_event_loop(move || {
                 let Some(win) = weak_for_ui.upgrade() else {
                     return;
                 };
-                apply_event_to_window(&win, event);
+                let Some(controller) = controller.get().and_then(Weak::upgrade) else {
+                    return;
+                };
+                apply_event_to_window(&win, event, controller.session_epoch());
             });
         }),
     )?);
+    let _ = controller_ref.set(Arc::downgrade(&controller));
 
     let ctrl_refresh = Arc::clone(&controller);
     window.on_refresh_vaults(move || {
@@ -117,7 +85,6 @@ pub fn wire_mobile_window(
     });
 
     let ctrl_create = Arc::clone(&controller);
-    let demo_dir = paths.config_dir.join("demo-vaults");
     let weak_create = window.as_weak();
     window.on_create_local_demo_vault(move |password| {
         let pw_text = password.to_string();
@@ -154,7 +121,7 @@ pub fn wire_mobile_window(
     Ok(controller)
 }
 
-fn apply_event_to_window(window: &MobileAppWindow, event: AppEvent) {
+fn apply_event_to_window(window: &MobileAppWindow, event: AppEvent, current_epoch: u64) {
     match event {
         AppEvent::StartupLoaded {
             result: Ok(snapshot),
@@ -178,9 +145,10 @@ fn apply_event_to_window(window: &MobileAppWindow, event: AppEvent) {
             window.set_status_text(SharedString::from(format!("Load error: {err}")));
         }
         AppEvent::VaultOpened {
+            epoch,
             result: Ok(summary),
             ..
-        } => {
+        } if epoch == current_epoch => {
             window.set_status_text(SharedString::from(format!(
                 "Opened {} ({})",
                 summary.vault_name, summary.notice
@@ -188,12 +156,15 @@ fn apply_event_to_window(window: &MobileAppWindow, event: AppEvent) {
             window.invoke_refresh_vaults();
         }
         AppEvent::VaultOpened {
-            result: Err(err), ..
-        } => {
+            epoch,
+            result: Err(err),
+            ..
+        } if epoch == current_epoch => {
             window.set_status_text(SharedString::from(format!("Vault error: {err}")));
         }
-        AppEvent::VaultLocked { .. } => {
-            window.set_status_text(SharedString::from("Vault locked"));
+        AppEvent::VaultLocked { epoch, result } if epoch == current_epoch => {
+            let status = result.unwrap_or_else(|error| error);
+            window.set_status_text(SharedString::from(status));
         }
         _ => {}
     }
