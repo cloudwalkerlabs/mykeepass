@@ -184,7 +184,7 @@ async fn try_initial_upload(
             guard.save()?;
         }
         let bytes = if let Some(path) = guard.path() {
-            std::fs::read(path).map_err(VaultError::from)?
+            mykeepass_kdbx::read_vault_file(path).map_err(VaultError::from)?
         } else {
             guard.export_bytes()?
         };

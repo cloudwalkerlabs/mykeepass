@@ -14,7 +14,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use i_slint_backend_winit::WinitWindowAccessor;
+use i_slint_backend_winit::{EventResult, WinitWindowAccessor, winit::event::WindowEvent};
 use mykeepass_app_model::{
     AppCommand, AppController, AppEvent, EntryDraftInput, EntryFilter, OpenedVaultSummary,
     StartupSnapshot, StorageDestination, SyncStatusInfo, WorkspacePage,
@@ -33,6 +33,42 @@ use secrecy::{ExposeSecret, SecretString};
 use slint::{ComponentHandle, ModelNotify, ModelTracker, VecModel};
 use uuid::Uuid;
 use zeroize::Zeroizing;
+
+thread_local! {
+    static LAST_ACTIVITY: std::cell::Cell<std::time::Instant> =
+        std::cell::Cell::new(std::time::Instant::now());
+}
+
+/// Tracks keyboard and pointer activity on a native app window.
+pub fn track_idle_activity(window: &slint::Window) {
+    window.on_winit_window_event(|_, event| {
+        if matches!(
+            event,
+            WindowEvent::KeyboardInput { .. }
+                | WindowEvent::MouseInput { .. }
+                | WindowEvent::CursorMoved { .. }
+                | WindowEvent::MouseWheel { .. }
+                | WindowEvent::Touch(_)
+                | WindowEvent::Ime(_)
+        ) {
+            reset_idle_activity();
+        }
+        EventResult::Propagate
+    });
+}
+
+/// Starts a fresh idle interval.
+pub fn reset_idle_activity() {
+    LAST_ACTIVITY.set(std::time::Instant::now());
+}
+
+/// Returns whether the configured auto-lock interval has elapsed.
+#[must_use]
+pub fn idle_lock_due(minutes: u64) -> bool {
+    minutes != 0
+        && LAST_ACTIVITY.get().elapsed()
+            >= std::time::Duration::from_secs(minutes.saturating_mul(60))
+}
 
 /// Maximum registry rows sent in one event-loop update.
 pub const REGISTRY_PAGE_SIZE: usize = mykeepass_app_model::REGISTRY_PAGE_SIZE;
@@ -134,6 +170,9 @@ pub struct DialogWindows {
     active_storage: RefCell<Option<StorageBinding>>,
     browser_bridge: RefCell<Option<Rc<browser_ui::BrowserBridge>>>,
     feedback_timer: slint::Timer,
+    quit_pending: std::cell::Cell<bool>,
+    lock_failed: std::cell::Cell<bool>,
+    detail_password: RefCell<Option<(u64, Uuid, SecretString)>>,
 }
 
 impl DialogWindows {
@@ -175,9 +214,34 @@ impl DialogWindows {
         }
     }
 
+    fn bind_detail_password(&self, epoch: u64, page: &WorkspacePage) {
+        *self.detail_password.borrow_mut() = page
+            .selected_entry
+            .as_ref()
+            .map(|detail| (epoch, detail.uuid, detail.password.clone()));
+    }
+
+    fn with_detail_password(
+        &self,
+        ui: &AppWindow,
+        controller: &AppController,
+        use_secret: impl FnOnce(&SecretString),
+    ) {
+        let detail = self.detail_password.borrow();
+        if let Some((epoch, entry_id, password)) = detail.as_ref()
+            && *epoch == controller.session_epoch()
+            && controller.active_vault().is_some()
+            && ui.get_screen().as_str() == "workspace"
+            && Uuid::parse_str(ui.get_detail_entry_uuid().as_str()) == Ok(*entry_id)
+        {
+            use_secret(password);
+        }
+    }
+
     /// Hides all open secondary dialog windows and clears any generated secret text.
     pub fn hide_all(&self) {
         self.feedback_timer.stop();
+        self.detail_password.borrow_mut().take();
         if let Some(settings) = self.settings.borrow().as_ref() {
             settings.set_settings_webdav_secret("".into());
             settings.set_settings_webdav_show_secret(false);
@@ -222,6 +286,7 @@ pub fn show_transient_feedback(
 fn apply_storage_to_settings_dialog(dialog: &SettingsDialog, storage: Option<&StorageBinding>) {
     dialog.set_settings_webdav_secret("".into());
     dialog.set_settings_webdav_show_secret(false);
+    dialog.set_settings_webdav_ca_path("".into());
     match storage {
         Some(StorageBinding::WebDav {
             base_url,
@@ -243,7 +308,14 @@ fn apply_storage_to_settings_dialog(dialog: &SettingsDialog, storage: Option<&St
             dialog.set_settings_webdav_url(base_url.as_str().into());
             dialog.set_settings_webdav_path(resource.as_str().into());
             dialog.set_settings_webdav_user(cfg.webdav.username.as_str().into());
-            dialog.set_settings_webdav_accept_invalid_certs(cfg.webdav.accept_invalid_certs);
+            dialog.set_settings_webdav_ca_path(
+                cfg.webdav
+                    .custom_ca_path
+                    .as_ref()
+                    .map_or_else(slint::SharedString::default, |path| {
+                        path.display().to_string().into()
+                    }),
+            );
         }
         Some(StorageBinding::LocalFile(path)) => {
             dialog.set_settings_active_is_webdav(false);
@@ -301,6 +373,7 @@ pub fn apply_startup(ui: &AppWindow, snapshot: StartupSnapshot) {
     ui.set_error("".into());
     ui.set_dark(snapshot.dark);
     ui.set_settings_browser_enabled(snapshot.browser_integration_enabled);
+    ui.set_settings_idle_mins(snapshot.auto_lock_minutes.to_string().into());
     ui.set_registry_page(snapshot.page);
     ui.set_registry_pages(snapshot.pages);
     let rows: Vec<_> = snapshot
@@ -357,13 +430,13 @@ pub fn apply_workspace_page(ui: &AppWindow, page: &WorkspacePage) {
 
     // Reset reveal state whenever the selected entry changes or updates.
     ui.set_detail_password_revealed(false);
+    ui.set_detail_password("".into());
     if let Some(detail) = &page.selected_entry {
         ui.set_has_selected_entry(true);
         ui.set_detail_entry_uuid(detail.uuid.to_string().into());
         ui.set_detail_title(detail.title.clone().into());
         ui.set_detail_group_path(detail.group_path.clone().into());
         ui.set_detail_username(detail.username.clone().into());
-        ui.set_detail_password(detail.password.expose_secret().into());
         ui.set_detail_url(detail.url.clone().into());
         ui.set_detail_tags(detail.tags.clone().into());
         ui.set_detail_notes(detail.notes.clone().into());
@@ -435,7 +508,7 @@ pub fn apply_workspace_page(ui: &AppWindow, page: &WorkspacePage) {
 pub fn clear_workspace_secrets(ui: &AppWindow) {
     ui.set_form_password("".into());
     ui.set_form_webdav_secret("".into());
-    ui.set_form_webdav_accept_invalid_certs(false);
+    ui.set_form_webdav_ca_path("".into());
     ui.set_form_show_password(false);
     ui.set_unlock_password("".into());
     ui.set_unlock_use_keyfile(false);
@@ -609,6 +682,7 @@ pub fn wire_callbacks(
                 let Ok(dlg) = AboutDialog::new() else {
                     return;
                 };
+                track_idle_activity(dlg.window());
                 let dlg_weak = dlg.as_weak();
                 dlg.on_close_about(move || {
                     if let Some(dlg) = dlg_weak.upgrade() {
@@ -630,8 +704,13 @@ pub fn wire_callbacks(
     {
         let weak = ui.as_weak();
         let ctrl = Arc::clone(controller);
+        let dialogs = Rc::clone(dialogs);
         ui.on_retry(move || {
             if let Some(ui) = weak.upgrade() {
+                if dialogs.lock_failed.get() {
+                    ui.invoke_lock_vault();
+                    return;
+                }
                 ui.set_error("".into());
                 ui.set_busy_message("Loading your vault registry…".into());
                 ui.set_busy(true);
@@ -668,7 +747,7 @@ pub fn wire_callbacks(
                 ui.set_onboarding_create(create);
                 ui.set_form_password("".into());
                 ui.set_form_webdav_secret("".into());
-                ui.set_form_webdav_accept_invalid_certs(false);
+                ui.set_form_webdav_ca_path("".into());
                 ui.set_form_show_password(false);
                 ui.set_screen("onboarding".into());
             }
@@ -705,18 +784,23 @@ pub fn wire_callbacks(
             }
             ui.set_error("".into());
             let destination = if ui.get_onboarding_webdav() {
-                let mut dav = WebDavSyncSettings::default();
-                dav.base_url = ui.get_form_webdav_url().to_string();
-                dav.remote_path = ui.get_form_webdav_path().to_string();
-                dav.username = ui.get_form_webdav_user().to_string();
-                dav.accept_invalid_certs = ui.get_form_webdav_accept_invalid_certs();
-                dav.auth_kind =
-                    if dav.username.trim().is_empty() && ui.get_form_webdav_secret().is_empty() {
+                let ca_path = ui.get_form_webdav_ca_path();
+                let username = ui.get_form_webdav_user().to_string();
+                let auth_kind =
+                    if username.trim().is_empty() && ui.get_form_webdav_secret().is_empty() {
                         WebDavAuthKind::None
                     } else {
                         WebDavAuthKind::Auto
                     };
-                StorageDestination::WebDav(dav)
+                StorageDestination::WebDav(WebDavSyncSettings {
+                    base_url: ui.get_form_webdav_url().to_string(),
+                    remote_path: ui.get_form_webdav_path().to_string(),
+                    username,
+                    auth_kind,
+                    custom_ca_path: (!ca_path.trim().is_empty())
+                        .then(|| PathBuf::from(ca_path.trim())),
+                    ..WebDavSyncSettings::default()
+                })
             } else {
                 StorageDestination::LocalFile(PathBuf::from(ui.get_form_local_path().as_str()))
             };
@@ -1013,23 +1097,41 @@ pub fn wire_callbacks(
         });
     }
 
-    // S2: Start edit selected entry
+    // Transfer the selected password into the editor only when editing starts.
     {
         let weak = ui.as_weak();
+        let ctrl = Arc::clone(controller);
+        let dialogs = Rc::clone(dialogs);
         ui.on_start_edit_entry(move || {
-            if let Some(ui) = weak.upgrade()
-                && ui.get_has_selected_entry()
-            {
+            let Some(ui) = weak.upgrade() else { return };
+            dialogs.with_detail_password(&ui, &ctrl, |password| {
                 ui.set_error("".into());
                 ui.set_editor_is_new(false);
                 ui.set_editor_title(ui.get_detail_title());
                 ui.set_editor_username(ui.get_detail_username());
-                ui.set_editor_password(ui.get_detail_password());
+                ui.set_editor_password(password.expose_secret().into());
                 ui.set_editor_show_password(false);
                 ui.set_editor_url(ui.get_detail_url());
                 ui.set_editor_tags(ui.get_detail_tags());
                 ui.set_editor_notes(ui.get_detail_notes());
                 ui.set_editing_entry(true);
+            });
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let ctrl = Arc::clone(controller);
+        let dialogs = Rc::clone(dialogs);
+        ui.on_toggle_password_reveal(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if ui.get_detail_password_revealed() {
+                ui.set_detail_password_revealed(false);
+                ui.set_detail_password("".into());
+            } else {
+                dialogs.with_detail_password(&ui, &ctrl, |password| {
+                    ui.set_detail_password(password.expose_secret().into());
+                    ui.set_detail_password_revealed(true);
+                });
             }
         });
     }
@@ -1200,6 +1302,7 @@ pub fn wire_callbacks(
                 let Ok(dlg) = GeneratorDialog::new() else {
                     return;
                 };
+                track_idle_activity(dlg.window());
                 {
                     let ctrl_regen = Arc::clone(&ctrl);
                     dlg.on_regenerate_secret(move |passphrase| {
@@ -1224,6 +1327,7 @@ pub fn wire_callbacks(
                             if !generated.is_empty() {
                                 main_ui.set_editor_password(generated);
                             }
+                            dlg.set_generator_output("".into());
                             let _ = dlg.hide();
                         }
                     });
@@ -1232,12 +1336,18 @@ pub fn wire_callbacks(
                     let dlg_weak = dlg.as_weak();
                     dlg.on_close_generator(move || {
                         if let Some(dlg) = dlg_weak.upgrade() {
+                            dlg.set_generator_output("".into());
                             let _ = dlg.hide();
                         }
                     });
                 }
-                dlg.window()
-                    .on_close_requested(|| slint::CloseRequestResponse::HideWindow);
+                let dlg_weak = dlg.as_weak();
+                dlg.window().on_close_requested(move || {
+                    if let Some(dlg) = dlg_weak.upgrade() {
+                        dlg.set_generator_output("".into());
+                    }
+                    slint::CloseRequestResponse::HideWindow
+                });
                 *slot = Some(dlg);
             }
             if let Some(dialog) = slot.as_ref() {
@@ -1289,20 +1399,21 @@ pub fn wire_callbacks(
     {
         let weak = ui.as_weak();
         let ctrl = Arc::clone(controller);
+        let dialogs = Rc::clone(dialogs);
         ui.on_copy_password(move || {
-            if let Some(ui) = weak.upgrade() {
-                let ttl = ui
-                    .get_settings_clipboard_secs()
-                    .as_str()
-                    .trim()
-                    .parse::<u64>()
-                    .unwrap_or(30);
+            let Some(ui) = weak.upgrade() else { return };
+            let ttl = ui
+                .get_settings_clipboard_secs()
+                .trim()
+                .parse::<u64>()
+                .unwrap_or(30);
+            dialogs.with_detail_password(&ui, &ctrl, |password| {
                 ctrl.submit(AppCommand::CopyToClipboard {
                     label: "Password".into(),
-                    secret: SecretString::from(ui.get_detail_password().to_string()),
+                    secret: password.clone(),
                     ttl_secs: ttl,
                 });
-            }
+            });
         });
     }
     {
@@ -1324,6 +1435,7 @@ pub fn wire_callbacks(
                 let Ok(dlg) = SettingsDialog::new() else {
                     return;
                 };
+                track_idle_activity(dlg.window());
                 {
                     let main_weak = ui.as_weak();
                     dlg.on_dark_toggled(move |dark| {
@@ -1353,7 +1465,7 @@ pub fn wire_callbacks(
                             .trim()
                             .parse::<u64>()
                             .unwrap_or(15)
-                            .clamp(1, 240);
+                            .min(240);
                         let dark = dlg.get_dark();
                         let browser_enabled = dlg.get_settings_browser_enabled();
                         if let Some(main_ui) = main_weak.upgrade() {
@@ -1412,46 +1524,47 @@ pub fn wire_callbacks(
                 {
                     let ctrl_switch = Arc::clone(&ctrl);
                     let dialogs_for_dav = Rc::clone(&dialogs);
-                    dlg.on_switch_storage_webdav(
-                        move |url, path, user, secret, accept_invalid_certs| {
-                            let mut dav = WebDavSyncSettings::default();
-                            let existing_was_webdav =
-                                if let Some(binding @ StorageBinding::WebDav { .. }) =
-                                    dialogs_for_dav.active_storage.borrow().as_ref()
-                                {
-                                    let mut tmp_cfg = AppConfig::default();
-                                    if mykeepass_app_model::provider::restore_webdav_config(
-                                        binding,
-                                        &mut tmp_cfg,
-                                    )
-                                    .is_ok()
-                                    {
-                                        dav = tmp_cfg.webdav;
-                                    }
-                                    true
-                                } else {
-                                    false
-                                };
-                            url.trim().clone_into(&mut dav.base_url);
-                            path.trim().clone_into(&mut dav.remote_path);
-                            user.trim().clone_into(&mut dav.username);
-                            dav.accept_invalid_certs = accept_invalid_certs;
-                            dav.auth_kind = if dav.username.is_empty()
-                                && secret.is_empty()
-                                && (!existing_was_webdav || dav.auth_kind == WebDavAuthKind::None)
+                    dlg.on_switch_storage_webdav(move |url, path, user, secret, ca_path| {
+                        let mut dav = WebDavSyncSettings::default();
+                        let existing_was_webdav =
+                            if let Some(binding @ StorageBinding::WebDav { .. }) =
+                                dialogs_for_dav.active_storage.borrow().as_ref()
                             {
-                                WebDavAuthKind::None
-                            } else if dav.auth_kind == WebDavAuthKind::None {
-                                WebDavAuthKind::Auto
+                                let mut tmp_cfg = AppConfig::default();
+                                if mykeepass_app_model::provider::restore_webdav_config(
+                                    binding,
+                                    &mut tmp_cfg,
+                                )
+                                .is_ok()
+                                {
+                                    dav = tmp_cfg.webdav;
+                                }
+                                true
                             } else {
-                                dav.auth_kind
+                                false
                             };
-                            ctrl_switch.submit(AppCommand::ChangeStorageBinding {
-                                destination: StorageDestination::WebDav(dav),
-                                webdav_secret: SecretString::from(secret.to_string()),
-                            });
-                        },
-                    );
+                        url.trim().clone_into(&mut dav.base_url);
+                        path.trim().clone_into(&mut dav.remote_path);
+                        user.trim().clone_into(&mut dav.username);
+                        dav.accept_invalid_certs = false;
+                        dav.custom_ca_path =
+                            (!ca_path.trim().is_empty()).then(|| PathBuf::from(ca_path.trim()));
+                        dav.pin_custom_ca_only &= dav.custom_ca_path.is_some();
+                        dav.auth_kind = if dav.username.is_empty()
+                            && secret.is_empty()
+                            && (!existing_was_webdav || dav.auth_kind == WebDavAuthKind::None)
+                        {
+                            WebDavAuthKind::None
+                        } else if dav.auth_kind == WebDavAuthKind::None {
+                            WebDavAuthKind::Auto
+                        } else {
+                            dav.auth_kind
+                        };
+                        ctrl_switch.submit(AppCommand::ChangeStorageBinding {
+                            destination: StorageDestination::WebDav(dav),
+                            webdav_secret: SecretString::from(secret.to_string()),
+                        });
+                    });
                 }
                 {
                     let dlg_weak = dlg.as_weak();
@@ -1503,8 +1616,16 @@ pub fn wire_callbacks(
     }
 
     // Explicit quit from the More menu or macOS menu bar bypasses close-to-tray.
-    ui.on_quit_app(|| {
-        let _ = slint::quit_event_loop();
+    let weak = ui.as_weak();
+    let dialogs = Rc::clone(dialogs);
+    let ctrl = Arc::clone(controller);
+    ui.on_quit_app(move || {
+        if let Some(ui) = weak.upgrade() {
+            dialogs.quit_pending.set(true);
+            dialogs.set_browser_enabled(false, &ui, &ctrl);
+            ui.invoke_lock_vault();
+            ui.set_busy_message("Finishing shutdown…".into());
+        }
     });
 }
 
@@ -1576,7 +1697,7 @@ pub fn handle_tray_action(ui: &AppWindow, controller: &AppController, action: Tr
         TrayAction::ToggleWindow => toggle_window_visibility(ui),
         TrayAction::LockVault => {
             if ui.get_screen().as_str() == "workspace" {
-                controller.submit(AppCommand::LockVault);
+                ui.invoke_lock_vault();
             }
         }
         TrayAction::SyncNow => {
@@ -1587,9 +1708,7 @@ pub fn handle_tray_action(ui: &AppWindow, controller: &AppController, action: Tr
                 });
             }
         }
-        TrayAction::Quit => {
-            let _ = slint::quit_event_loop();
-        }
+        TrayAction::Quit => ui.invoke_quit_app(),
     }
 }
 
@@ -1604,6 +1723,9 @@ pub fn handle_event(
 ) {
     match event {
         AppEvent::StartupLoaded { result, .. } => {
+            if dialogs.quit_pending.get() || dialogs.lock_failed.get() {
+                return;
+            }
             ui.set_busy(false);
             match result {
                 Ok(snapshot) => {
@@ -1615,13 +1737,18 @@ pub fn handle_event(
             }
         }
         AppEvent::VaultOpened { epoch, result, .. } => {
-            if epoch != controller.session_epoch() {
+            if dialogs.quit_pending.get()
+                || dialogs.lock_failed.get()
+                || epoch != controller.session_epoch()
+            {
                 return;
             }
             ui.set_busy(false);
             match result {
                 Ok(summary) => {
+                    reset_idle_activity();
                     *dialogs.active_storage.borrow_mut() = Some(summary.storage.clone());
+                    dialogs.bind_detail_password(epoch, &summary.workspace);
                     apply_opened_vault(ui, &summary);
                 }
                 Err(error) => ui.set_error(error.into()),
@@ -1631,20 +1758,38 @@ pub fn handle_event(
             if epoch != controller.session_epoch() || ui.get_screen() != "workspace" {
                 return;
             }
+            dialogs.bind_detail_password(epoch, &page);
             apply_workspace_page(ui, &page);
         }
-        AppEvent::VaultLocked { result, .. } => {
+        AppEvent::VaultLocked { epoch, result } => {
+            if epoch != controller.session_epoch() {
+                return;
+            }
             *dialogs.active_storage.borrow_mut() = None;
             dialogs.deny_browser_approvals();
             dialogs.hide_all();
             clear_workspace_secrets(ui);
             ui.set_screen("startup".into());
+            let quitting = dialogs.quit_pending.replace(false);
+            dialogs.lock_failed.set(result.is_err());
+            ui.set_lock_cleanup_failed(result.is_err());
             match result {
-                Ok(msg) => ui.set_notice(msg.into()),
-                Err(err) => ui.set_error(err.into()),
+                Ok(_) if quitting => {
+                    let _ = slint::quit_event_loop();
+                }
+                Ok(message) => {
+                    ui.set_notice(message.into());
+                    ui.set_busy(true);
+                    controller.submit(AppCommand::LoadStartup { page: 0 });
+                }
+                Err(error) => {
+                    ui.set_busy(false);
+                    ui.set_error(error.into());
+                    if quitting {
+                        show_and_focus_window(ui);
+                    }
+                }
             }
-            ui.set_busy(true);
-            controller.submit(AppCommand::LoadStartup { page: 0 });
         }
         AppEvent::MutationApplied {
             epoch,
@@ -1669,6 +1814,7 @@ pub fn handle_event(
                 Some(dialogs),
                 &SyncStatusInfo::pending("Local changes waiting to sync"),
             );
+            dialogs.bind_detail_password(epoch, &page);
             apply_workspace_page(ui, &page);
         }
         AppEvent::MutationFailed { epoch, error, .. } => {
@@ -1681,17 +1827,24 @@ pub fn handle_event(
             ui.set_workspace_feedback("".into());
             ui.set_error(error.into());
         }
-        AppEvent::SecretGenerated { result, .. } => match result {
-            Ok(generated) => {
-                if let Some(gen_dlg) = dialogs.generator.borrow().as_ref() {
-                    gen_dlg.set_generator_output(generated.secret.expose_secret().into());
-                    gen_dlg.set_generator_entropy(
-                        format!("{:.0} bits entropy", generated.entropy_bits).into(),
-                    );
-                }
+        AppEvent::SecretGenerated { epoch, result, .. } => {
+            if epoch != controller.session_epoch() || ui.get_screen() != "workspace" {
+                return;
             }
-            Err(error) => ui.set_error(error.into()),
-        },
+            match result {
+                Ok(generated) => {
+                    if let Some(gen_dlg) = dialogs.generator.borrow().as_ref()
+                        && gen_dlg.window().is_visible()
+                    {
+                        gen_dlg.set_generator_output(generated.secret.expose_secret().into());
+                        gen_dlg.set_generator_entropy(
+                            format!("{:.0} bits entropy", generated.entropy_bits).into(),
+                        );
+                    }
+                }
+                Err(error) => ui.set_error(error.into()),
+            }
+        }
         AppEvent::KeyFileGenerated { result, .. } => match result {
             Ok(path) => ui.set_notice(format!("Keyfile saved to {}", path.display()).into()),
             Err(error) => ui.set_error(error.into()),
@@ -1736,6 +1889,7 @@ pub fn handle_event(
                         ui.set_notice(notice.into());
                     }
                     if !is_background || workspace_changed {
+                        dialogs.bind_detail_password(epoch, &page);
                         apply_workspace_page(ui, &page);
                     }
                 }
@@ -1775,6 +1929,7 @@ pub fn handle_event(
                         &SyncStatusInfo::synced("Switched & synchronized"),
                     );
                     ui.set_notice(notice.into());
+                    dialogs.bind_detail_password(epoch, &page);
                     apply_workspace_page(ui, &page);
                 }
                 Err(error) => {
@@ -1804,6 +1959,9 @@ pub fn handle_event(
             ui.set_clipboard_banner(banner.into());
         }
         AppEvent::SettingsLoaded { result, .. } | AppEvent::SettingsSaved { result, .. } => {
+            if dialogs.quit_pending.get() || dialogs.lock_failed.get() {
+                return;
+            }
             match result {
                 Ok(cfg) => {
                     let dark = cfg.theme == ThemePreference::Dark;

@@ -163,6 +163,20 @@ mod tests {
         assert_eq!(passkey_prefix, "KPEX_PASSKEY_");
     }
 
+    #[test]
+    fn browser_session_rejects_weak_keys_and_reused_nonce_pairs() {
+        let mut session = BrowserSession::new();
+        assert!(
+            session
+                .establish_client(&STANDARD.encode([0u8; 32]), "test".into())
+                .is_err()
+        );
+        let nonce = [0x42; 24];
+        assert_eq!(session.reserve_nonces(nonce), Some(increment_nonce(&nonce)));
+        assert!(session.reserve_nonces(nonce).is_none());
+        assert!(session.reserve_nonces(increment_nonce(&nonce)).is_none());
+    }
+
     #[allow(clippy::too_many_lines)]
     #[tokio::test]
     async fn full_nacl_handshake_logins_groups_passkeys_and_lock() -> Result<(), BrowserError> {
@@ -329,6 +343,7 @@ mod tests {
             "passkeys-register",
             &json!({
                 "action": "passkeys-register",
+                "keys": [{"id": assoc_id, "key": id_key}],
                 "origin": "https://github.com",
                 "publicKey": {
                     "rp": {"id": "github.com", "name": "GitHub"},
@@ -357,6 +372,7 @@ mod tests {
             "passkeys-get",
             &json!({
                 "action": "passkeys-get",
+                "keys": [{"id": assoc_id, "key": id_key}],
                 "origin": "https://github.com",
                 "publicKey": {
                     "rpId": "github.com",
@@ -367,6 +383,14 @@ mod tests {
         )
         .await?;
         assert_eq!(assert_resp["success"], "true");
+        let auth_data = URL_SAFE_NO_PAD
+            .decode(
+                assert_resp["response"]["response"]["authenticatorData"]
+                    .as_str()
+                    .ok_or_else(|| BrowserError::Protocol("missing authenticator data".into()))?,
+            )
+            .map_err(|error| BrowserError::Protocol(error.to_string()))?;
+        assert_eq!(auth_data.get(32).map(|flags| flags & 0x05), Some(0x01));
 
         // Verify the WebAuthn signature cryptographically against the stored entry!
         let stored_passkeys = worker
@@ -413,12 +437,14 @@ mod tests {
             .map_err(|e| BrowserError::Protocol(e.to_string()))?;
 
         // 10. lock-database -> subsequent calls must fail with locked error
-        let lock_resp = handler
-            .handle_frame(
-                &mut session,
-                &json!({"action": "lock-database"}).to_string(),
-            )
-            .await;
+        let lock_resp = send_encrypted(
+            &handler,
+            &mut session,
+            &client,
+            "lock-database",
+            &json!({"action": "lock-database"}),
+        )
+        .await?;
         assert_eq!(lock_resp["success"], "true");
         let after_lock = send_encrypted(
             &handler,
@@ -437,7 +463,11 @@ mod tests {
     #[tokio::test]
     async fn ipc_server_round_trip_on_isolated_socket() -> Result<(), BrowserError> {
         let dir = temp_test_dir("ipc");
-        let socket_path = dir.join("b.sock");
+        #[cfg(unix)]
+        let socket_path = dir.join("ipc").join("b.sock");
+        #[cfg(windows)]
+        let socket_path =
+            PathBuf::from(format!(r"\\.\pipe\mykeepass-test-{}", uuid::Uuid::new_v4()));
         let worker = make_unlocked_worker(&dir);
         let vault_port = Arc::new(VaultWorkerBrowserPort::new(worker));
         let handler = Arc::new(BrowserProtocolHandler::new(
@@ -445,7 +475,25 @@ mod tests {
             Arc::new(AutoApproveGate),
         ));
 
-        let server = BrowserIpcServer::bind(socket_path.clone(), handler)?;
+        let server = BrowserIpcServer::bind(socket_path.clone(), Arc::clone(&handler))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let parent = socket_path
+                .parent()
+                .ok_or_else(|| BrowserError::Ipc("test socket has no parent".into()))?;
+            let directory = parent
+                .symlink_metadata()
+                .map_err(|error| BrowserError::Ipc(error.to_string()))?;
+            let socket = socket_path
+                .symlink_metadata()
+                .map_err(|error| BrowserError::Ipc(error.to_string()))?;
+            assert_eq!(directory.mode() & 0o777, 0o700);
+            assert_eq!(socket.mode() & 0o777, 0o600);
+            assert_eq!(directory.uid(), rustix::process::geteuid().as_raw());
+            assert_eq!(socket.uid(), directory.uid());
+        }
+        assert!(BrowserIpcServer::bind(socket_path.clone(), Arc::clone(&handler)).is_err());
 
         let name = socket_path
             .as_os_str()
@@ -474,6 +522,17 @@ mod tests {
         assert!(resp["publicKey"].as_str().is_some());
 
         server.shutdown().await;
+        assert!(matches!(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                read_ipc_frame(&mut reader)
+            )
+            .await,
+            Ok(Ok(None) | Err(_))
+        ));
+        // Shutdown must release the endpoint reservation as well as revoke clients.
+        let replacement = BrowserIpcServer::bind(socket_path, handler)?;
+        replacement.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }

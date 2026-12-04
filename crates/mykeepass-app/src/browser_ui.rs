@@ -1,13 +1,13 @@
 //! Non-blocking Slint UI integration for browser Native Messaging manifests and
 //! explicit pairing/credential/passkey approval dialogs.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash as _, Hasher as _};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
 use mykeepass_app_model::{AppCommand, AppController};
@@ -18,7 +18,7 @@ use mykeepass_browser::{
     ManifestState, PendingApprovalEnvelope, SetLoginRequest, VaultWorkerBrowserPort,
     default_socket_path,
 };
-use mykeepass_core::VaultWorker;
+use mykeepass_core::{VaultService, VaultWorker};
 use mykeepass_desktop_config::AppPaths;
 use mykeepass_passkey::PasskeyRecord;
 use mykeepass_slint_view::{
@@ -73,7 +73,7 @@ pub fn socket_path_for_paths(paths: &AppPaths) -> PathBuf {
 
     #[cfg(unix)]
     {
-        let candidate = paths.config_dir.join("browser.sock");
+        let candidate = paths.config_dir.join("ipc").join("browser.sock");
         if candidate.as_os_str().len() < 96 {
             return candidate;
         }
@@ -85,7 +85,9 @@ pub fn socket_path_for_paths(paths: &AppPaths) -> PathBuf {
 
     #[cfg(unix)]
     {
-        std::env::temp_dir().join(format!("mkp-b-{id:016x}.sock"))
+        std::env::temp_dir()
+            .join(format!("mkp-b-{id:016x}"))
+            .join("browser.sock")
     }
     #[cfg(windows)]
     {
@@ -97,33 +99,64 @@ pub fn socket_path_for_paths(paths: &AppPaths) -> PathBuf {
 /// vault session and notifies background sync + UI projection on browser mutations.
 pub struct ControllerBrowserVaultPort {
     controller: Arc<AppController>,
+    session: Option<(u64, Weak<tokio::sync::Mutex<VaultService>>)>,
 }
 
 impl ControllerBrowserVaultPort {
     /// Wraps `controller` for browser IPC handling across lock/unlock transitions.
     #[must_use]
     pub const fn new(controller: Arc<AppController>) -> Self {
-        Self { controller }
+        Self {
+            controller,
+            session: None,
+        }
     }
 
     fn active_port(&self) -> Result<VaultWorkerBrowserPort, BrowserError> {
-        let vault = self
-            .controller
-            .active_vault()
-            .ok_or(BrowserError::VaultLocked)?;
+        let (epoch, vault) = self.session.clone().ok_or(BrowserError::VaultLocked)?;
+        let active = vault.upgrade().ok_or(BrowserError::VaultLocked)?;
         let ctrl = Arc::clone(&self.controller);
+        let guard_ctrl = Arc::clone(&ctrl);
         Ok(
-            VaultWorkerBrowserPort::new(Arc::new(VaultWorker::new(vault))).with_lock_callback(
-                Arc::new(move || {
+            VaultWorkerBrowserPort::new(Arc::new(VaultWorker::new(active)))
+                .with_session_guard(Arc::new(move || {
+                    session_is_current(&guard_ctrl, epoch, &vault)
+                }))
+                .with_lock_callback(Arc::new(move || {
                     ctrl.submit(AppCommand::LockVault);
-                }),
-            ),
+                })),
         )
     }
 }
 
+fn session_is_current(
+    controller: &AppController,
+    epoch: u64,
+    vault: &Weak<tokio::sync::Mutex<VaultService>>,
+) -> bool {
+    controller.session_epoch() == epoch
+        && controller
+            .active_vault()
+            .is_some_and(|current| Weak::ptr_eq(&Arc::downgrade(&current), vault))
+}
+
 #[async_trait]
 impl BrowserVaultPort for ControllerBrowserVaultPort {
+    fn pin_session(&self) -> Option<Arc<dyn BrowserVaultPort>> {
+        let epoch = self.controller.session_epoch();
+        let vault = self.controller.active_vault()?;
+        Some(Arc::new(Self {
+            controller: Arc::clone(&self.controller),
+            session: Some((epoch, Arc::downgrade(&vault))),
+        }))
+    }
+
+    fn is_current(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|(epoch, vault)| session_is_current(&self.controller, *epoch, vault))
+    }
+
     async fn is_unlocked(&self) -> bool {
         let Ok(port) = self.active_port() else {
             return false;
@@ -141,7 +174,9 @@ impl BrowserVaultPort for ControllerBrowserVaultPort {
 
     async fn save_association(&self, assoc: BrowserAssociation) -> Result<(), BrowserError> {
         self.active_port()?.save_association(assoc).await?;
-        self.controller.notify_external_vault_change();
+        if self.is_current() {
+            self.controller.notify_external_vault_change();
+        }
         Ok(())
     }
 
@@ -151,7 +186,9 @@ impl BrowserVaultPort for ControllerBrowserVaultPort {
 
     async fn save_login(&self, req: SetLoginRequest) -> Result<Uuid, BrowserError> {
         let uuid = self.active_port()?.save_login(req).await?;
-        self.controller.notify_external_vault_change();
+        if self.is_current() {
+            self.controller.notify_external_vault_change();
+        }
         Ok(uuid)
     }
 
@@ -161,7 +198,9 @@ impl BrowserVaultPort for ControllerBrowserVaultPort {
 
     async fn create_group(&self, name: &str) -> Result<(String, Uuid), BrowserError> {
         let created = self.active_port()?.create_group(name).await?;
-        self.controller.notify_external_vault_change();
+        if self.is_current() {
+            self.controller.notify_external_vault_change();
+        }
         Ok(created)
     }
 
@@ -186,7 +225,9 @@ impl BrowserVaultPort for ControllerBrowserVaultPort {
         url: String,
     ) -> Result<Uuid, BrowserError> {
         let uuid = self.active_port()?.save_passkey(record, title, url).await?;
-        self.controller.notify_external_vault_change();
+        if self.is_current() {
+            self.controller.notify_external_vault_change();
+        }
         Ok(uuid)
     }
 }
@@ -197,6 +238,8 @@ pub struct BrowserBridge {
     socket_path: PathBuf,
     approval_queue: Rc<RefCell<BrowserApprovalQueue>>,
     server: RefCell<Option<BrowserIpcServer>>,
+    enabled: Cell<bool>,
+    binding: Cell<bool>,
     bridge_task: RefCell<Option<tokio::task::JoinHandle<()>>>,
 }
 
@@ -208,6 +251,8 @@ impl BrowserBridge {
             socket_path,
             approval_queue: Rc::new(RefCell::new(BrowserApprovalQueue::default())),
             server: RefCell::new(None),
+            enabled: Cell::new(false),
+            binding: Cell::new(false),
             bridge_task: RefCell::new(None),
         }
     }
@@ -225,69 +270,90 @@ impl BrowserBridge {
     }
 
     /// Starts or stops the local browser IPC server according to `enabled`.
-    pub fn set_enabled(&self, enabled: bool, ui: &AppWindow, controller: &Arc<AppController>) {
+    pub fn set_enabled(
+        self: &Rc<Self>,
+        enabled: bool,
+        ui: &AppWindow,
+        controller: &Arc<AppController>,
+    ) {
+        self.enabled.set(enabled);
         if !enabled {
             self.shutdown();
             return;
         }
-        if self.server.borrow().is_some() {
+        if self.server.borrow().is_some() || self.binding.get() {
             return;
         }
         let Some(handle) = controller.runtime_handle() else {
             return;
         };
 
-        let (gate, mut rx) = ChannelApprovalGate::channel(16);
+        let (gate, rx) = ChannelApprovalGate::channel(16);
         let vault_port = Arc::new(ControllerBrowserVaultPort::new(Arc::clone(controller)));
         let handler = Arc::new(BrowserProtocolHandler::new(vault_port, Arc::new(gate)));
 
-        let bind_result = {
-            let _guard = handle.enter();
-            BrowserIpcServer::bind(self.socket_path.clone(), handler)
-        };
+        let socket_path = self.socket_path.clone();
+        let weak_bridge = Rc::downgrade(self);
+        let weak_ui = ui.as_weak();
+        self.binding.set(true);
+        let bind = handle.spawn_blocking(move || BrowserIpcServer::bind(socket_path, handler));
+        let task = slint::spawn_local(async move {
+            let bind_result = bind.await;
+            if let Some(bridge) = weak_bridge.upgrade() {
+                bridge.binding.set(false);
+                if bridge.enabled.get()
+                    && let Some(ui) = weak_ui.upgrade()
+                {
+                    if let Ok(Ok(server)) = bind_result {
+                        bridge.install(server, &ui, &handle, rx);
+                    } else {
+                        if let Ok(Err(error)) = bind_result {
+                            tracing::warn!(%error, "failed to start browser integration IPC server");
+                        }
+                        ui.set_notice("Browser integration could not start".into());
+                    }
+                }
+            }
+        });
+        if task.is_err() {
+            self.binding.set(false);
+        }
+    }
 
-        match bind_result {
-            Ok(server) => {
-                ACTIVE_APPROVAL_QUEUE.with(|slot| {
-                    *slot.borrow_mut() = Some(Rc::clone(&self.approval_queue));
-                });
-                let weak_ui = ui.as_weak();
-                let task = handle.spawn(async move {
-                    while let Some(envelope) = rx.recv().await {
-                        let weak = weak_ui.clone();
-                        let res = slint::invoke_from_event_loop(move || {
-                            if let Some(ui) = weak.upgrade() {
-                                ACTIVE_APPROVAL_QUEUE.with(|slot| {
-                                    if let Some(queue) = slot.borrow().as_ref() {
-                                        BrowserApprovalQueue::enqueue(queue, &ui, envelope);
-                                    } else {
-                                        let _ = envelope.respond.send(ApprovalDecision::Denied);
-                                    }
-                                });
+    fn install(
+        &self,
+        server: BrowserIpcServer,
+        ui: &AppWindow,
+        handle: &tokio::runtime::Handle,
+        mut rx: tokio::sync::mpsc::Receiver<PendingApprovalEnvelope>,
+    ) {
+        ACTIVE_APPROVAL_QUEUE.with(|slot| {
+            *slot.borrow_mut() = Some(Rc::clone(&self.approval_queue));
+        });
+        let weak_ui = ui.as_weak();
+        let task = handle.spawn(async move {
+            while let Some(envelope) = rx.recv().await {
+                let weak = weak_ui.clone();
+                let res = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = weak.upgrade() {
+                        ACTIVE_APPROVAL_QUEUE.with(|slot| {
+                            if let Some(queue) = slot.borrow().as_ref() {
+                                BrowserApprovalQueue::enqueue(queue, &ui, envelope);
                             } else {
                                 let _ = envelope.respond.send(ApprovalDecision::Denied);
                             }
                         });
-                        if res.is_err() {
-                            break;
-                        }
+                    } else {
+                        let _ = envelope.respond.send(ApprovalDecision::Denied);
                     }
                 });
-                *self.server.borrow_mut() = Some(server);
-                *self.bridge_task.borrow_mut() = Some(task);
-                tracing::info!(
-                    socket = %self.socket_path.display(),
-                    "browser integration IPC server listening"
-                );
+                if res.is_err() {
+                    break;
+                }
             }
-            Err(err) => {
-                tracing::warn!(
-                    socket = %self.socket_path.display(),
-                    error = %err,
-                    "failed to start browser integration IPC server"
-                );
-            }
-        }
+        });
+        *self.server.borrow_mut() = Some(server);
+        *self.bridge_task.borrow_mut() = Some(task);
     }
 
     /// Denies all active and queued browser approval requests (e.g. when the vault locks).
@@ -297,6 +363,7 @@ impl BrowserBridge {
 
     /// Stops the IPC server, aborts the approval bridge task, and denies any pending prompts.
     pub fn shutdown(&self) {
+        self.enabled.set(false);
         if let Some(task) = self.bridge_task.borrow_mut().take() {
             task.abort();
         }
@@ -444,6 +511,16 @@ impl BrowserApprovalQueue {
     /// Enqueues an incoming browser approval request and displays it in a native dialog if idle.
     pub fn enqueue(queue: &Rc<RefCell<Self>>, ui: &AppWindow, envelope: PendingApprovalEnvelope) {
         let mut this = queue.borrow_mut();
+        if envelope.respond.is_closed() || this.pending.len() >= 15 {
+            return;
+        }
+        if this
+            .active
+            .as_ref()
+            .is_some_and(|active| active.respond.is_closed())
+        {
+            this.deny_all();
+        }
         if this.active.is_none() {
             let dialog = this.ensure_dialog(queue, ui);
             if let Some(dialog) = dialog {
@@ -469,6 +546,7 @@ impl BrowserApprovalQueue {
             return None;
         };
         dialog.set_dark(ui.get_dark());
+        crate::track_idle_activity(dialog.window());
         {
             let q = Rc::clone(queue);
             dialog.on_approve(move || {

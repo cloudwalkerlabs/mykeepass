@@ -288,7 +288,7 @@ impl VaultService {
         credentials: MasterCredentials,
     ) -> Result<(), VaultError> {
         let path = path.into();
-        let bytes = std::fs::read(&path)?;
+        let bytes = mykeepass_kdbx::read_vault_file(&path)?;
         self.open_bytes(&bytes, credentials)?;
         if let Some(unlocked) = &mut self.state {
             unlocked.path = Some(path);
@@ -307,7 +307,7 @@ impl VaultService {
         working: PathBuf,
         credentials: MasterCredentials,
     ) -> Result<(), VaultError> {
-        let bytes = std::fs::read(staging)?;
+        let bytes = mykeepass_kdbx::read_vault_file(staging)?;
         self.open_bytes(&bytes, credentials)?;
         mykeepass_kdbx::atomic_write(&working, &bytes)?;
         if let Some(unlocked) = &mut self.state {
@@ -464,7 +464,7 @@ impl VaultService {
             let pre_merge_bytes = if let Some(path) = &path_opt
                 && path.exists()
             {
-                std::fs::read(path)?
+                mykeepass_kdbx::read_vault_file(path)?
             } else {
                 self.export_bytes()?
             };
@@ -581,7 +581,7 @@ impl VaultService {
         if let Some(backup_store) = &self.backup_store
             && path.exists()
         {
-            let existing = std::fs::read(&path)?;
+            let existing = mykeepass_kdbx::read_vault_file(&path)?;
             backup_store.save_backup(&vault_id, &existing)?;
         }
 

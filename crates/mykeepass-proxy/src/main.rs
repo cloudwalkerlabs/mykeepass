@@ -66,9 +66,14 @@ fn default_socket_path() -> PathBuf {
         if let Ok(runtime) = std::env::var("XDG_RUNTIME_DIR")
             && !runtime.is_empty()
         {
-            return PathBuf::from(runtime).join("mykeepass-browser.sock");
+            return PathBuf::from(runtime)
+                .join("mykeepass-browser")
+                .join("browser.sock");
         }
-        std::env::temp_dir().join("mykeepass-browser.sock")
+        let uid = rustix::process::geteuid().as_raw();
+        std::env::temp_dir()
+            .join(format!("mkp-browser-{uid}"))
+            .join("browser.sock")
     }
     #[cfg(windows)]
     {
@@ -83,27 +88,28 @@ fn relay_stdio_to_socket(socket_path: &Path) -> io::Result<()> {
         .to_fs_name::<GenericFilePath>()
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     let stream = Arc::new(Stream::connect(name)?);
+    let (finished, completion) = std::sync::mpsc::channel();
 
     let reader_stream = Arc::clone(&stream);
-    let reader_thread = thread::spawn(move || -> io::Result<()> {
-        let mut sock_in = reader_stream.as_ref();
-        let stdout = io::stdout();
-        let mut out_lock = stdout.lock();
-        while let Some(frame) = read_frame(&mut sock_in)? {
-            write_frame(&mut out_lock, &frame)?;
-        }
-        Ok(())
+    let reader_finished = finished.clone();
+    thread::spawn(move || {
+        let result = relay_frames(&mut reader_stream.as_ref(), &mut io::stdout().lock());
+        let _ = reader_finished.send(result);
+    });
+    thread::spawn(move || {
+        let result = relay_frames(&mut io::stdin().lock(), &mut stream.as_ref());
+        let _ = finished.send(result);
     });
 
-    let mut sock_out = stream.as_ref();
-    let stdin = io::stdin();
-    let mut in_lock = stdin.lock();
-    while let Some(frame) = read_frame(&mut in_lock)? {
-        write_frame(&mut sock_out, &frame)?;
-    }
+    // Either endpoint closing ends the Native Messaging process. The opposite
+    // direction may be blocked in an OS read and is torn down at process exit.
+    completion.recv().map_err(io::Error::other)?
+}
 
-    drop(stream);
-    let _ = reader_thread.join();
+fn relay_frames(reader: &mut impl Read, writer: &mut impl Write) -> io::Result<()> {
+    while let Some(frame) = read_frame(reader)? {
+        write_frame(writer, &frame)?;
+    }
     Ok(())
 }
 

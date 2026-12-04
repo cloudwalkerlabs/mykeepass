@@ -22,7 +22,9 @@ jobs:
     name: Rust
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - name: Install Linux desktop build and smoke test dependencies
         run: |
           sudo apt-get update
@@ -30,14 +32,15 @@ jobs:
             pkg-config libxkbcommon-dev libwayland-dev libdbus-1-dev \
             libfontconfig1-dev fonts-dejavu-core \
             dbus-x11 libxkbcommon-x11-0 xauth x11-utils xvfb
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
+          toolchain: stable
           components: clippy, rustfmt
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo fmt --all --check
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
         with:
           tool: cargo-audit@0.22.2
       - name: Dependency security and boundary checks
@@ -111,7 +114,7 @@ jobs:
           tools/run_isolated_desktop.sh \
             target/debug/examples/native_smoke --data-dir "$smoke_dir/data" \
             --output "$RUNNER_TEMP/slint-linux-native.png"
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: slint-linux-native-window
           path: ${{ runner.temp }}/slint-linux-native.png
@@ -128,9 +131,13 @@ jobs:
     name: Slint Windows build and isolated tests
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo build -p mykeepass-app --locked
       - run: cargo test -p mykeepass-app-model -p mykeepass-app --all-targets --locked
       - name: Native Slint software window smoke
@@ -147,7 +154,7 @@ jobs:
           } finally {
             Remove-Item -Recurse -Force $smoke
           }
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: slint-windows-native-window
           path: ${{ runner.temp }}/slint-windows-native.png
@@ -156,7 +163,7 @@ jobs:
         run: |
           $env:MYKEEPASS_SCREENSHOT_DIR = Join-Path $env:RUNNER_TEMP "slint-screenshots"
           cargo test -p mykeepass-app --test view --locked
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: slint-windows-software-layouts
           path: ${{ runner.temp }}/slint-screenshots
@@ -167,8 +174,10 @@ jobs:
     name: Licenses
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
-      - uses: taiki-e/install-action@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
         with:
           tool: cargo-about@0.9
       - run: cargo about generate --locked --fail about.hbs -o THIRD_PARTY_LICENSES.html
@@ -177,7 +186,9 @@ jobs:
     name: Packaging scripts
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - name: Lint packaging and site scripts
         run: |
           shellcheck assets/generate_icons.sh packaging/release_key.sh packaging/linux/*.sh packaging/macos/*.sh tools/*.sh

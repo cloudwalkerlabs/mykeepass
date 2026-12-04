@@ -88,6 +88,9 @@ pub struct BrowserSession {
     server_public: PublicKey,
     client_public: Option<PublicKey>,
     client_id: Option<String>,
+    pub(crate) associated: bool,
+    used_nonces: std::collections::HashSet<[u8; 24]>,
+    pub(crate) vault: Option<std::sync::Arc<dyn crate::protocol::BrowserVaultPort>>,
 }
 
 impl std::fmt::Debug for BrowserSession {
@@ -96,8 +99,8 @@ impl std::fmt::Debug for BrowserSession {
             .field("server_secret", &"[REDACTED]")
             .field("server_public", &self.server_public_key_b64())
             .field("has_client_public", &self.client_public.is_some())
-            .field("client_id", &self.client_id)
-            .finish()
+            .field("associated", &self.associated)
+            .finish_non_exhaustive()
     }
 }
 
@@ -118,7 +121,23 @@ impl BrowserSession {
             server_public,
             client_public: None,
             client_id: None,
+            associated: false,
+            used_nonces: std::collections::HashSet::new(),
+            vault: None,
         }
+    }
+
+    pub(crate) fn reserve_nonces(&mut self, request: [u8; 24]) -> Option<[u8; 24]> {
+        const MAX_NONCES: usize = 32_768;
+        let response = increment_nonce(&request);
+        if self.used_nonces.len() >= MAX_NONCES
+            || self.used_nonces.contains(&request)
+            || self.used_nonces.contains(&response)
+        {
+            return None;
+        }
+        self.used_nonces.extend([request, response]);
+        Some(response)
     }
 
     /// Returns the server's ephemeral Curve25519 public key as standard base64.
@@ -138,6 +157,9 @@ impl BrowserSession {
         client_id: String,
     ) -> Result<(), BrowserError> {
         let pk = decode_public_key(client_public_key_b64)?;
+        if !self.server_secret.diffie_hellman(&pk).was_contributory() {
+            return Err(BrowserError::Crypto("invalid X25519 public key".into()));
+        }
         self.client_public = Some(pk);
         self.client_id = Some(client_id);
         Ok(())
@@ -174,8 +196,11 @@ impl BrowserSession {
         let plaintext = cipher
             .decrypt(nonce, ciphertext.as_slice())
             .map_err(|_| BrowserError::Crypto("crypto_box decryption failed".into()))?;
-        let text = String::from_utf8(plaintext)
-            .map_err(|e| BrowserError::Crypto(format!("decrypted payload is not UTF-8: {e}")))?;
+        let text = String::from_utf8(plaintext).map_err(|error| {
+            use zeroize::Zeroize as _;
+            error.into_bytes().zeroize();
+            BrowserError::Crypto("decrypted payload is not UTF-8".into())
+        })?;
         Ok((Zeroizing::new(text), nonce_bytes))
     }
 

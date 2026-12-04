@@ -77,7 +77,7 @@ enabled (matching `cloudwalkerlabs/ferryapp`):
   Session cancellation is ordered atomically against keychain write admission;
   lock/quit await admitted writes, while cancelled prompts cannot initiate writes.
 - Never log secret values via `tracing`; `Secret*` types format as `[REDACTED]`.
-- Drop and zeroize the decrypted vault immediately upon lock.
+- Revoke vault access immediately on lock. The worker drops decrypted state after admitted vault writes finish. If persistence fails, the detached worker keeps the dirty vault solely for retry and blocks opening another vault until recovery completes. The UI clears secrets and reports the failure.
 - Clipboard auto-clear must verify that the clipboard still holds our copied
   secret before clearing it, and set OS concealed/transient hints where
   supported. Clipboard IPC and expiry run on a dedicated worker; queued values
@@ -86,6 +86,10 @@ enabled (matching `cloudwalkerlabs/ferryapp`):
   retain ownership for retry. Failed writes retain up to eight possible
   ownership hashes; further copies first resolve that uncertainty rather than
   dropping a possibly owned secret.
+- Selected passwords stay in a session-bound Rust secret until reveal or edit. Clipboard operations use that secret directly. Individual field projections exclude passkey private keys, including imported unprotected attributes. Encrypted KDBX files preserve these attributes for lossless reopening.
+
+The [hardening plan](HARDENING.md) records vault resource limits, verified WebDAV
+transport requirements and the remaining native release qualification.
 
 ## 4. Automated Audit & License Gates
 

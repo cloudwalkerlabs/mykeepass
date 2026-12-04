@@ -59,6 +59,34 @@ use crate::header::{
 };
 use crate::xml::{parse_xml, populate_v3_binaries, write_xml};
 
+/// Maximum encrypted vault size accepted by the codec and storage providers.
+pub const MAX_VAULT_BYTES: usize = 128 * 1024 * 1024;
+const MAX_EXPANDED_BYTES: usize = 256 * 1024 * 1024;
+
+/// Reads a vault file within the same size limit enforced by the codec.
+///
+/// # Errors
+/// Returns I/O errors or an invalid-data error when the file exceeds the limit.
+pub fn read_vault_file(path: &Path) -> std::io::Result<Vec<u8>> {
+    let file = std::fs::File::open(path)?;
+    let oversized = || {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "vault file exceeds the 128 MiB size limit",
+        )
+    };
+    if file.metadata()?.len() > MAX_VAULT_BYTES as u64 {
+        return Err(oversized());
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_VAULT_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_VAULT_BYTES {
+        return Err(oversized());
+    }
+    Ok(bytes)
+}
+
 /// Options controlling how a [`Database`] is serialized to KDBX bytes.
 #[derive(Debug, Clone, Copy)]
 pub struct SaveOptions {
@@ -88,6 +116,9 @@ impl Database {
     /// Returns [`KdbxError`] if the file signature, headers, integrity checks,
     /// master credentials, compression, or XML payload are invalid.
     pub fn open_bytes(data: &[u8], key: &CompositeKey<'_>) -> Result<Self, KdbxError> {
+        if data.len() > MAX_VAULT_BYTES {
+            return Err(KdbxError::ResourceLimit("vault file"));
+        }
         let (outer, header_end) = parse_outer_header(data)?;
         let header_bytes = &data[..header_end];
         let payload = &data[header_end..];
@@ -103,7 +134,7 @@ impl Database {
     /// # Errors
     /// Returns [`KdbxError`] on I/O or KDBX decoding failure.
     pub fn open_file(path: &Path, key: &CompositeKey<'_>) -> Result<Self, KdbxError> {
-        let bytes = std::fs::read(path)?;
+        let bytes = read_vault_file(path)?;
         Self::open_bytes(&bytes, key)
     }
 
@@ -183,9 +214,33 @@ impl Database {
         let header_sha256 = sha256(&header_bytes);
         let header_hmac = compute_header_hmac(&header_bytes, &hmac_key_base)?;
 
+        let compressed_payload = self.encode_payload(&inner_stream_key)?;
+        let ciphertext =
+            self.config
+                .cipher
+                .encrypt(&master_key, &encryption_iv, &compressed_payload)?;
+        let hmac_stream = encode_hmac_block_stream(&ciphertext, &hmac_key_base)?;
+
+        if header_bytes
+            .len()
+            .saturating_add(64)
+            .saturating_add(hmac_stream.len())
+            > MAX_VAULT_BYTES
+        {
+            return Err(KdbxError::ResourceLimit("vault file"));
+        }
+        let mut file_bytes = Vec::with_capacity(header_bytes.len() + 64 + hmac_stream.len());
+        file_bytes.extend_from_slice(&header_bytes);
+        file_bytes.extend_from_slice(&header_sha256);
+        file_bytes.extend_from_slice(&header_hmac);
+        file_bytes.extend_from_slice(&hmac_stream);
+        Ok(file_bytes)
+    }
+
+    fn encode_payload(&self, inner_stream_key: &[u8]) -> Result<Zeroizing<Vec<u8>>, KdbxError> {
         let inner_header = InnerHeader {
             stream_id: self.config.inner_stream_id,
-            stream_key: inner_stream_key.clone(),
+            stream_key: Zeroizing::new(inner_stream_key.to_vec()),
             binaries: self
                 .binaries
                 .as_slice()
@@ -197,10 +252,9 @@ impl Database {
                 .collect(),
             unknown_fields: self.config.unknown_inner_fields.clone(),
         };
-
         let inner_header_bytes = write_v4_inner_header(&inner_header)?;
         let mut inner_stream =
-            InnerStreamCipher::new(self.config.inner_stream_id, &inner_stream_key)?;
+            InnerStreamCipher::new(self.config.inner_stream_id, inner_stream_key)?;
         let xml_bytes = write_xml(
             &self.meta,
             &self.root,
@@ -211,13 +265,17 @@ impl Database {
             &mut inner_stream,
         )?;
 
+        xml::validate_xml_shape(&xml_bytes)?;
+        if inner_header_bytes.len().saturating_add(xml_bytes.len()) > MAX_EXPANDED_BYTES {
+            return Err(KdbxError::ResourceLimit("decompressed vault"));
+        }
         let mut plaintext_stream = Zeroizing::new(Vec::with_capacity(
             inner_header_bytes.len() + xml_bytes.len(),
         ));
         plaintext_stream.extend_from_slice(&inner_header_bytes);
         plaintext_stream.extend_from_slice(&xml_bytes);
 
-        let compressed_payload = match self.config.compression {
+        Ok(match self.config.compression {
             Compression::None => plaintext_stream,
             Compression::GZip => {
                 let mut encoder = GzEncoder::new(Vec::new(), FlateCompression::default());
@@ -229,20 +287,7 @@ impl Database {
                     .map_err(|e| KdbxError::Compression(format!("GZip finish failed: {e}")))?;
                 Zeroizing::new(out)
             }
-        };
-
-        let ciphertext =
-            self.config
-                .cipher
-                .encrypt(&master_key, &encryption_iv, &compressed_payload)?;
-        let hmac_stream = encode_hmac_block_stream(&ciphertext, &hmac_key_base)?;
-
-        let mut file_bytes = Vec::with_capacity(header_bytes.len() + 64 + hmac_stream.len());
-        file_bytes.extend_from_slice(&header_bytes);
-        file_bytes.extend_from_slice(&header_sha256);
-        file_bytes.extend_from_slice(&header_hmac);
-        file_bytes.extend_from_slice(&hmac_stream);
-        Ok(file_bytes)
+        })
     }
 
     /// Encrypts and atomically saves this database to `path` via [`atomic_write`].
@@ -401,15 +446,21 @@ fn decompress_if_needed(
 ) -> Result<Zeroizing<Vec<u8>>, KdbxError> {
     match compression {
         Compression::None => Ok(Zeroizing::new(data.to_vec())),
-        Compression::GZip => {
-            let mut decoder = GzDecoder::new(Cursor::new(data));
-            let mut out = Zeroizing::new(Vec::new());
-            decoder
-                .read_to_end(&mut out)
-                .map_err(|e| KdbxError::Compression(format!("GZip decompression failed: {e}")))?;
-            Ok(out)
-        }
+        Compression::GZip => decompress_gzip(data, MAX_EXPANDED_BYTES),
     }
+}
+
+fn decompress_gzip(data: &[u8], limit: usize) -> Result<Zeroizing<Vec<u8>>, KdbxError> {
+    let decoder = GzDecoder::new(Cursor::new(data));
+    let mut out = Zeroizing::new(Vec::new());
+    decoder
+        .take(limit as u64 + 1)
+        .read_to_end(&mut out)
+        .map_err(|e| KdbxError::Compression(format!("GZip decompression failed: {e}")))?;
+    if out.len() > limit {
+        return Err(KdbxError::ResourceLimit("decompressed data"));
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -418,6 +469,40 @@ mod tests {
     use chrono::Utc;
     use secrecy::SecretString;
     use uuid::Uuid;
+
+    #[test]
+    fn resource_limits_reject_excessive_work_before_derivation() -> Result<(), KdbxError> {
+        let kdf = KdfConfig::Aes {
+            seed: [0; 32],
+            rounds: u64::MAX,
+        };
+        assert!(matches!(
+            kdf.transform(&[0; 32]),
+            Err(KdbxError::ResourceLimit(_))
+        ));
+        let mut kdf = KdfConfig::default_argon2id([0; 32]);
+        if let KdfConfig::Argon2 { iterations, .. } = &mut kdf {
+            *iterations = u64::MAX;
+        }
+        assert!(matches!(
+            kdf.transform(&[0; 32]),
+            Err(KdbxError::ResourceLimit(_))
+        ));
+        let mut encoder = GzEncoder::new(Vec::new(), FlateCompression::default());
+        encoder.write_all(b"abcd")?;
+        let compressed = encoder.finish()?;
+        assert!(matches!(
+            decompress_gzip(&compressed, 3),
+            Err(KdbxError::ResourceLimit(_))
+        ));
+        assert_eq!(decompress_gzip(&compressed, 4)?.as_slice(), b"abcd");
+        let too_deep = format!("{}{}", "<a>".repeat(129), "</a>".repeat(129));
+        assert!(matches!(
+            xml::validate_xml_shape(too_deep.as_bytes()),
+            Err(KdbxError::ResourceLimit(_))
+        ));
+        Ok(())
+    }
 
     #[test]
     fn format_version_tuples_match_spec() {

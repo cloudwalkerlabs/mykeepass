@@ -52,7 +52,7 @@ fn metadata(bytes: &[u8]) -> RemoteMetadata {
     }
 }
 fn read(path: &Path) -> Result<RemoteBlob, SyncError> {
-    let bytes = std::fs::read(path).map_err(|e| {
+    let bytes = mykeepass_kdbx::read_vault_file(path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             SyncError::NotFound(path.display().to_string())
         } else {

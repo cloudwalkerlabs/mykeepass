@@ -11,12 +11,11 @@
 //!   verbatim across round-trips.
 
 use std::collections::BTreeMap;
-use std::io::{Cursor, Read};
+use std::io::Cursor;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::{DateTime, SecondsFormat, TimeZone, Utc};
-use flate2::read::GzDecoder;
 use quick_xml::events::{BytesCData, BytesDecl, BytesEnd, BytesStart, BytesText, Event};
 use quick_xml::{Reader, Writer};
 use secrecy::{ExposeSecret, SecretString};
@@ -52,6 +51,33 @@ pub struct ParsedXmlDocument {
     pub file_unknown_elements: Vec<XmlElement>,
 }
 
+const MAX_XML_DEPTH: usize = 128;
+const MAX_XML_EVENTS: usize = 4_000_000;
+
+pub(crate) fn validate_xml_shape(xml: &[u8]) -> Result<(), KdbxError> {
+    let mut reader = Reader::from_reader(xml);
+    let mut depth: usize = 0;
+    for _ in 0..MAX_XML_EVENTS {
+        match reader.read_event().map_err(xml_err)? {
+            Event::Start(_) => depth += 1,
+            Event::End(_) => {
+                depth = depth
+                    .checked_sub(1)
+                    .ok_or_else(|| KdbxError::Xml("unexpected end tag".into()))?;
+            }
+            Event::Empty(_) if depth == MAX_XML_DEPTH => {
+                return Err(KdbxError::ResourceLimit("XML nesting"));
+            }
+            Event::Eof => return Ok(()),
+            _ => {}
+        }
+        if depth > MAX_XML_DEPTH {
+            return Err(KdbxError::ResourceLimit("XML nesting"));
+        }
+    }
+    Err(KdbxError::ResourceLimit("XML event count"))
+}
+
 /// Parses a KDBX XML payload while decrypting `Protected="True"` values in
 /// exact document order using `inner_stream`.
 ///
@@ -61,9 +87,13 @@ pub fn parse_xml(
     xml_bytes: &[u8],
     inner_stream: &mut InnerStreamCipher,
 ) -> Result<ParsedXmlDocument, KdbxError> {
+    let mut remaining_expansion = crate::MAX_EXPANDED_BYTES
+        .checked_sub(xml_bytes.len())
+        .ok_or(KdbxError::ResourceLimit("KDBX XML size"))?;
     let trimmed = xml_bytes
         .strip_prefix(&[0xEF, 0xBB, 0xBF])
         .unwrap_or(xml_bytes);
+    validate_xml_shape(trimmed)?;
     let mut reader = Reader::from_reader(trimmed);
     reader.config_mut().trim_text(false);
 
@@ -88,7 +118,10 @@ pub fn parse_xml(
         };
         match el.name.as_str() {
             "Meta" => {
-                let (parsed_meta, parsed_bins) = decode_meta(el)?;
+                if meta.is_some() {
+                    return Err(KdbxError::Xml("duplicate <Meta> element".into()));
+                }
+                let (parsed_meta, parsed_bins) = decode_meta(el, &mut remaining_expansion)?;
                 meta = Some(parsed_meta);
                 v3_binaries = parsed_bins;
             }
@@ -367,7 +400,10 @@ fn format_timestamp(dt: DateTime<Utc>, version: FormatVersion) -> String {
 }
 
 #[allow(clippy::type_complexity)]
-fn decode_meta(el: XmlElement) -> Result<(Meta, BTreeMap<usize, (Vec<u8>, bool)>), KdbxError> {
+fn decode_meta(
+    el: XmlElement,
+    remaining_expansion: &mut usize,
+) -> Result<(Meta, BTreeMap<usize, (Vec<u8>, bool)>), KdbxError> {
     let mut meta = Meta::new(Utc::now());
     // Clear default timestamps so absent fields stay None unless present in XML.
     meta.database_name_changed = None;
@@ -446,7 +482,7 @@ fn decode_meta(el: XmlElement) -> Result<(Meta, BTreeMap<usize, (Vec<u8>, bool)>
                 meta.settings_changed = parse_timestamp(&collect_text(&child))?;
             }
             "Binaries" => {
-                decode_v3_meta_binaries(child, &mut v3_binaries)?;
+                decode_v3_meta_binaries(child, &mut v3_binaries, remaining_expansion)?;
             }
             "CustomData" => meta.custom_data = decode_custom_data(child)?,
             _ => meta.unknown_elements.push(child),
@@ -459,6 +495,7 @@ fn decode_meta(el: XmlElement) -> Result<(Meta, BTreeMap<usize, (Vec<u8>, bool)>
 fn decode_v3_meta_binaries(
     el: XmlElement,
     out: &mut BTreeMap<usize, (Vec<u8>, bool)>,
+    remaining_expansion: &mut usize,
 ) -> Result<(), KdbxError> {
     for node in el.children {
         let XmlNode::Element(bin_el) = node else {
@@ -495,15 +532,15 @@ fn decode_v3_meta_binaries(
             .map_err(|e| KdbxError::Xml(format!("invalid base64 in KDBX 3.1 <Binary>: {e}")))?;
 
         let data = if compressed {
-            let mut decoder = GzDecoder::new(Cursor::new(raw));
-            let mut decompressed = Vec::new();
-            decoder.read_to_end(&mut decompressed).map_err(|e| {
-                KdbxError::Compression(format!("KDBX 3.1 binary gunzip failed: {e}"))
-            })?;
-            decompressed
+            let raw = Zeroizing::new(raw);
+            let mut decoded = crate::decompress_gzip(&raw, *remaining_expansion)?;
+            std::mem::take(&mut *decoded)
         } else {
             raw
         };
+        *remaining_expansion = remaining_expansion
+            .checked_sub(data.len())
+            .ok_or(KdbxError::ResourceLimit("legacy attachment expansion"))?;
 
         out.insert(id, (data, protected));
     }

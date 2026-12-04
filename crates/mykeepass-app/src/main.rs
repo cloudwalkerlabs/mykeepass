@@ -4,21 +4,47 @@
 use std::cell::{Cell, RefCell};
 use std::process::ExitCode;
 use std::rc::Rc;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use mykeepass_app::cli::{CliCommand, VERSION, help_text, parse_args};
 use mykeepass_app::{
-    DialogWindows, handle_event, handle_tray_action, native_window, show_and_focus_window,
-    tray_status_from_ui, wire_callbacks,
+    DialogWindows, clear_workspace_secrets, handle_event, handle_tray_action, idle_lock_due,
+    native_window, show_and_focus_window, track_idle_activity, tray_status_from_ui, wire_callbacks,
 };
-use mykeepass_app_model::{AppCommand, AppController, ControllerConfig};
+use mykeepass_app_model::{
+    AppCommand, AppController, ClipboardPort, ControllerConfig, sha256_text,
+};
 use mykeepass_desktop_config::AppPaths;
+use mykeepass_platform_desktop::clipboard::{ArboardClipboard, ClipboardBackend as _};
 use mykeepass_platform_desktop::{
     TRAY_ICON_PNG, TRAY_ICON_TEMPLATE_PNG, TrayController, TrayStatus, build_secret_store,
     decode_png_rgba,
 };
+use secrecy::{ExposeSecret as _, SecretString};
 use slint::{CloseRequestResponse, ComponentHandle, Timer, TimerMode};
+
+#[derive(Default)]
+struct DesktopClipboard(ArboardClipboard);
+
+impl ClipboardPort for DesktopClipboard {
+    fn write_secret(&self, secret: &SecretString) -> Result<(), String> {
+        self.0
+            .set_text(secret.expose_secret())
+            .map_err(|error| error.to_string())
+    }
+
+    fn read_text_sha256(&self) -> Result<Option<[u8; 32]>, String> {
+        self.0
+            .get_text()
+            .map(|text| text.map(|text| sha256_text(&text)))
+            .map_err(|error| error.to_string())
+    }
+
+    fn clear(&self) -> Result<(), String> {
+        self.0.clear().map_err(|error| error.to_string())
+    }
+}
 
 thread_local! {
     static ACTIVE_DIALOGS: RefCell<Option<Rc<DialogWindows>>> = const { RefCell::new(None) };
@@ -137,6 +163,7 @@ fn spawn_tray_async(
     // Keep the Rc<Cell<bool>> synchronized with the tray init flag on window close.
     let tray_active_for_close = tray_active_ui;
     let tray_flag_for_close = tray_active_flag;
+    let weak = ui.as_weak();
     ui.window().on_close_requested(move || {
         let active = tray_active_for_close.get()
             || tray_flag_for_close.load(std::sync::atomic::Ordering::Acquire);
@@ -144,14 +171,18 @@ fn spawn_tray_async(
             tray_active_for_close.set(true);
             CloseRequestResponse::HideWindow
         } else {
-            let _ = slint::quit_event_loop();
-            CloseRequestResponse::HideWindow
+            if let Some(ui) = weak.upgrade() {
+                ui.invoke_quit_app();
+            }
+            CloseRequestResponse::KeepWindowShown
         }
     });
 }
 
+#[allow(clippy::too_many_lines)]
 fn run_gui(launch: mykeepass_app::cli::LaunchOptions) -> Result<(), Box<dyn std::error::Error>> {
     let ui = native_window()?;
+    track_idle_activity(ui.window());
     let paths = AppPaths::resolve(launch.data_dir);
     let paths_for_ui = paths.clone();
     let dialogs = Rc::new(DialogWindows::for_paths(&paths));
@@ -160,27 +191,31 @@ fn run_gui(launch: mykeepass_app::cli::LaunchOptions) -> Result<(), Box<dyn std:
     });
 
     let weak = ui.as_weak();
-    let controller_slot: Arc<OnceLock<Arc<AppController>>> = Arc::new(OnceLock::new());
+    let controller_slot: Arc<OnceLock<Weak<AppController>>> = Arc::new(OnceLock::new());
     let slot_for_sink = Arc::clone(&controller_slot);
 
     let secrets = build_secret_store(&paths);
+    let mut config = ControllerConfig::new(paths, secrets);
+    if !config.paths.is_isolated() {
+        config.clipboard = Some(Arc::new(DesktopClipboard::default()));
+    }
     let controller = Arc::new(AppController::new(
-        ControllerConfig::new(paths, secrets),
+        config,
         Arc::new(move |event| {
             let weak = weak.clone();
             let slot = Arc::clone(&slot_for_sink);
             let _ = weak.upgrade_in_event_loop(move |ui| {
-                if let Some(ctrl) = slot.get() {
+                if let Some(ctrl) = slot.get().and_then(Weak::upgrade) {
                     ACTIVE_DIALOGS.with(|dialogs_cell| {
                         if let Some(dialogs) = dialogs_cell.borrow().as_ref() {
-                            handle_event(&ui, ctrl, dialogs, event);
+                            handle_event(&ui, &ctrl, dialogs, event);
                         }
                     });
                 }
             });
         }),
     )?);
-    let _ = controller_slot.set(Arc::clone(&controller));
+    let _ = controller_slot.set(Arc::downgrade(&controller));
 
     if let Some(vault_path) = launch.vault_path {
         ui.set_onboarding_create(false);
@@ -202,6 +237,22 @@ fn run_gui(launch: mykeepass_app::cli::LaunchOptions) -> Result<(), Box<dyn std:
         let last_status = RefCell::new(TrayStatus::default());
         tray_timer.start(TimerMode::Repeated, Duration::from_millis(150), move || {
             let Some(ui) = weak.upgrade() else { return };
+            if ui.get_screen().as_str() == "workspace" {
+                if ctrl.active_vault().is_none() {
+                    clear_workspace_secrets(&ui);
+                    ui.set_screen("startup".into());
+                    ui.set_busy_message("Locking vault…".into());
+                    ui.set_busy(true);
+                    ACTIVE_DIALOGS.with(|slot| {
+                        if let Some(dialogs) = slot.borrow().as_ref() {
+                            dialogs.deny_browser_approvals();
+                            dialogs.hide_all();
+                        }
+                    });
+                } else if idle_lock_due(ui.get_settings_idle_mins().parse().unwrap_or(15)) {
+                    ui.invoke_lock_vault();
+                }
+            }
             let mut actions = Vec::new();
             let current_status = tray_status_from_ui(&ui);
             ACTIVE_TRAY.with(|slot| {

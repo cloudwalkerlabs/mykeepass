@@ -15,6 +15,7 @@ hex.workspace = true
 http.workspace = true
 md-5.workspace = true
 mykeepass-core.workspace = true
+mykeepass-kdbx.workspace = true
 mykeepass-sync.workspace = true
 quick-xml.workspace = true
 rand.workspace = true
@@ -27,7 +28,6 @@ url.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
-mykeepass-kdbx.workspace = true
 mykeepass-merge.workspace = true
 rcgen = "0.14"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
