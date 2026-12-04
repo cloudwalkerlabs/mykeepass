@@ -305,11 +305,6 @@ export component MobileAppWindow inherits Window {
                     change-page(page) => { root.registry-page-changed(page); }
                 }
             }
-            if root.screen == "unlock" && !root.busy && !root.picker-busy: Action {
-                dark: root.dark-mode;
-                text: "Remove from this device";
-                clicked => { root.navigate("remove"); }
-            }
             if root.screen == "remove": VerticalLayout {
                 vertical-stretch: 1;
                 alignment: start;
@@ -488,6 +483,12 @@ export component MobileAppWindow inherits Window {
                     if root.screen == "unlock" && !root.recovery && root.biometric-available && root.biometric-enrolled: Action { dark: root.dark-mode;
                         text: "Unlock with biometrics"; enabled: !root.busy && !root.picker-busy && !root.editing-busy;
                         clicked => { root.unlock-biometric(); }
+                    }
+                    if root.screen == "unlock": Action {
+                        dark: root.dark-mode;
+                        text: "Remove from this device";
+                        enabled: !root.busy && !root.picker-busy;
+                        clicked => { root.navigate("remove"); }
                     }
                 }
             }

@@ -377,7 +377,7 @@ global preferences do not serialize former recent-file or global WebDAV fields.
   - Master key mismatch: abort merge safely, preserve local vault intact, notify user in UI.
   - Verified with a `proptest` property-based test suite (idempotency, no-loss history, tombstone dominance, attachment ref integrity).
 - **Unlocked-only background sync state machine:**
-  - Runs on background `tokio` tasks while the vault is unlocked (unlock check, debounced local save ~3s, periodic poll default 5m, manual "Sync Now", exponential backoff on offline/5xx).
+  - Runs on background `tokio` tasks while the vault is unlocked (unlock check, debounced local save ~3s, periodic poll default 2m, manual "Sync Now", exponential backoff on offline/5xx).
   - Saves rolling local pre-merge backups (last 5 snapshots) before atomic local commit.
 
 ### 4.4 Desktop Platform & Current Iced GUI (`mykeepass-platform-desktop`, `mykeepass-app`)
