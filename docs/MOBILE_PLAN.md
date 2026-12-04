@@ -148,12 +148,10 @@ a real Slint Android shell calling `mykeepass-app-model`.
   `libmykeepass_android.so` for `arm64-v8a` (38.7 MB stripped debug) and
   `x86_64` (44.5 MB stripped debug) packaged into `app-debug.apk` (81 MB debug
   fat APK). Verified on a read-only Android 16 (Pixel 7 `x86_64`) emulator:
-  cold launch (~2.15 s), Material password `LineEdit` + Android IME soft
-  keyboard input, and end-to-end KDBX 4.1 vault creation & registry reload via
-  `AppController` (verification screenshots attached to the M0 PR).
-  *(Note: Android 16 enforces edge-to-edge under `targetSdk = 36`, so forwarding
-  `WindowInsets` to `top-inset`/`bottom-inset` in M1 will clear the status bar
-  overlap visible in M0.)*
+  cold launch (~1.1 s), `Window.safe-area-insets` + light status-bar icons,
+  Material password `LineEdit` + Android IME soft keyboard input, and end-to-end
+  KDBX 4.1 vault creation & registry reload via `AppController` (verification
+  screenshots attached to the M0 PR).
 
 **Exit Gate:** Android debug APK builds cleanly with `MobileAppWindow` wired to
 `AppController`; all desktop CI checks, `check_slint_policy.py`, and boundary

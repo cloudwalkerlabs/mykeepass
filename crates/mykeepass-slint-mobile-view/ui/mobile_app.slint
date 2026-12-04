@@ -1,4 +1,4 @@
-import { Button, LineEdit, ListView, VerticalBox, HorizontalBox } from "std-widgets.slint";
+import { LineEdit, ListView } from "std-widgets.slint";
 
 export struct MobileVaultItem {
     id: string,
@@ -7,11 +7,47 @@ export struct MobileVaultItem {
     status: string,
 }
 
+component ActionButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> primary: false;
+    in property <bool> dark-mode: false;
+    callback clicked();
+
+    height: root.primary ? 44px : 36px;
+    border-radius: 10px;
+    border-width: root.primary ? 0px : 1px;
+    border-color: root.dark-mode ? #343A48 : #E3DCD1;
+    background: root.primary
+        ? (touch.pressed ? #334A6E : #405A84)
+        : (touch.pressed
+            ? (root.dark-mode ? #283247 : #E9EDF4)
+            : (root.dark-mode ? #1F2430 : #FFFFFF));
+
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        alignment: center;
+        Text {
+            text: root.label;
+            font-size: root.primary ? 14px : 13px;
+            font-weight: 600;
+            color: root.primary ? #FFFFFF : (root.dark-mode ? #EEEAE3 : #1F2430);
+            vertical-alignment: center;
+            horizontal-alignment: center;
+        }
+    }
+
+    touch := TouchArea {
+        clicked => { root.clicked(); }
+    }
+}
+
 export component MobileAppWindow inherits Window {
     title: "MyKeePass";
-    background: root.dark-mode ? #0f172a : #f8fafc;
+    background: root.dark-mode ? #16181E : #F5F1EA;
 
-    // Platform-neutral safe-area & IME insets (Android WindowInsets / future iOS safeAreaInsets)
+    // Platform-neutral safe-area & IME insets (auto-populated from Window.safe-area-insets
+    // on Android/iOS, with optional manual overrides for tests/previews)
     in property <length> top-inset: 0px;
     in property <length> bottom-inset: 0px;
     in property <length> keyboard-height: 0px;
@@ -19,112 +55,133 @@ export component MobileAppWindow inherits Window {
 
     // App model state (non-secret presentation properties)
     in property <string> status-text: "Loading vaults…";
-    in property <string> renderer-label: "Slint Software";
+    in property <string> renderer-label: "Slint Android · Skia";
     in property <int> vault-count: 0;
     in property <[MobileVaultItem]> vaults: [];
     in-out property <string> password-input: "";
-    in-out property <bool> password-visible: false;
 
     // Platform-neutral actions
     callback create-local-demo-vault(string);
     callback refresh-vaults();
     callback back-requested();
 
+    property <color> surface-bg: root.dark-mode ? #1F2430 : #FFFFFF;
+    property <color> ink: root.dark-mode ? #EEEAE3 : #1F2430;
+    property <color> muted: root.dark-mode ? #A3A8B4 : #5D6370;
+    property <color> line: root.dark-mode ? #343A48 : #E3DCD1;
+    property <color> accent: root.dark-mode ? #A9BCE0 : #405A84;
+    property <color> accent-tint: root.dark-mode ? #283247 : #E9EDF4;
+
     VerticalLayout {
-        padding-top: max(16px, root.top-inset);
-        padding-bottom: max(16px, root.bottom-inset + root.keyboard-height);
-        padding-left: 16px;
-        padding-right: 16px;
-        spacing: 12px;
+        padding-top: max(root.safe-area-insets.top, root.top-inset) + 12px;
+        padding-bottom: max(root.safe-area-insets.bottom, root.bottom-inset) + max(root.virtual-keyboard-size.height, root.keyboard-height) + 12px;
+        padding-left: root.safe-area-insets.left + 16px;
+        padding-right: root.safe-area-insets.right + 16px;
+        spacing: 14px;
 
         // Top app bar
         HorizontalLayout {
-            spacing: 8px;
+            spacing: 12px;
             alignment: space-between;
 
             VerticalLayout {
                 spacing: 2px;
                 Text {
                     text: "MyKeePass";
-                    font-size: 22px;
+                    font-size: 21px;
                     font-weight: 700;
-                    color: root.dark-mode ? #f1f5f9 : #0f172a;
+                    color: root.ink;
                 }
                 Text {
                     text: root.renderer-label;
                     font-size: 12px;
-                    color: root.dark-mode ? #94a3b8 : #475569;
+                    color: root.muted;
                 }
             }
-
-            Button {
-                text: "Refresh";
-                clicked => { root.refresh-vaults(); }
-            }
-        }
-
-        // Status banner
-        Rectangle {
-            border-radius: 10px;
-            border-width: 1px;
-            border-color: root.dark-mode ? #334155 : #cbd5e1;
-            background: root.dark-mode ? #1e293b : #ffffff;
-            height: 52px;
-
-            HorizontalLayout {
-                padding: 12px;
-                alignment: space-between;
-                Text {
-                    text: root.status-text;
-                    font-size: 14px;
-                    color: root.dark-mode ? #e2e8f0 : #1e293b;
-                    vertical-alignment: center;
-                }
-                Text {
-                    text: root.vault-count + " vault(s)";
-                    font-size: 13px;
-                    font-weight: 600;
-                    color: root.dark-mode ? #94a3b8 : #475569;
-                    vertical-alignment: center;
-                }
-            }
-        }
-
-        // IME & password input verification block (M0 vertical slice + renderer spike)
-        Rectangle {
-            border-radius: 10px;
-            border-width: 1px;
-            border-color: root.dark-mode ? #334155 : #cbd5e1;
-            background: root.dark-mode ? #1e293b : #ffffff;
 
             VerticalLayout {
-                padding: 12px;
+                alignment: center;
+                ActionButton {
+                    label: "Refresh";
+                    dark-mode: root.dark-mode;
+                    clicked => { root.refresh-vaults(); }
+                }
+            }
+        }
+
+        // Status strip
+        Rectangle {
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: root.line;
+            background: root.surface-bg;
+            height: 44px;
+
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 12px;
                 spacing: 8px;
+                alignment: space-between;
 
                 Text {
-                    text: "Quick-Start Vault (AppController vertical slice)";
+                    text: root.status-text;
+                    font-size: 13px;
+                    color: root.ink;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        height: 24px;
+                        border-radius: 12px;
+                        background: root.accent-tint;
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            Text {
+                                text: root.vault-count + (root.vault-count == 1 ? " vault" : " vaults");
+                                font-size: 12px;
+                                font-weight: 600;
+                                color: root.accent;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Quick-start vertical slice card
+        Rectangle {
+            border-radius: 12px;
+            border-width: 1px;
+            border-color: root.line;
+            background: root.surface-bg;
+
+            VerticalLayout {
+                padding: 14px;
+                spacing: 10px;
+
+                Text {
+                    text: "Create a vault";
                     font-size: 14px;
                     font-weight: 600;
-                    color: root.dark-mode ? #f1f5f9 : #0f172a;
+                    color: root.ink;
                 }
 
-                HorizontalLayout {
-                    spacing: 8px;
-                    LineEdit {
-                        horizontal-stretch: 1;
-                        placeholder-text: "Master password";
-                        input-type: root.password-visible ? InputType.text : InputType.password;
-                        text <=> root.password-input;
-                    }
-                    Button {
-                        text: root.password-visible ? "Hide" : "Show";
-                        clicked => { root.password-visible = !root.password-visible; }
-                    }
+                LineEdit {
+                    height: 44px;
+                    placeholder-text: "Master password";
+                    input-type: InputType.password;
+                    text <=> root.password-input;
                 }
 
-                Button {
-                    text: "Create Test Vault via AppController";
+                ActionButton {
+                    label: "Create KDBX 4.1 Vault";
                     primary: true;
+                    dark-mode: root.dark-mode;
                     clicked => {
                         root.create-local-demo-vault(root.password-input);
                         root.password-input = "";
@@ -133,37 +190,47 @@ export component MobileAppWindow inherits Window {
             }
         }
 
-        // Scrollable vault list (exercises virtualized touch scrolling)
+        // Section label
+        Text {
+            text: "Vaults on this device";
+            font-size: 12px;
+            font-weight: 600;
+            color: root.muted;
+        }
+
+        // Scrollable vault list
         ListView {
             vertical-stretch: 1;
             for item in root.vaults : Rectangle {
-                height: 68px;
+                height: 66px;
                 Rectangle {
-                    y: 4px;
+                    y: 3px;
                     height: 60px;
                     width: parent.width;
                     border-radius: 10px;
                     border-width: 1px;
-                    border-color: root.dark-mode ? #334155 : #e2e8f0;
-                    background: root.dark-mode ? #1e293b : #ffffff;
+                    border-color: root.line;
+                    background: root.surface-bg;
 
                     VerticalLayout {
                         padding-left: 14px;
                         padding-right: 14px;
-                        padding-top: 8px;
-                        padding-bottom: 8px;
-                        spacing: 2px;
+                        padding-top: 9px;
+                        padding-bottom: 9px;
+                        spacing: 3px;
 
                         Text {
                             text: item.name;
-                            font-size: 15px;
+                            font-size: 14px;
                             font-weight: 600;
-                            color: root.dark-mode ? #f1f5f9 : #0f172a;
+                            color: root.ink;
+                            overflow: elide;
                         }
                         Text {
                             text: item.provider + " · " + item.status;
                             font-size: 12px;
-                            color: root.dark-mode ? #94a3b8 : #475569;
+                            color: root.muted;
+                            overflow: elide;
                         }
                     }
                 }
