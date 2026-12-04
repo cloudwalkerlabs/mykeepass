@@ -105,3 +105,20 @@ Use copies of the synthetic fixtures on the isolated emulator or test device.
 
 Capture mobile layouts with synthetic data on a private host display.
 `FLAG_SECURE` stays enabled in the Android APK.
+
+## Verify storage settings and foreground sync
+
+Use a synthetic vault on an isolated Android device and the
+[mobile parity checklist](../../docs/MOBILE_PARITY.md).
+
+1. Edit an entry, check **Saved on this device**, and wait for foreground sync.
+   Open **Storage & Sync** and verify **Synced to storage** and the timestamp.
+2. Disconnect WebDAV and sync again. Restart the app offline and reopen the
+   private copy. Restore connectivity, edit the same entry in an external copy,
+   and retry. Verify both versions are preserved in the active entry and History.
+3. From **Change or repair storage**, correct the WebDAV credentials, reselect
+   a scoped document to renew access, and switch to a new destination. Verify
+   the binding changes only after sync and the old target is still present.
+4. Lock with unsynced edits. From the vault's unlock page, choose **Remove from
+   this device**, check the discard warning, then cancel or confirm using the
+   synthetic vault. Confirm the external file remains after removal.

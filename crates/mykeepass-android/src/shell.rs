@@ -1,6 +1,7 @@
 //! Safe Rust wiring from the mobile view to the shared application controller.
 
 mod editing;
+mod storage;
 
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -8,9 +9,9 @@ use std::time::{Duration, Instant};
 
 use mykeepass_app_config::{AppPaths, ThemePreference, WebDavAuthKind, WebDavSyncSettings};
 use mykeepass_app_model::{
-    AppCommand, AppController, AppEvent, AutoSyncConfig, ClipboardStatus, ControllerConfig,
-    EntryDetailView, EntryFilter, ManagedVaultTarget, PickedBytes, PickedDocument,
-    RegistryVaultSummary, StorageDestination, SyncStatusKind, WorkspacePage,
+    AppCommand, AppController, AppEvent, ClipboardStatus, ControllerConfig, EntryDetailView,
+    EntryFilter, ManagedVaultTarget, PickedBytes, PickedDocument, RegistryVaultSummary,
+    StorageDestination, SyncStatusInfo, WorkspacePage,
 };
 use mykeepass_slint_mobile_view::{
     AttachmentRow, CustomFieldRow, EntryRow, HistoryRow, MobileAppWindow, VaultRow,
@@ -19,7 +20,7 @@ use secrecy::{ExposeSecret, SecretString};
 use slint::{ComponentHandle, ModelRc, SharedString, Timer, VecModel};
 use uuid::Uuid;
 
-pub(crate) const ATTACHMENT_PICKER_GRACE: Duration = Duration::from_secs(120);
+pub(crate) const DOCUMENT_PICKER_GRACE: Duration = Duration::from_secs(120);
 
 type OpenUrl = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 
@@ -32,6 +33,7 @@ pub fn mobile_app_paths(internal_data_dir: &Path) -> AppPaths {
 #[derive(Default)]
 struct State {
     editing: editing::Editing,
+    storage: storage::Storage,
     registry_op: u64,
     vaults: Vec<RegistryVaultSummary>,
     chosen: Option<RegistryVaultSummary>,
@@ -43,9 +45,10 @@ struct State {
     query_op: u64,
     query_entry: Option<Uuid>,
     search_generation: u64,
-    publish_op: u64,
+
     group: Option<Uuid>,
     detail: Option<Arc<EntryDetailView>>,
+    detail_revision: u64,
     clipboard_ttl: u64,
     clipboard_generation: u64,
 }
@@ -66,14 +69,9 @@ struct MobileUi {
 /// Returns an error when the application controller cannot start its runtime.
 pub fn wire_mobile_window(
     window: &MobileAppWindow,
-    mut config: ControllerConfig,
+    config: ControllerConfig,
     open_url: OpenUrl,
 ) -> Result<Arc<AppController>, String> {
-    config.auto_sync = AutoSyncConfig {
-        enabled: false,
-        ..AutoSyncConfig::default()
-    };
-
     let state = Arc::new(Mutex::new(State::default()));
     let controller_ref = Arc::new(OnceLock::<Weak<AppController>>::new());
     let event_controller = controller_ref.clone();
@@ -112,6 +110,7 @@ pub fn wire_mobile_window(
     };
     ui.bind(window);
     ui.bind_editing(window);
+    ui.bind_storage(window);
     ui.update(|ui, win, state| ui.load_registry(win, state, 0));
     Ok(controller)
 }
@@ -147,9 +146,14 @@ impl MobileUi {
             win.set_webdav(webdav);
             win.set_status_text(SharedString::default());
         });
-        bind!(on_pick_document, |ui, win, state| ui
-            .pick(win, state, false));
-        bind!(on_pick_keyfile, |ui, win, state| ui.pick(win, state, true));
+        bind!(on_pick_document, |ui, win, state| ui.pick(
+            win,
+            state,
+            false,
+            win.get_creating()
+        ));
+        bind!(on_pick_keyfile, |ui, win, state| ui
+            .pick(win, state, true, false));
         bind!(on_clear_keyfile, |_ui, win, state| {
             state.keyfile = None;
             win.set_keyfile_name(SharedString::default());
@@ -229,23 +233,16 @@ impl MobileUi {
             }
         });
         bind!(on_retry_lock, |ui, win, state| ui.lock(win, state));
-        bind!(on_publish_vault, |ui, win, state| ui.publish(win, state));
         bind!(on_backgrounded, |ui, win, state| {
             clear_inputs(win);
-            if is_workspace(win) || win.get_busy() && win.get_screen() != "chooser" {
+            if is_workspace(win)
+                || win.get_busy() && matches!(win.get_screen().as_str(), "unlock" | "onboarding")
+            {
                 ui.lock(win, state);
             } else if !win.get_picker_busy() {
                 state.keyfile = None;
                 win.set_keyfile_name(SharedString::default());
             }
-        });
-    }
-
-    fn publish(&self, win: &MobileAppWindow, state: &mut State) {
-        win.set_publication("Publishing vault…".into());
-        win.set_can_publish(false);
-        state.publish_op = self.controller.submit(AppCommand::SyncNow {
-            webdav_secret: SecretString::default(),
         });
     }
 
@@ -262,7 +259,31 @@ impl MobileUi {
                 win.set_creating(screen == "create");
                 win.set_screen("onboarding".into());
             }
-            "groups" | "quick-unlock" if win.get_screen() == "entries" => {
+            "about"
+                if matches!(win.get_screen().as_str(), "chooser" | "storage")
+                    && !win.get_busy()
+                    && !win.get_lock_retry() =>
+            {
+                win.set_status_text(SharedString::default());
+                win.set_screen(screen.into());
+            }
+            "remove" if win.get_screen() == "unlock" && !win.get_busy() => {
+                clear_inputs(win);
+                state.keyfile = None;
+                win.set_keyfile_name(SharedString::default());
+                win.set_remove_pending(
+                    state
+                        .chosen
+                        .as_ref()
+                        .is_some_and(|vault| vault.has_pending_changes),
+                );
+                win.set_status_text(SharedString::default());
+                win.set_screen(screen.into());
+            }
+            "storage-target" if win.get_screen() == "storage" && !win.get_storage_busy() => {
+                storage::start_target(win, state);
+            }
+            "groups" | "quick-unlock" | "storage" if win.get_screen() == "entries" => {
                 win.set_status_text(SharedString::default());
                 win.set_screen(screen.into());
             }
@@ -298,7 +319,22 @@ impl MobileUi {
             return;
         }
         match win.get_screen().as_str() {
-            "detail" | "groups" | "quick-unlock" => {
+            "about" => {
+                win.set_screen(if win.get_vault_active() {
+                    "storage".into()
+                } else {
+                    "chooser".into()
+                });
+            }
+            "remove" if !win.get_busy() => {
+                win.set_status_text(SharedString::default());
+                win.set_screen("unlock".into());
+            }
+            "storage-target" if !win.get_storage_busy() => {
+                storage::reset_target(win, state, false);
+                win.set_screen("storage".into());
+            }
+            "detail" | "groups" | "quick-unlock" | "storage" => {
                 clear_detail(win, state);
                 win.set_status_text(SharedString::default());
                 win.set_screen("entries".into());
@@ -332,16 +368,21 @@ impl MobileUi {
         win.set_clipboard_banner(SharedString::default());
         win.set_group_label("All groups".into());
         win.set_filter(0);
-        win.set_publication(SharedString::default());
-        win.set_can_publish(false);
-        state.publish_op = 0;
+        win.set_vault_active(false);
+        win.set_sync_state(SharedString::default());
+        win.set_sync_label(SharedString::default());
+        win.set_sync_detail(SharedString::default());
+        win.set_last_sync(SharedString::default());
+        win.set_storage_location(SharedString::default());
+        win.set_storage_busy(false);
+        state.storage = storage::Storage::default();
         win.set_lock_retry(false);
         win.set_busy(true);
         win.set_screen("chooser".into());
         win.set_status_text("Locking vault…".into());
     }
 
-    fn pick(&self, win: &MobileAppWindow, state: &State, keyfile: bool) {
+    fn pick(&self, win: &MobileAppWindow, state: &State, keyfile: bool, creating: bool) {
         if win.get_picker_busy() || win.get_busy() {
             return;
         }
@@ -352,8 +393,11 @@ impl MobileUi {
         let Some(runtime) = self.controller.runtime_handle() else {
             return;
         };
-        let creating = win.get_creating();
-        let name = win.get_name_input();
+        let name = if win.get_screen() == "storage-target" {
+            win.get_vault_name()
+        } else {
+            win.get_name_input()
+        };
         let suggested_name = if name.trim().is_empty() {
             "Vault.kdbx".to_owned()
         } else {
@@ -601,20 +645,15 @@ impl MobileUi {
                 win.set_busy(false);
                 match result {
                     Ok(opened) => {
-                        let publish =
-                            opened.new_registration && win.get_creating() && win.get_webdav();
-                        let pending = opened.sync_status.kind == SyncStatusKind::Pending;
                         reset_form(win, state);
                         win.set_vault_name(opened.vault_name.into());
+                        win.set_vault_active(true);
+                        storage::set_binding(win, state, opened.storage, &opened.provider_label);
+                        storage::set_status(win, &opened.sync_status);
                         win.set_screen("entries".into());
                         apply_workspace(win, state, opened.workspace, false);
                         state.biometric_op =
                             self.controller.submit(AppCommand::CheckBiometricStatus);
-                        if publish {
-                            self.publish(win, state);
-                        } else if pending {
-                            show_pending_publication(win);
-                        }
                     }
                     Err(error) => win.set_status_text(error.into()),
                 }
@@ -635,20 +674,6 @@ impl MobileUi {
             {
                 apply_workspace(win, state, page, win.get_screen() == "entries");
             }
-            AppEvent::StorageSynced {
-                epoch,
-                op_id,
-                result,
-                sync_status,
-                ..
-            } if epoch == current && op_id == state.publish_op => {
-                if result.is_ok() && sync_status.kind == SyncStatusKind::Synced {
-                    win.set_publication(SharedString::default());
-                    win.set_can_publish(false);
-                } else {
-                    show_pending_publication(win);
-                }
-            }
             AppEvent::ClipboardUpdated { status } if is_workspace(win) => {
                 self.show_clipboard(win, state, status);
             }
@@ -666,7 +691,11 @@ impl MobileUi {
                     Err(error) => win.set_status_text(error.into()),
                 }
             }
-            event => self.apply_edit_event(win, state, event),
+            event => {
+                if let Some(event) = self.apply_storage_event(win, state, event) {
+                    self.apply_edit_event(win, state, event);
+                }
+            }
         }
     }
 
@@ -721,21 +750,22 @@ fn model<T: Clone + 'static>(rows: impl Iterator<Item = T>) -> ModelRc<T> {
 }
 
 fn is_workspace(win: &MobileAppWindow) -> bool {
-    matches!(
-        win.get_screen().as_str(),
-        "entries"
-            | "detail"
-            | "groups"
-            | "quick-unlock"
-            | "entry-editor"
-            | "group-actions"
-            | "group-editor"
-            | "move"
-            | "history"
-            | "files"
-            | "generator"
-            | "confirm"
-    )
+    win.get_vault_active()
+        || matches!(
+            win.get_screen().as_str(),
+            "entries"
+                | "detail"
+                | "groups"
+                | "quick-unlock"
+                | "entry-editor"
+                | "group-actions"
+                | "group-editor"
+                | "move"
+                | "history"
+                | "files"
+                | "generator"
+                | "confirm"
+        )
 }
 
 fn vault_row(vault: &RegistryVaultSummary) -> VaultRow {
@@ -749,8 +779,12 @@ fn vault_row(vault: &RegistryVaultSummary) -> VaultRow {
 }
 
 fn show_pending_publication(win: &MobileAppWindow) {
-    win.set_publication("Saved on this device · publication pending".into());
-    win.set_can_publish(true);
+    if win.get_sync_state() == "synced" {
+        storage::set_status(
+            win,
+            &SyncStatusInfo::pending("Local changes waiting to sync"),
+        );
+    }
 }
 
 fn clear_inputs(win: &MobileAppWindow) {
@@ -826,11 +860,16 @@ fn apply_workspace(win: &MobileAppWindow, state: &mut State, page: WorkspacePage
             .selected_entry
             .filter(|entry| state.query_entry == Some(entry.uuid))
     {
-        show_detail(win, state, entry);
+        show_detail(win, state, entry, page.revision);
     }
 }
 
-fn show_detail(win: &MobileAppWindow, state: &mut State, entry: Arc<EntryDetailView>) {
+fn show_detail(
+    win: &MobileAppWindow,
+    state: &mut State,
+    entry: Arc<EntryDetailView>,
+    revision: u64,
+) {
     clear_detail(win, state);
     win.set_entry_title(if entry.title.is_empty() {
         "(Untitled)".into()
@@ -881,5 +920,6 @@ fn show_detail(win: &MobileAppWindow, state: &mut State, entry: Arc<EntryDetailV
         win.set_passkey_id(passkey.credential_id_preview.as_str().into());
     }
     state.detail = Some(entry);
+    state.detail_revision = revision;
     win.set_screen("detail".into());
 }

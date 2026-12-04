@@ -672,6 +672,7 @@ async fn sealed_quick_unlock_uses_the_verified_password_and_falls_back_after_can
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn background_auto_sync_handles_local_edits_and_external_file_changes()
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
@@ -705,7 +706,9 @@ async fn background_auto_sync_handles_local_edits_and_external_file_changes()
         other => return Err(format!("Unexpected open: {other:?}").into()),
     };
 
-    // 1. Local mutation triggers debounced automatic background sync (no manual SyncNow).
+    // A save made while a system activity covers the vault stays local until resume.
+    controller.set_sync_foreground(false);
+    let previous_bytes = std::fs::read(&vault_file)?;
     controller.submit(AppCommand::SaveEntry(EntryDraftInput {
         editing_uuid: None,
         group_uuid: root_uuid,
@@ -717,6 +720,18 @@ async fn background_auto_sync_handles_local_edits_and_external_file_changes()
         notes: String::new(),
         custom_fields: Vec::new(),
     }));
+    assert!(matches!(
+        recv_timeout(&mut rx).await?,
+        AppEvent::MutationApplied { .. }
+    ));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), rx.recv())
+            .await
+            .is_err()
+    );
+    assert_eq!(std::fs::read(&vault_file)?, previous_bytes);
+    controller.set_sync_foreground(true);
+
     loop {
         match recv_timeout(&mut rx).await? {
             AppEvent::MutationApplied { .. } | AppEvent::SyncStatusChanged { .. } => {}

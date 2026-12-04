@@ -56,7 +56,13 @@ impl SecretStore for MemorySecretStore {
     }
 }
 
+struct PrepGate {
+    started: std::sync::mpsc::Sender<()>,
+    resume: std::sync::mpsc::Receiver<()>,
+}
+
 struct FakeDocumentFactory {
+    gate: Mutex<Option<PrepGate>>,
     docs: Mutex<HashMap<String, PathBuf>>,
 }
 
@@ -65,6 +71,7 @@ impl FakeDocumentFactory {
         let mut docs = HashMap::new();
         docs.insert(id.to_owned(), backing_path);
         Self {
+            gate: Mutex::new(None),
             docs: Mutex::new(docs),
         }
     }
@@ -77,6 +84,13 @@ impl DocumentStorageFactory for FakeDocumentFactory {
         _display_name: &str,
         _provider_hint: &str,
     ) -> Result<(Arc<dyn StorageProvider>, String), String> {
+        let gate = self.gate.lock().map_err(|e| e.to_string())?.take();
+        if let Some(gate) = gate {
+            gate.started.send(()).map_err(|e| e.to_string())?;
+            gate.resume
+                .recv_timeout(Duration::from_secs(10))
+                .map_err(|e| e.to_string())?;
+        }
         let guard = self
             .docs
             .lock()
@@ -280,4 +294,186 @@ fn platform_document_without_factory_fails_explicitly() {
         }
         other => panic!("expected VaultOpened Err, got {other:?}"),
     }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn scoped_switch_requires_reconciliation_and_keeps_registered_target_on_failure() {
+    let dir = TempDir::new().expect("temp dir");
+    let original = dir.path().join("original.kdbx");
+    let new_file = dir.path().join("switched.kdbx");
+    let doc = "content://test/document/switched";
+    let destination = || StorageDestination::PlatformDocument {
+        id: doc.into(),
+        display_name: "switched.kdbx".into(),
+        provider_hint: "Android SAF".into(),
+    };
+    let password = || SecretString::from("synthetic password".to_owned());
+    let paths = AppPaths::from_data_dir(dir.path().join("data"));
+    let mut cfg = ControllerConfig::new(paths.clone(), Arc::new(MemorySecretStore::default()));
+    cfg.document_storage = Some(Arc::new(FakeDocumentFactory::new(doc, new_file.clone())));
+    cfg.use_fast_test_kdf = true;
+    cfg.auto_sync.enabled = false;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let ctrl = AppController::new(
+        cfg,
+        Arc::new(move |event| {
+            let _ = tx.send(event);
+        }),
+    )
+    .expect("controller");
+    let store =
+        mykeepass_core::managed::ManagedVaultStore::open(paths.managed_dir).expect("registry");
+
+    ctrl.submit(AppCommand::CreateManagedVault {
+        name: "Scoped switch".into(),
+        destination: StorageDestination::LocalFile(original.clone()),
+        password: password(),
+        keyfile: None,
+        webdav_secret: SecretString::default(),
+    });
+    let AppEvent::VaultOpened {
+        result: Ok(opened), ..
+    } = recv_matching(&rx, |event| matches!(event, AppEvent::VaultOpened { .. }))
+    else {
+        panic!("vault should open");
+    };
+    let original_bytes = std::fs::read(&original).expect("original vault");
+
+    let switch = |existing_document| {
+        let op = ctrl.submit(AppCommand::UpdateScopedStorage {
+            destination: destination(),
+            webdav_secret: SecretString::default(),
+            existing_document,
+        });
+        recv_matching(
+            &rx,
+            |event| matches!(event, AppEvent::StorageChanged { op_id, .. } if *op_id == op),
+        )
+    };
+    assert!(matches!(
+        switch(true),
+        AppEvent::StorageChanged {
+            result: Err(_),
+            storage: None,
+            ..
+        }
+    ));
+    assert_eq!(
+        store.list().expect("registered vault")[0].storage,
+        StorageBinding::LocalFile(original.clone())
+    );
+    assert!(!new_file.exists());
+
+    assert!(matches!(
+        switch(false),
+        AppEvent::StorageChanged {
+            result: Ok(_),
+            storage: Some(StorageBinding::PlatformDocument { .. }),
+            last_success: Some(_),
+            ..
+        }
+    ));
+    assert!(new_file.is_file());
+    assert_eq!(
+        std::fs::read(&original).expect("original vault"),
+        original_bytes
+    );
+
+    std::fs::remove_file(&new_file).expect("simulate deleted provider document");
+    assert!(matches!(
+        switch(true),
+        AppEvent::StorageChanged { result: Err(_), .. }
+    ));
+    assert!(
+        !new_file.exists(),
+        "access repair must never recreate a registered document"
+    );
+
+    ctrl.submit(AppCommand::LockVault);
+    let _ = recv_matching(&rx, |event| {
+        matches!(event, AppEvent::VaultLocked { result: Ok(_), .. })
+    });
+    ctrl.submit(AppCommand::UnlockRegisteredVault {
+        vault_id: opened.vault_id,
+        password: password(),
+        keyfile: None,
+        recover: false,
+        webdav_secret: SecretString::default(),
+    });
+    assert!(matches!(
+        recv_matching(&rx, |event| matches!(event, AppEvent::VaultOpened { .. })),
+        AppEvent::VaultOpened { result: Ok(summary), .. } if matches!(summary.storage, StorageBinding::PlatformDocument { ref id, .. } if id == doc)
+    ));
+}
+
+#[test]
+fn lock_revokes_sync_waiting_on_a_scoped_provider() {
+    let dir = TempDir::new().expect("temp dir");
+    let backing_path = dir.path().join("gated.kdbx");
+    let doc = "content://test/document/gated";
+    let factory = Arc::new(FakeDocumentFactory::new(doc, backing_path.clone()));
+    let mut cfg = ControllerConfig::new(
+        AppPaths::from_data_dir(dir.path().join("data")),
+        Arc::new(MemorySecretStore::default()),
+    );
+    cfg.document_storage = Some(factory.clone());
+    cfg.use_fast_test_kdf = true;
+    cfg.auto_sync.enabled = false;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let ctrl = AppController::new(
+        cfg,
+        Arc::new(move |event| {
+            let _ = tx.send(event);
+        }),
+    )
+    .expect("controller");
+    ctrl.submit(AppCommand::CreateManagedVault {
+        name: "Scoped lock".into(),
+        destination: StorageDestination::PlatformDocument {
+            id: doc.into(),
+            display_name: "gated.kdbx".into(),
+            provider_hint: "Android SAF".into(),
+        },
+        password: SecretString::from("synthetic password".to_owned()),
+        keyfile: None,
+        webdav_secret: SecretString::default(),
+    });
+    let AppEvent::VaultOpened {
+        result: Ok(opened), ..
+    } = recv_matching(&rx, |event| matches!(event, AppEvent::VaultOpened { .. }))
+    else {
+        panic!("vault should open");
+    };
+    let original_bytes = std::fs::read(&backing_path).expect("published vault");
+    ctrl.submit(AppCommand::CreateGroup {
+        parent_uuid: opened.workspace.groups[0].uuid,
+        name: "Private change".into(),
+    });
+    let _ = recv_matching(&rx, |event| {
+        matches!(event, AppEvent::MutationApplied { .. })
+    });
+
+    let (started, started_rx) = std::sync::mpsc::channel();
+    let (resume, resume_rx) = std::sync::mpsc::channel();
+    *factory.gate.lock().expect("prep gate") = Some(PrepGate {
+        started,
+        resume: resume_rx,
+    });
+    ctrl.submit(AppCommand::SyncNow {
+        webdav_secret: SecretString::default(),
+    });
+    started_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("sync started");
+    ctrl.submit(AppCommand::LockVault);
+    let _ = recv_matching(&rx, |event| {
+        matches!(event, AppEvent::VaultLocked { result: Ok(_), .. })
+    });
+    resume.send(()).expect("release provider");
+    assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+    assert_eq!(
+        std::fs::read(&backing_path).expect("published vault"),
+        original_bytes
+    );
 }

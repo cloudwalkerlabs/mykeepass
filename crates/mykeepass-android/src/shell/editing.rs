@@ -1,5 +1,5 @@
 use super::{
-    ATTACHMENT_PICKER_GRACE, MobileUi, State, count_usize, is_workspace, model,
+    DOCUMENT_PICKER_GRACE, MobileUi, State, count_usize, is_workspace, model,
     show_pending_publication,
 };
 use mykeepass_app_model::{
@@ -300,22 +300,26 @@ impl MobileUi {
                 protected: field.is_protected,
             })
             .collect();
-        self.mutate(
-            win,
-            state,
-            AppCommand::SaveEntry(EntryDraftInput {
-                editing_uuid: state.detail.as_ref().map(|entry| entry.uuid),
-                group_uuid,
-                title: win.get_editor_title().to_string(),
-                username: win.get_editor_user().to_string(),
-                password: SecretString::from(win.get_editor_password().to_string()),
-                url: win.get_editor_url().to_string(),
-                tags: win.get_editor_tags().to_string(),
-                notes: win.get_editor_notes().to_string(),
-                custom_fields,
-            }),
-            "detail",
-        );
+        let draft = EntryDraftInput {
+            editing_uuid: state.detail.as_ref().map(|entry| entry.uuid),
+            group_uuid,
+            title: win.get_editor_title().to_string(),
+            username: win.get_editor_user().to_string(),
+            password: SecretString::from(win.get_editor_password().to_string()),
+            url: win.get_editor_url().to_string(),
+            tags: win.get_editor_tags().to_string(),
+            notes: win.get_editor_notes().to_string(),
+            custom_fields,
+        };
+        let command = if draft.editing_uuid.is_some() {
+            AppCommand::SaveEntryAtRevision {
+                draft,
+                revision: state.detail_revision,
+            }
+        } else {
+            AppCommand::SaveEntry(draft)
+        };
+        self.mutate(win, state, command, "detail");
     }
 
     fn move_to(&self, win: &MobileAppWindow, state: &mut State, id: &str) {
@@ -433,7 +437,7 @@ impl MobileUi {
                         && ui.controller.session_epoch() == epoch
                     {
                         if !matches!(action, FileAction::Keyfile)
-                            && started.elapsed() >= ATTACHMENT_PICKER_GRACE
+                            && started.elapsed() >= DOCUMENT_PICKER_GRACE
                         {
                             ui.lock(win, state);
                             return;
@@ -538,6 +542,7 @@ impl MobileUi {
                 win.set_save_retry(false);
                 let after = state.editing.after_save;
                 let selected = page.selected_entry.take();
+                let revision = page.revision;
                 super::apply_workspace(win, state, page, false);
                 if let Some(id) = state.group {
                     if let Some(row) = group(state, id).filter(|row| !row.in_recycle_bin) {
@@ -551,7 +556,7 @@ impl MobileUi {
                 if let Some(entry) =
                     selected.filter(|_| matches!(after, "detail" | "files" | "history"))
                 {
-                    super::show_detail(win, state, entry);
+                    super::show_detail(win, state, entry, revision);
                     show(win, after);
                 } else {
                     super::clear_detail(win, state);

@@ -312,6 +312,16 @@ device qualification.
    production 64 MiB Argon2id unlock without OOM on 3–4 GB RAM Android hardware;
    measured peak RSS & cold startup recorded in `docs/MOBILE_PARITY.md`).
 
+Android now shows device-save and storage-sync status, the last successful sync,
+and actions to retry, repair, or switch the binding. Re-select an existing copy
+of the same vault to renew Android document access or merge before switching.
+A new document or absent WebDAV resource uses conditional first publication.
+The old target remains in place. Removing a registration warns before deleting
+pending private edits. While the app is foregrounded and unlocked, the shared
+scheduler checks after unlock and after saved edits, polls periodically, and
+backs off after failure. Existing entry drafts are checked against their
+source revision before saving.
+
 **Exit Gate:** All offline-restart, conflict-merge, security, accessibility, and
 physical-device checks pass and are documented in `docs/MOBILE_PARITY.md`.
 

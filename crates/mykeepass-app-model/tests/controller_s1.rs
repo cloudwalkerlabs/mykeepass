@@ -308,6 +308,7 @@ async fn real_keepassxc_v3_1_fixture_opens_and_flags_legacy_format()
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn loopback_webdav_open_and_offline_return() -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
     let paths = AppPaths::from_data_dir(dir.path().join("data"));
@@ -357,6 +358,7 @@ async fn loopback_webdav_open_and_offline_return() -> Result<(), Box<dyn std::er
 
     let mut cfg = ControllerConfig::new(paths, secrets);
     cfg.use_fast_test_kdf = true;
+    cfg.auto_sync.enabled = false;
     let (controller, mut rx) = AppController::with_channel(cfg)?;
 
     controller.submit(AppCommand::OpenManagedVault {
@@ -401,6 +403,28 @@ async fn loopback_webdav_open_and_offline_return() -> Result<(), Box<dyn std::er
             assert_eq!(summary.workspace.entries.len(), 1);
         }
         other => return Err(format!("Unexpected offline WebDAV reopen: {other:?}").into()),
+    }
+
+    let op = controller.submit(AppCommand::SyncNow {
+        webdav_secret: SecretString::default(),
+    });
+    loop {
+        if let AppEvent::StorageSynced {
+            op_id,
+            sync_status,
+            result,
+            ..
+        } = recv_timeout(&mut rx).await?
+        {
+            assert_eq!(op_id, op);
+            assert_eq!(
+                sync_status.kind,
+                mykeepass_app_model::SyncStatusKind::Offline
+            );
+            assert!(result.is_err());
+            assert!(controller.active_vault().is_some());
+            break;
+        }
     }
 
     Ok(())

@@ -84,6 +84,8 @@ pub enum SyncStatusKind {
     Pending,
     /// Actively connecting to or reconciling with external storage.
     Syncing,
+    /// The configured storage is currently unreachable.
+    Offline,
     /// The last synchronization attempt failed; local changes stay safely saved.
     Error,
 }
@@ -97,6 +99,7 @@ impl SyncStatusKind {
             Self::Pending => "pending",
             Self::Syncing => "syncing",
             Self::Error => "error",
+            Self::Offline => "offline",
         }
     }
 }
@@ -110,6 +113,8 @@ pub struct SyncStatusInfo {
     pub label: String,
     /// Concise detail explaining what happened or what is currently happening.
     pub detail: String,
+    /// Local display timestamp for the last acknowledged sync, if known.
+    pub last_success: Option<String>,
 }
 
 impl SyncStatusInfo {
@@ -120,6 +125,7 @@ impl SyncStatusInfo {
             kind: SyncStatusKind::Synced,
             label: "Synced".to_owned(),
             detail: detail.into(),
+            last_success: None,
         }
     }
 
@@ -130,6 +136,7 @@ impl SyncStatusInfo {
             kind: SyncStatusKind::Pending,
             label: "Pending sync".to_owned(),
             detail: detail.into(),
+            last_success: None,
         }
     }
 
@@ -140,6 +147,7 @@ impl SyncStatusInfo {
             kind: SyncStatusKind::Syncing,
             label: "Syncing…".to_owned(),
             detail: detail.into(),
+            last_success: None,
         }
     }
 
@@ -150,6 +158,24 @@ impl SyncStatusInfo {
             kind: SyncStatusKind::Error,
             label: "Sync failed".to_owned(),
             detail: detail.into(),
+            last_success: None,
+        }
+    }
+    fn with_last_success(mut self, timestamp: Option<&str>) -> Self {
+        self.last_success = format_last_success(timestamp);
+        self
+    }
+
+    fn for_reconcile_error(error: &mykeepass_sync::SyncError) -> Self {
+        if matches!(error, mykeepass_sync::SyncError::Transport(_)) {
+            Self {
+                kind: SyncStatusKind::Offline,
+                label: "Storage unavailable".to_owned(),
+                detail: error.to_string(),
+                last_success: None,
+            }
+        } else {
+            Self::error(error.to_string())
         }
     }
 }
@@ -290,6 +316,13 @@ pub enum AppCommand {
     EmptyRecycleBin,
     /// Create or update an entry (preserving passkeys/history/unknown XML) and autosave.
     SaveEntry(EntryDraftInput),
+    /// Save a mobile draft only if the revision it was opened from still matches.
+    SaveEntryAtRevision {
+        /// Edited entry fields.
+        draft: EntryDraftInput,
+        /// Revision from the detail projection used to populate the draft.
+        revision: u64,
+    },
     /// Delete or recycle an entry and autosave.
     DeleteEntry {
         /// Entry UUID.
@@ -383,6 +416,15 @@ pub enum AppCommand {
         destination: StorageDestination,
         /// Optional WebDAV password/token.
         webdav_secret: SecretString,
+    },
+    /// Repair or switch a scoped vault's provider after reconciling the destination.
+    UpdateScopedStorage {
+        /// Selected document or WebDAV destination.
+        destination: StorageDestination,
+        /// Optional WebDAV password/token.
+        webdav_secret: SecretString,
+        /// Whether the document picker selected an existing file.
+        existing_document: bool,
     },
     /// Remove a registered vault's private copy from the registry while preserving user storage.
     RemoveRegisteredVault {
@@ -540,6 +582,8 @@ pub enum AppEvent {
         op_id: u64,
         /// Updated storage binding when switching succeeded.
         storage: Option<StorageBinding>,
+        /// Local display timestamp for the successful reconciliation.
+        last_success: Option<String>,
         /// Updated provider label + notice + workspace page, or error.
         result: Result<(String, String, WorkspacePage), String>,
     },
@@ -709,6 +753,7 @@ pub struct AppController {
     document_storage: Option<Arc<dyn DocumentStorageFactory>>,
     file_picker: Option<Arc<dyn FilePickerPort>>,
     auto_sync: AutoSyncConfig,
+    sync_foreground: watch::Sender<bool>,
     use_fast_test_kdf: bool,
     session_epoch: Arc<AtomicU64>,
     next_op_id: Arc<AtomicU64>,
@@ -761,6 +806,7 @@ impl AppController {
             document_storage: config.document_storage,
             file_picker: config.file_picker,
             auto_sync: config.auto_sync,
+            sync_foreground: watch::channel(true).0,
             use_fast_test_kdf: config.use_fast_test_kdf,
             session_epoch: Arc::new(AtomicU64::new(1)),
             next_op_id: Arc::new(AtomicU64::new(1)),
@@ -773,6 +819,11 @@ impl AppController {
             active_session: Arc::new(StdMutex::new(None)),
             sink,
         })
+    }
+
+    /// Enables automatic sync admission while the app has a foreground session.
+    pub fn set_sync_foreground(&self, foreground: bool) {
+        self.sync_foreground.send_replace(foreground);
     }
 
     /// Returns the injected platform file/document picker, if configured.
@@ -990,8 +1041,16 @@ impl AppController {
                     Ok(("Recycle Bin emptied".into(), None))
                 });
             }
-            AppCommand::SaveEntry(draft) => {
+            command @ (AppCommand::SaveEntry(_) | AppCommand::SaveEntryAtRevision { .. }) => {
+                let (draft, revision) = match command {
+                    AppCommand::SaveEntry(draft) => (draft, None),
+                    AppCommand::SaveEntryAtRevision { draft, revision } => (draft, Some(revision)),
+                    _ => return op_id,
+                };
                 self.spawn_mutation(op_id, MutationSelection::Keep, move |vault| {
+                    if revision.is_some() && vault.revision() != revision {
+                        return Err("The vault changed during editing. Reopen the entry to edit the latest version.".into());
+                    }
                     let target_uuid = if let Some(existing_uuid) = draft.editing_uuid {
                         validate_draft(&draft)?;
                         let db = vault.database().map_err(|e| e.to_string())?;
@@ -1148,7 +1207,17 @@ impl AppController {
             AppCommand::ChangeStorageBinding {
                 destination,
                 webdav_secret,
-            } => self.spawn_change_storage(op_id, destination, webdav_secret),
+            } => self.spawn_change_storage(op_id, destination, webdav_secret, None),
+            AppCommand::UpdateScopedStorage {
+                destination,
+                webdav_secret,
+                existing_document,
+            } => self.spawn_change_storage(
+                op_id,
+                destination,
+                webdav_secret,
+                Some(existing_document),
+            ),
             AppCommand::RemoveRegisteredVault {
                 vault_id,
                 force_unsynced,
@@ -1245,6 +1314,7 @@ impl AppController {
         let document_storage = self.document_storage.clone();
         let biometric_secrets = self.biometric_secrets.clone();
         let auto_sync = self.auto_sync;
+        let foreground = self.sync_foreground.subscribe();
         let use_fast_test_kdf = self.use_fast_test_kdf;
         let session_epoch = Arc::clone(&self.session_epoch);
         let unlock_in_flight = Arc::clone(&self.unlock_in_flight);
@@ -1308,6 +1378,7 @@ impl AppController {
                         session_epoch: Arc::clone(&session_epoch),
                         sink: Arc::clone(&sink),
                         config: auto_sync,
+                        foreground,
                     });
                     {
                         let Ok(mut guard) = active_session.lock() else {
@@ -1928,6 +1999,7 @@ impl AppController {
             let _ = execute_reconcile_cycle(ReconcileParams {
                 epoch,
                 op_id,
+                foreground: None,
                 is_background: false,
                 webdav_secret,
                 vault,
@@ -1951,6 +2023,7 @@ impl AppController {
         op_id: u64,
         destination: StorageDestination,
         webdav_secret: SecretString,
+        scoped_existing_document: Option<bool>,
     ) {
         let epoch = self.session_epoch();
         let (vault, cache, last_query, managed_arc, sync_session_arc, sync_lock) = {
@@ -1962,6 +2035,7 @@ impl AppController {
                     epoch,
                     op_id,
                     storage: None,
+                    last_success: None,
                     result: Err("Vault is locked".into()),
                 });
                 return;
@@ -1992,6 +2066,7 @@ impl AppController {
                         epoch,
                         op_id,
                         storage: None,
+                        last_success: None,
                         result: Err(err),
                     });
                     return;
@@ -2014,11 +2089,12 @@ impl AppController {
                         StorageBinding::PlatformDocument { .. }
                     )
             );
-            if !same_provider_kind {
+            if !same_provider_kind && scoped_existing_document.is_none() {
                 sink(AppEvent::StorageChanged {
                     epoch,
                     op_id,
                     storage: None,
+                    last_success: None,
                     result: Err(
                         "Cannot switch storage provider type after vault setup. Create or open a vault with the desired storage provider instead."
                             .into(),
@@ -2033,11 +2109,24 @@ impl AppController {
                 status: SyncStatusInfo::syncing("Updating storage settings & syncing…"),
             });
 
+            let staged_secret = match (&new_binding, &managed_copy.record.storage) {
+                (
+                    StorageBinding::WebDav { credential_key, .. },
+                    previous
+                ) if scoped_existing_document.is_some()
+                    && !webdav_secret.expose_secret().is_empty()
+                    && !matches!(previous, StorageBinding::WebDav { credential_key: old, .. } if old == credential_key) =>
+                {
+                    Some(credential_key.clone())
+                }
+                _ => None,
+            };
+            let prep_secrets = secrets.clone();
             let binding_for_prep = new_binding.clone();
             let prep = tokio::task::spawn_blocking(move || {
                 prepare_storage_provider(
                     &binding_for_prep,
-                    secrets.as_ref(),
+                    prep_secrets.as_ref(),
                     &webdav_secret,
                     document_storage.as_deref(),
                 )
@@ -2054,6 +2143,7 @@ impl AppController {
                             epoch,
                             op_id,
                             storage: None,
+                            last_success: None,
                             result: Err(err),
                         });
                     }
@@ -2061,61 +2151,68 @@ impl AppController {
                 }
             };
 
-            // Reconcile the updated destination BEFORE persisting the updated binding.
+            // Permission and credential repairs keep the registered target's
+            // identity and must not recreate it if it has gone missing.
+            let same_target = managed_copy.record.storage.same_target(&new_binding);
             let mut candidate = managed_copy;
             candidate.record.storage = new_binding.clone();
-            candidate.record.storage_revision = None;
-            candidate.record.acknowledged_digest = None;
-            candidate.record.initial_publication = true;
+            let mut next_sync_session = if same_target {
+                sync_session_arc.lock().map_or_else(|_| mykeepass_sync::SyncSessionState::default(), |state| state.clone())
+            } else {
+                candidate.record.storage_revision = None;
+                candidate.record.acknowledged_digest = None;
+                candidate.record.last_success = None;
+                candidate.record.initial_publication = scoped_existing_document != Some(true);
+                mykeepass_sync::SyncSessionState::default()
+            };
+            let mut options = mykeepass_sync::SyncCycleOptions::default();
+            options.merge_options.require_matching_root_uuid = scoped_existing_document == Some(true);
 
-            let mut next_sync_session = mykeepass_sync::SyncSessionState::default();
             let reconcile_res = candidate
-                .reconcile(
+                .reconcile_record(
                     &vault,
                     provider.as_ref(),
                     &remote_path,
                     &mut next_sync_session,
                     None,
-                    mykeepass_sync::SyncCycleOptions::default(),
+                    options,
                 )
                 .await
-                .map_err(|e| e.to_string());
+                .map_err(|e| e.to_string())
+                .and_then(|(_, record)| record.ok_or_else(|| "The private copy changed during sync. Try again.".to_owned()));
+
+            let updated = match reconcile_res {
+                Ok(record) => record,
+                Err(err) => {
+                    if let Some(key) = staged_secret {
+                        let _ = tokio::task::spawn_blocking(move || secrets.delete_secret(&key)).await;
+                    }
+                    if session_epoch.load(Ordering::Acquire) == epoch {
+                        sink(AppEvent::StorageChanged {
+                            epoch,
+                            op_id,
+                            storage: None,
+                            last_success: None,
+                            result: Err(format!(
+                                "Destination reconciliation failed; previous settings kept: {err}"
+                            )),
+                        });
+                    }
+                    return;
+                }
+            };
 
             if session_epoch.load(Ordering::Acquire) != epoch {
                 return;
             }
-
-            if let Err(err) = reconcile_res {
-                sink(AppEvent::StorageChanged {
-                    epoch,
-                    op_id,
-                    storage: None,
-                    result: Err(format!(
-                        "Destination reconciliation failed; previous settings kept: {err}"
-                    )),
-                });
-                return;
-            }
-
             if let Ok(mut guard) = sync_session_arc.lock() {
                 *guard = next_sync_session;
             }
-
-            // Updated destination reconciled cleanly — refresh active managed record.
-            let store_refresh = candidate.store.clone();
-            let id_refresh = candidate.record.id.clone();
-            let provider_label = provider_label_for(&new_binding);
-            if let Ok(Some(updated)) = tokio::task::spawn_blocking(move || {
-                store_refresh
-                    .list()
-                    .ok()
-                    .and_then(|list| list.into_iter().find(|r| r.id == id_refresh))
-            })
-            .await
-                && let Ok(mut g) = managed_arc.lock()
-            {
-                g.record = updated;
+            let last_success = format_last_success(updated.last_success.as_deref());
+            if let Ok(mut guard) = managed_arc.lock() {
+                guard.record = updated;
             }
+            let provider_label = provider_label_for(&new_binding);
 
             let page_res = VaultWorker::new(vault)
                 .run(move |service| {
@@ -2135,6 +2232,7 @@ impl AppController {
                     epoch,
                     op_id,
                     storage: Some(new_binding),
+                    last_success,
                     result: page_res.map(|p| {
                         (
                             provider_label,
@@ -2160,7 +2258,9 @@ impl AppController {
                     .find(|r| r.id == vault_id)
                     .ok_or_else(|| "Vault not found in registry".to_owned())?;
                 let has_unsynced =
-                    record.initial_publication || store.pending(&record).unwrap_or(false);
+                    record.initial_publication
+                    || (store.working_path(&record.id).is_ok_and(|path| path.is_file())
+                        && store.pending(&record).unwrap_or(true));
                 if has_unsynced && !force_unsynced {
                     return Err(
                         "This vault has unsynced private changes. Confirm forced removal to remove it from this device (your external storage file will not be deleted)."
@@ -2547,8 +2647,11 @@ pub fn load_startup_page(paths: &AppPaths, page: i32) -> Result<StartupSnapshot,
         let offline_copy_present = store.working_path(&record.id).is_ok_and(|p| p.is_file());
         let is_webdav = matches!(record.storage, StorageBinding::WebDav { .. });
         let provider_label = provider_label_for(&record.storage);
-        let has_pending_changes =
-            record.initial_publication || store.pending(&record).unwrap_or(false);
+        let has_pending_changes = record.initial_publication
+            || (store
+                .working_path(&record.id)
+                .is_ok_and(|path| path.is_file())
+                && store.pending(&record).unwrap_or(true));
         vaults.push(RegistryVaultSummary {
             id: record.id,
             name: record.name,
@@ -2917,6 +3020,7 @@ async fn run_open_managed(
 }
 
 struct ReconcileParams {
+    foreground: Option<watch::Receiver<bool>>,
     epoch: u64,
     op_id: u64,
     is_background: bool,
@@ -2936,7 +3040,12 @@ struct ReconcileParams {
 #[allow(clippy::too_many_lines)]
 async fn execute_reconcile_cycle(params: ReconcileParams) -> Result<(), String> {
     let _sync_guard = params.sync_lock.lock().await;
-    if params.session_epoch.load(Ordering::Acquire) != params.epoch {
+    if params.session_epoch.load(Ordering::Acquire) != params.epoch
+        || params
+            .foreground
+            .as_ref()
+            .is_some_and(|foreground| !*foreground.borrow())
+    {
         return Ok(());
     }
 
@@ -2998,6 +3107,7 @@ async fn execute_reconcile_cycle(params: ReconcileParams) -> Result<(), String> 
         |_| mykeepass_sync::SyncSessionState::default(),
         |g| g.clone(),
     );
+    let initial_revision = params.vault.lock().await.revision();
     let reconcile_res = managed_copy
         .reconcile(
             &params.vault,
@@ -3007,8 +3117,7 @@ async fn execute_reconcile_cycle(params: ReconcileParams) -> Result<(), String> 
             None,
             mykeepass_sync::SyncCycleOptions::default(),
         )
-        .await
-        .map_err(|e| e.to_string());
+        .await;
 
     if let Ok(mut g) = params.sync_session.lock() {
         *g = sync_session.clone();
@@ -3020,13 +3129,19 @@ async fn execute_reconcile_cycle(params: ReconcileParams) -> Result<(), String> 
 
     let outcome = match reconcile_res {
         Ok(outcome) => outcome,
-        Err(err) => {
+        Err(error) => {
+            let err = error.to_string();
+            // The merge engine can commit the private copy before a failed upload.
+            let workspace_changed = params.vault.lock().await.revision() != initial_revision;
+            if params.session_epoch.load(Ordering::Acquire) != params.epoch {
+                return Ok(());
+            }
             (params.sink)(AppEvent::StorageSynced {
                 epoch: params.epoch,
                 op_id: params.op_id,
                 is_background: params.is_background,
-                workspace_changed: false,
-                sync_status: SyncStatusInfo::error(err.clone()),
+                workspace_changed,
+                sync_status: SyncStatusInfo::for_reconcile_error(&error),
                 result: Err(err.clone()),
             });
             return Err(err);
@@ -3113,6 +3228,7 @@ struct BackgroundSyncContext {
     session_epoch: Arc<AtomicU64>,
     sink: EventCallback,
     config: AutoSyncConfig,
+    foreground: watch::Receiver<bool>,
 }
 
 type LocalFileFingerprint = (Option<SystemTime>, u64);
@@ -3155,6 +3271,14 @@ async fn run_background_sync_loop(mut ctx: BackgroundSyncContext) {
             break;
         }
 
+        if !*ctx.foreground.borrow_and_update() {
+            tokio::select! {
+                _ = ctx.shutdown_rx.changed() => {},
+                _ = ctx.foreground.changed() => {},
+            }
+            continue;
+        }
+
         let sync_deadline = match debounce_deadline {
             Some(d) => d.min(poll_deadline),
             None => poll_deadline,
@@ -3179,6 +3303,7 @@ async fn run_background_sync_loop(mut ctx: BackgroundSyncContext) {
                     break;
                 }
             }
+            _ = ctx.foreground.changed() => {}
             () = ctx.local_change_notify.notified() => {
                 debounce_deadline = Some(tokio::time::Instant::now() + ctx.config.debounce_duration);
                 consecutive_failures = 0;
@@ -3211,6 +3336,7 @@ async fn run_background_sync_loop(mut ctx: BackgroundSyncContext) {
         let res = execute_reconcile_cycle(ReconcileParams {
             epoch: ctx.epoch,
             op_id: 0,
+            foreground: Some(ctx.foreground.clone()),
             is_background: true,
             webdav_secret: SecretString::from(String::new()),
             vault: Arc::clone(&ctx.vault),
@@ -3239,6 +3365,19 @@ async fn run_background_sync_loop(mut ctx: BackgroundSyncContext) {
     }
 }
 
+fn format_last_success(timestamp: Option<&str>) -> Option<String> {
+    timestamp.map(|value| {
+        chrono::DateTime::parse_from_rfc3339(value).map_or_else(
+            |_| value.to_owned(),
+            |dt| {
+                dt.with_timezone(&chrono::Local)
+                    .format("%Y-%m-%d %H:%M")
+                    .to_string()
+            },
+        )
+    })
+}
+
 fn format_sync_time(rfc3339: &str) -> String {
     chrono::DateTime::parse_from_rfc3339(rfc3339).map_or_else(
         |_| rfc3339.to_owned(),
@@ -3247,16 +3386,17 @@ fn format_sync_time(rfc3339: &str) -> String {
 }
 
 fn sync_status_for_managed(managed: &ManagedSync) -> SyncStatusInfo {
-    if managed.record.initial_publication {
-        return SyncStatusInfo::pending("Initial vault not yet published to storage");
-    }
-    if managed.store.pending(&managed.record).unwrap_or(false) {
-        return SyncStatusInfo::pending("Local changes waiting to sync");
-    }
-    if let Some(last) = managed.record.last_success.as_deref() {
-        return SyncStatusInfo::synced(format!("Up to date · {}", format_sync_time(last)));
-    }
-    SyncStatusInfo::synced("Auto-sync ready")
+    let last_success = managed.record.last_success.as_deref();
+    let status = if managed.record.initial_publication {
+        SyncStatusInfo::pending("Initial vault not yet published to storage")
+    } else if managed.store.pending(&managed.record).unwrap_or(true) {
+        SyncStatusInfo::pending("Local changes waiting to sync")
+    } else if let Some(last) = last_success {
+        SyncStatusInfo::synced(format!("Up to date · {}", format_sync_time(last)))
+    } else {
+        SyncStatusInfo::synced("Auto-sync ready")
+    };
+    status.with_last_success(last_success)
 }
 
 fn sync_status_for_outcome(
@@ -3265,7 +3405,8 @@ fn sync_status_for_outcome(
     last_success: Option<&str>,
 ) -> (SyncStatusInfo, String) {
     if pending_upload {
-        let status = SyncStatusInfo::pending("New local edits waiting to sync");
+        let status = SyncStatusInfo::pending("New local edits waiting to sync")
+            .with_last_success(last_success);
         return (
             status,
             "Sync finished; newer local edits pending".to_owned(),
@@ -3284,5 +3425,8 @@ fn sync_status_for_outcome(
         None => action_text.to_owned(),
     };
     let notice = format!("Sync complete · {action_text}");
-    (SyncStatusInfo::synced(detail), notice)
+    (
+        SyncStatusInfo::synced(detail).with_last_success(last_success),
+        notice,
+    )
 }
