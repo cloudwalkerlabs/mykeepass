@@ -265,13 +265,17 @@ pub(crate) fn resolve_storage_provider(
             restore_webdav_config(binding, &mut config)?;
             let auth = resolve_webdav_auth(&config, input, secrets)?;
             let client = build_webdav_client(&config, auth.clone())?;
-            Ok(PreparedStorage {
-                provider: client,
-                resource: config.webdav.remote_path,
-                webdav_credentials: Some(WebDavCredentials {
+            let webdav_credentials = match auth {
+                WebDavAuth::None => None,
+                auth => Some(WebDavCredentials {
                     key: config.webdav.credential_key,
                     auth,
                 }),
+            };
+            Ok(PreparedStorage {
+                provider: client,
+                resource: config.webdav.remote_path,
+                webdav_credentials,
             })
         }
         StorageBinding::PlatformDocument {

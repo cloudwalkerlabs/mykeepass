@@ -5,7 +5,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use mykeepass_app_config::{AppConfig, AppPaths, ThemePreference, WebDavSyncSettings};
+use mykeepass_app_config::{
+    AppConfig, AppPaths, ThemePreference, WebDavAuthKind, WebDavSyncSettings,
+};
 use mykeepass_app_model::{
     AppCommand, AppController, AppEvent, AutoSyncConfig, ClipboardPort, ControllerConfig,
     EntryDraftInput, ManagedVaultTarget, MemoryClipboardPort, PickedBytes, StorageDestination,
@@ -133,6 +135,27 @@ async fn recv_timeout(rx: &mut UnboundedReceiver<AppEvent>) -> Result<AppEvent, 
         .await
         .map_err(|_| "Timed out waiting for AppEvent".to_owned())?
         .ok_or_else(|| "AppEvent channel closed".to_owned())
+}
+
+#[test]
+fn anonymous_webdav_leaves_the_secret_store_untouched() -> Result<(), Box<dyn std::error::Error>> {
+    let settings = WebDavSyncSettings {
+        base_url: "https://vault.example.invalid/".into(),
+        auth_kind: WebDavAuthKind::None,
+        ..WebDavSyncSettings::default()
+    };
+    let credential_key = settings.credential_key.clone();
+    let binding = mykeepass_app_model::build_storage_binding(StorageDestination::WebDav(settings))?;
+    let secrets = MemorySecretStore::default();
+    let (_, resource) = mykeepass_app_model::provider::prepare_storage_provider(
+        &binding,
+        &secrets,
+        &SecretString::default(),
+        None,
+    )?;
+    assert_eq!(resource, "vault.kdbx");
+    assert!(!secrets.contains_secret(&credential_key)?);
+    Ok(())
 }
 
 #[tokio::test]
