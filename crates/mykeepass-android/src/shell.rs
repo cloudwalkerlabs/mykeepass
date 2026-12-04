@@ -19,6 +19,8 @@ use secrecy::{ExposeSecret, SecretString};
 use slint::{ComponentHandle, ModelRc, SharedString, Timer, VecModel};
 use uuid::Uuid;
 
+pub(crate) const ATTACHMENT_PICKER_GRACE: Duration = Duration::from_secs(120);
+
 type OpenUrl = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 
 /// Resolves app paths beneath the platform's private data directory.

@@ -3,7 +3,6 @@
 use std::cell::{Cell, OnceCell};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
 
 use jni::JavaVM;
 use jni::objects::JObject;
@@ -14,7 +13,7 @@ use slint::android::android_activity::{MainEvent, PollEvent};
 use slint::{ComponentHandle, Timer};
 
 use crate::android_services::AndroidServices;
-use crate::shell::{mobile_app_paths, wire_mobile_window};
+use crate::shell::{ATTACHMENT_PICKER_GRACE, mobile_app_paths, wire_mobile_window};
 
 /// Android `NativeActivity` entry point invoked by `android-activity`.
 #[allow(unsafe_code)]
@@ -121,7 +120,7 @@ impl Lifecycle {
             let controller = self.controller.clone();
             self.picker_timeout.start(
                 slint::TimerMode::SingleShot,
-                Duration::from_secs(120),
+                ATTACHMENT_PICKER_GRACE,
                 move || {
                     if let Some(window) = window.upgrade() {
                         window.invoke_backgrounded();

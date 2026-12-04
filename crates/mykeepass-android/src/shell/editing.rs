@@ -1,4 +1,7 @@
-use super::{MobileUi, State, count_usize, is_workspace, model, show_pending_publication};
+use super::{
+    ATTACHMENT_PICKER_GRACE, MobileUi, State, count_usize, is_workspace, model,
+    show_pending_publication,
+};
 use mykeepass_app_model::{
     AppCommand, AppEvent, CustomFieldInput, EntryDraftInput, GroupNodeView, PickedBytes,
 };
@@ -8,6 +11,7 @@ use secrecy::{ExposeSecret, SecretString};
 use slint::{Model, ModelRc, ModelTracker, SharedString, VecModel};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Instant;
 use uuid::Uuid;
 
 #[derive(Default)]
@@ -409,6 +413,7 @@ impl MobileUi {
         let generation = state.editing.picker_generation;
         let form = state.form_generation;
         let epoch = self.controller.session_epoch();
+        let started = Instant::now();
         runtime.spawn_blocking(move || {
             let result = match &action {
                 FileAction::Keyfile => picker
@@ -427,6 +432,12 @@ impl MobileUi {
                         && state.form_generation == form
                         && ui.controller.session_epoch() == epoch
                     {
+                        if !matches!(action, FileAction::Keyfile)
+                            && started.elapsed() >= ATTACHMENT_PICKER_GRACE
+                        {
+                            ui.lock(win, state);
+                            return;
+                        }
                         win.set_picker_busy(false);
                         ui.file_picked(win, state, action, result);
                     }

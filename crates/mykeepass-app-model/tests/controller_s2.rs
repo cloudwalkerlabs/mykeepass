@@ -72,6 +72,7 @@ async fn groups_entries_attachments_history_and_reopen_roundtrip()
 
     let mut cfg = ControllerConfig::new(paths, secrets);
     cfg.use_fast_test_kdf = true;
+    cfg.auto_sync.enabled = false;
     let (controller, mut rx) = AppController::with_channel(cfg)?;
 
     controller.submit(AppCommand::CreateManagedVault {
@@ -341,6 +342,7 @@ async fn generators_keyfile_creation_and_kdbx_v3_upgrade() -> Result<(), Box<dyn
 
     let mut cfg = ControllerConfig::new(paths, secrets);
     cfg.use_fast_test_kdf = true;
+    cfg.auto_sync.enabled = false;
     let (controller, mut rx) = AppController::with_channel(cfg)?;
 
     // 1. Password generator
@@ -553,6 +555,7 @@ async fn scoped_edits_preserve_keepassxc_data_after_publish_and_reopen()
     let mut config = ControllerConfig::new(paths, Arc::new(MemorySecretStore::default()));
     config.file_picker = Some(Arc::new(TestOutput(dir.path().to_owned())));
     config.use_fast_test_kdf = true;
+    config.auto_sync.enabled = false;
     let (controller, mut events) = AppController::with_channel(config)?;
     controller.submit(AppCommand::OpenManagedVault {
         destination: StorageDestination::LocalFile(external.clone()),
@@ -641,6 +644,22 @@ async fn scoped_edits_preserve_keepassxc_data_after_publish_and_reopen()
         mykeepass_kdbx::KeyFileFormat::XmlV2
     );
 
+    let original = before
+        .find_entry(entry_uuid)
+        .ok_or("Missing original entry")?;
+    let active = controller.active_vault().ok_or("Missing active vault")?;
+    let working_path = active
+        .lock()
+        .await
+        .path()
+        .ok_or("Missing private copy path")?
+        .to_owned();
+    let saved_copy = Database::open_file(&working_path, &key)?;
+    let saved_entry = saved_copy
+        .find_entry(entry_uuid)
+        .ok_or("Missing entry in saved private copy")?;
+    assert!(saved_entry.history.starts_with(&original.history));
+
     let sync = controller.submit(AppCommand::SyncNow {
         webdav_secret: SecretString::default(),
     });
@@ -670,9 +689,6 @@ async fn scoped_edits_preserve_keepassxc_data_after_publish_and_reopen()
     ));
 
     let reopened = Database::open_file(&external, &key)?;
-    let original = before
-        .find_entry(entry_uuid)
-        .ok_or("Missing original entry")?;
     let edited = reopened
         .find_entry(entry_uuid)
         .ok_or("Missing edited entry")?;
@@ -689,16 +705,29 @@ async fn scoped_edits_preserve_keepassxc_data_after_publish_and_reopen()
         original.get_field("KPEX_PASSKEY_PRIVATE_KEY_PEM"),
         edited.get_field("KPEX_PASSKEY_PRIVATE_KEY_PEM"),
     );
-    assert!(edited.history.starts_with(&original.history));
-    assert!(edited.binaries.starts_with(&original.binaries));
+    // Publication sorts history and may remap binary pool indices.
+    for snapshot in &original.history {
+        assert!(edited.history.iter().any(|candidate| {
+            snapshot.times.last_modification_time == candidate.times.last_modification_time
+                && snapshot.strings == candidate.strings
+                && snapshot.tags == candidate.tags
+                && snapshot.unknown_elements == candidate.unknown_elements
+                && snapshot.custom_data == candidate.custom_data
+        }));
+    }
     for file in &original.binaries {
         let before_blob = before
             .binaries
             .get(file.ref_id)
             .ok_or("Missing fixture binary")?;
+        let published_ref = edited
+            .binaries
+            .iter()
+            .find(|item| item.key == file.key)
+            .ok_or("Lost attachment reference")?;
         let after_blob = reopened
             .binaries
-            .get(file.ref_id)
+            .get(published_ref.ref_id)
             .ok_or("Lost fixture binary")?;
         assert_eq!(before_blob.data, after_blob.data);
     }
