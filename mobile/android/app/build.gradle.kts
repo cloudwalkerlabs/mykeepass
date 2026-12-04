@@ -30,7 +30,9 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
-    sourceSets.getByName("main").assets.srcDir(rootProject.layout.buildDirectory.dir("generated/notices"))
+    // cargo-about generates these before Gradle runs.
+    val noticesDir = rootProject.layout.buildDirectory.dir("generated/notices").get().asFile
+    sourceSets.getByName("main").assets.directories.add(noticesDir.absolutePath)
 
     packaging {
         jniLibs {
