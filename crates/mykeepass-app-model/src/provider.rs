@@ -7,9 +7,9 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use mykeepass_app_config::{AppConfig, WebDavAuthKind, WebDavSyncSettings, WebDavUploadMode};
 use mykeepass_core::SecretStore;
 use mykeepass_core::managed::StorageBinding;
-use mykeepass_desktop_config::{AppConfig, WebDavAuthKind, WebDavSyncSettings, WebDavUploadMode};
 use mykeepass_sync::{StorageProvider, local::LocalFileStorage};
 use mykeepass_sync_webdav::{UploadStrategy, WebDavAuth, WebDavClient, WebDavConfig};
 use secrecy::{ExposeSecret, SecretString};
@@ -21,6 +21,35 @@ pub enum StorageDestination {
     LocalFile(PathBuf),
     /// Remote WebDAV server destination.
     WebDav(WebDavSyncSettings),
+    /// Scoped platform document (Android SAF `content://` URI or future iOS security-scoped bookmark).
+    PlatformDocument {
+        /// Opaque platform document identifier.
+        id: String,
+        /// User-facing document filename.
+        display_name: String,
+        /// Non-secret provider label (e.g. `"Device / Cloud File"`).
+        provider_hint: String,
+    },
+}
+
+/// Platform factory that resolves a [`StorageBinding::PlatformDocument`] into a
+/// [`StorageProvider`] and provider resource identifier.
+///
+/// Android shells inject an SAF `ContentResolver` factory; future iOS shells inject
+/// an `NSFileCoordinator` + security-scoped bookmark factory; tests inject fakes.
+pub trait DocumentStorageFactory: Send + Sync {
+    /// Opens a [`StorageProvider`] for the given platform document binding.
+    ///
+    /// Returns `(provider, resource_id)` passed to [`StorageProvider`] operations.
+    ///
+    /// # Errors
+    /// Returns a user-actionable error if permission was revoked or the backend is unavailable.
+    fn open_document(
+        &self,
+        id: &str,
+        display_name: &str,
+        provider_hint: &str,
+    ) -> Result<(Arc<dyn StorageProvider>, String), String>;
 }
 
 /// Converts a [`StorageDestination`] into a persisted [`StorageBinding`].
@@ -54,6 +83,30 @@ pub fn build_storage_binding(destination: StorageDestination) -> Result<StorageB
                 options,
             })
         }
+        StorageDestination::PlatformDocument {
+            id,
+            display_name,
+            provider_hint,
+        } => {
+            if id.trim().is_empty() {
+                return Err("Please select a vault file".into());
+            }
+            let display_name = if display_name.trim().is_empty() {
+                "Vault.kdbx".to_owned()
+            } else {
+                display_name
+            };
+            let provider_hint = if provider_hint.trim().is_empty() {
+                "Device / Cloud File".to_owned()
+            } else {
+                provider_hint
+            };
+            Ok(StorageBinding::PlatformDocument {
+                id,
+                display_name,
+                provider_hint,
+            })
+        }
     }
 }
 
@@ -66,7 +119,9 @@ pub fn restore_webdav_config(
     config: &mut AppConfig,
 ) -> Result<(), String> {
     match binding {
-        StorageBinding::LocalFile(_) => config.webdav.enabled = false,
+        StorageBinding::LocalFile(_) | StorageBinding::PlatformDocument { .. } => {
+            config.webdav.enabled = false;
+        }
         StorageBinding::WebDav {
             base_url,
             resource,
@@ -159,11 +214,13 @@ pub fn build_webdav_client(
 /// Prepares the [`StorageProvider`] and provider resource path for `binding`.
 ///
 /// # Errors
-/// Reports invalid WebDAV config, missing credentials, or secret-store errors.
+/// Reports invalid WebDAV config, missing credentials, missing platform document factory,
+/// or secret-store errors.
 pub fn prepare_storage_provider(
     binding: &StorageBinding,
     secrets: &dyn SecretStore,
     input: &SecretString,
+    document_factory: Option<&dyn DocumentStorageFactory>,
 ) -> Result<(Arc<dyn StorageProvider>, String), String> {
     match binding {
         StorageBinding::LocalFile(path) => Ok((
@@ -178,6 +235,16 @@ pub fn prepare_storage_provider(
             auth.save_to_secret_store(secrets, &config.webdav.credential_key)
                 .map_err(|e| e.to_string())?;
             Ok((client, config.webdav.remote_path))
+        }
+        StorageBinding::PlatformDocument {
+            id,
+            display_name,
+            provider_hint,
+        } => {
+            let factory = document_factory.ok_or_else(|| {
+                "Platform document storage is not available in this shell".to_owned()
+            })?;
+            factory.open_document(id, display_name, provider_hint)
         }
     }
 }

@@ -525,6 +525,11 @@ fn storage_section(app: &MyKeePassApp) -> iced::widget::Column<'_, Message> {
         StorageBinding::WebDav {
             base_url, resource, ..
         } => format!("{base_url} · {resource}"),
+        StorageBinding::PlatformDocument {
+            display_name,
+            provider_hint,
+            ..
+        } => format!("{provider_hint} · {display_name}"),
     };
     let status =
         if app.sync_snapshot.pending_local_changes || app.sync_snapshot.last_error.is_some() {

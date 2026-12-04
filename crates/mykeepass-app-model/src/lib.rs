@@ -21,8 +21,8 @@ pub use projection::{
     GroupNodeView, HistoryItemView, PasskeySummary, ProjectionCache, ProjectionRequest,
     VaultSnapshot, WorkspacePage, build_entry_detail, flatten_groups,
 };
-pub use provider::{StorageDestination, build_storage_binding};
+pub use provider::{DocumentStorageFactory, StorageDestination, build_storage_binding};
 pub use services::{
-    BiometricQuickUnlockStatus, ClipboardPort, ClipboardStatus, ClipboardTracker,
-    MemoryClipboardPort, sha256_text,
+    BiometricQuickUnlockStatus, ClipboardPort, ClipboardStatus, ClipboardTracker, FilePickerPort,
+    MemoryClipboardPort, PickedBytes, PickedDocument, sha256_text,
 };

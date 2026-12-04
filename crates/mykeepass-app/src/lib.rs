@@ -326,6 +326,10 @@ fn apply_storage_to_settings_dialog(dialog: &SettingsDialog, storage: Option<&St
             dialog.set_settings_active_is_webdav(false);
             dialog.set_settings_new_storage_path(path.display().to_string().into());
         }
+        Some(StorageBinding::PlatformDocument { display_name, .. }) => {
+            dialog.set_settings_active_is_webdav(false);
+            dialog.set_settings_new_storage_path(display_name.as_str().into());
+        }
         None => {
             dialog.set_settings_active_is_webdav(false);
         }
@@ -622,7 +626,7 @@ pub fn load_startup(data_dir: PathBuf) -> Result<StartupSnapshot, String> {
 /// # Errors
 /// Reports invalid state, negative pages, and registries too large to address.
 pub fn load_startup_page(data_dir: PathBuf, page: i32) -> Result<StartupSnapshot, String> {
-    let paths = AppPaths::resolve(Some(data_dir));
+    let paths = AppPaths::from_data_dir(data_dir);
     mykeepass_app_model::load_startup_page(&paths, page)
 }
 
@@ -2034,7 +2038,7 @@ mod tests {
     fn registry_projection_needs_neither_provider_nor_private_copy()
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
-        let paths = AppPaths::resolve(Some(dir.path().to_owned()));
+        let paths = AppPaths::from_data_dir(dir.path().to_owned());
         let store = ManagedVaultStore::open(paths.managed_dir)?;
         let record = store.allocate(
             "Disposable vault".into(),
@@ -2056,7 +2060,7 @@ mod tests {
     fn registry_pages_are_bounded_and_clamp_after_removal() -> Result<(), Box<dyn std::error::Error>>
     {
         let dir = tempfile::tempdir()?;
-        let paths = AppPaths::resolve(Some(dir.path().to_owned()));
+        let paths = AppPaths::from_data_dir(dir.path().to_owned());
         let store = ManagedVaultStore::open(paths.managed_dir)?;
         let mut ids = Vec::new();
         for index in 0..=REGISTRY_PAGE_SIZE {
