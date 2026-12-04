@@ -1263,7 +1263,9 @@ component MoreActionRow inherits Rectangle {
 component MoreButton inherits Button {
     callback open(length, length);
 
-    text: @tr("More");
+    icon: @image-url("icons/ellipsis.svg");
+    icon-size: 16px;
+    colorize-icon: true;
     accessible-label: @tr("More actions");
     clicked => {
         root.open(root.absolute-position.x + root.width, root.absolute-position.y + root.height);
@@ -1910,6 +1912,7 @@ export component AppWindow inherits Window {
                 VerticalLayout {
                     padding: 24px;
                     spacing: 14px;
+                    alignment: start;
 
                     HorizontalLayout {
                         spacing: 10px;

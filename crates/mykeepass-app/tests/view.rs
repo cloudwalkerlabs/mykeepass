@@ -251,6 +251,26 @@ fn software_layouts_about_and_s1_workspace() -> Result<(), Box<dyn std::error::E
     assert_ne!(welcome.as_bytes(), onboarding.as_bytes());
     capture("s1-onboarding-create", &onboarding)?;
 
+    let shorter_onboarding = render(&window, 1160, 620);
+    let form_region = 500 * onboarding.width() as usize;
+    assert!(
+        onboarding.as_slice()[..form_region] == shorter_onboarding.as_slice()[..form_region],
+        "The local form controls must stay in place when the window height changes"
+    );
+
+    ui.set_onboarding_webdav(true);
+    let webdav_top = render(&window, 1160, 520);
+    ui.window().dispatch_event(WindowEvent::PointerScrolled {
+        position: slint::LogicalPosition::new(500.0, 340.0),
+        delta_x: 0.0,
+        delta_y: -500.0,
+    });
+    let webdav_scrolled = render(&window, 1160, 520);
+    assert!(
+        webdav_top.as_bytes() != webdav_scrolled.as_bytes(),
+        "The WebDAV form must scroll when it exceeds the window height"
+    );
+
     // 3. S1 Returning vault Unlock screen
     ui.set_screen("unlock".into());
     ui.set_selected_vault_name("Personal · disposable fixture".into());
