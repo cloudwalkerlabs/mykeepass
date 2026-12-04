@@ -292,8 +292,12 @@ impl MobileUi {
             "entries" => self.lock(win, state),
             "unlock" | "onboarding" if win.get_busy() => self.lock(win, state),
             "unlock" | "onboarding" => {
+                let refresh = win.get_screen() == "unlock";
                 reset_form(win, state);
                 win.set_screen("chooser".into());
+                if refresh {
+                    self.load_registry(win, state, win.get_registry_page());
+                }
             }
             _ => {}
         }
@@ -470,7 +474,7 @@ impl MobileUi {
         win.set_status_text(SharedString::default());
         Timer::single_shot(Duration::from_millis(120), move || {
             ui.update(|ui, win, state| {
-                if generation == state.search_generation && win.get_screen() == "entries" {
+                if generation == state.search_generation && is_workspace(win) {
                     ui.query(win, state, 0, None);
                 }
             });
@@ -530,6 +534,9 @@ impl MobileUi {
             let ui = self.clone();
             let epoch = self.controller.session_epoch();
             runtime.spawn_blocking(move || {
+                if ui.controller.session_epoch() != epoch {
+                    return;
+                }
                 if let Err(error) = (ui.open_url)(url.as_str()) {
                     let _ = slint::invoke_from_event_loop(move || {
                         ui.update(|ui, win, _| {
