@@ -1,6 +1,6 @@
 import { AboutSlint, Button, CheckBox, LineEdit, ListView, Palette, ScrollView, Spinner, StandardButton } from "std-widgets.slint";
 
-import { VaultRow, GroupRow, EntryRow, CustomFieldRow, AttachmentRow, EntryListRow, MasterPasswordFields, EntryPasswordActions, EntryDetailField, EntrySearch, PasskeyDetails, VaultListRow, Brand } from "../../mykeepass-slint-shared/ui/vault.slint";
+import { VaultRow, GroupRow, EntryRow, CustomFieldRow, AttachmentRow, EntryListRow, MasterPasswordFields, EntryPasswordActions, EntryDetailField, EntrySearch, PasskeyDetails, VaultListRow, WebDavFields, Brand } from "../../mykeepass-slint-shared/ui/vault.slint";
 export { VaultRow, GroupRow, EntryRow, CustomFieldRow, AttachmentRow }
 
 export struct HistoryRow {
@@ -1856,34 +1856,12 @@ export component AppWindow inherits Window {
 
                     if root.onboarding-webdav: VerticalLayout {
                         spacing: 10px;
-                        Text { text: @tr("WebDAV Base URL"); color: root.ink; font-weight: 600; }
-                        LineEdit {
-                            text <=> root.form-webdav-url;
-                            placeholder-text: "https://cloud.example/remote.php/dav/files/user";
-                            enabled: !root.busy;
-                        }
-                        Text { text: @tr("Remote Vault Path"); color: root.ink; font-weight: 600; }
-                        LineEdit {
-                            text <=> root.form-webdav-path;
-                            placeholder-text: "Passwords/vault.kdbx";
-                            enabled: !root.busy;
-                        }
-                        HorizontalLayout {
-                            spacing: 12px;
-                            VerticalLayout {
-                                horizontal-stretch: 1; spacing: 6px;
-                                Text { text: @tr("WebDAV Username (optional)"); color: root.ink; font-weight: 600; }
-                                LineEdit { text <=> root.form-webdav-user; enabled: !root.busy; }
-                            }
-                            VerticalLayout {
-                                horizontal-stretch: 1; spacing: 6px;
-                                Text { text: @tr("WebDAV Password / Token"); color: root.ink; font-weight: 600; }
-                                LineEdit {
-                                    text <=> root.form-webdav-secret;
-                                    input-type: password;
-                                    enabled: !root.busy;
-                                }
-                            }
+                        WebDavFields {
+                            dark: root.dark; busy: root.busy;
+                            server <=> root.form-webdav-url;
+                            path <=> root.form-webdav-path;
+                            username <=> root.form-webdav-user;
+                            secret <=> root.form-webdav-secret;
                         }
                         Text { text: @tr("Custom root CA (optional PEM file)"); color: root.ink; }
                         LineEdit { text <=> root.form-webdav-ca-path; enabled: !root.busy; }

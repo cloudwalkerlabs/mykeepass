@@ -9,6 +9,7 @@ use mykeepass_app_config::{AppConfig, AppPaths, ThemePreference, WebDavSyncSetti
 use mykeepass_app_model::{
     AppCommand, AppController, AppEvent, AutoSyncConfig, ClipboardPort, ControllerConfig,
     EntryDraftInput, ManagedVaultTarget, MemoryClipboardPort, PickedBytes, StorageDestination,
+    SyncStatusKind,
 };
 use mykeepass_core::{BiometricGate, PlatformError, SecretStore};
 use secrecy::SecretString;
@@ -560,12 +561,12 @@ async fn scoped_keyfile_unlocks_keepassxc_fixture_and_blocks_biometric_enrollmen
             destination: StorageDestination::LocalFile(vault),
         },
         password: SecretString::from("keyfile-pass-42"),
-        keyfile: Some(PickedBytes {
+        keyfile: Some(Arc::new(PickedBytes {
             display_name: "fixture.keyx".into(),
             bytes: Zeroizing::new(
                 include_bytes!("../../../tests/fixtures/keepassxc-v41.keyx").to_vec(),
             ),
-        }),
+        })),
         webdav_secret: SecretString::default(),
     });
     let AppEvent::VaultOpened {
@@ -575,6 +576,7 @@ async fn scoped_keyfile_unlocks_keepassxc_fixture_and_blocks_biometric_enrollmen
         return Err("Expected KeePassXC fixture to unlock with a scoped keyfile".into());
     };
 
+    assert_eq!(opened.sync_status.kind, SyncStatusKind::Synced);
     controller.submit(AppCommand::EnrollVerifiedBiometric);
     assert!(matches!(
         recv_timeout(&mut rx).await?,

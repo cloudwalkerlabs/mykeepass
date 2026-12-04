@@ -55,6 +55,7 @@ export component MasterPasswordFields inherits VerticalLayout {
     in property <bool> dark;
     in property <bool> busy;
     in property <bool> focus-on-enable;
+    in property <bool> native-reveal;
     in property <length> action-height: 0px;
     in-out property <string> password;
     in-out property <bool> show-password;
@@ -72,7 +73,7 @@ export component MasterPasswordFields inherits VerticalLayout {
             horizontal-stretch: 1;
             min-height: root.action-height;
             text <=> root.password;
-            input-type: root.show-password ? InputType.text : InputType.password;
+            input-type: root.show-password && !root.native-reveal ? InputType.text : InputType.password;
             placeholder-text: @tr("Enter master password");
             accessible-label: @tr("Master password");
             enabled: !root.busy;
@@ -80,7 +81,7 @@ export component MasterPasswordFields inherits VerticalLayout {
             changed enabled => { if (self.enabled && root.focus-on-enable) { self.focus(); } }
             accepted => { root.accepted(); }
         }
-        Button {
+        if !root.native-reveal: Button {
             min-height: root.action-height;
             icon: root.show-password ? @image-url("icons/eye-off.svg") : @image-url("icons/eye.svg");
             icon-size: 15px;
@@ -394,4 +395,64 @@ export component EntrySearch inherits LineEdit {
     changed focus-sequence => { self.focus(); }
     placeholder-text: @tr("Search entries…");
     accessible-label: @tr("Search entries");
+}
+
+export component WebDavFields inherits VerticalLayout {
+    in property <bool> dark;
+    in property <bool> busy;
+    in property <bool> compact;
+    in-out property <string> server;
+    in-out property <string> path;
+    in-out property <string> username;
+    in-out property <string> secret;
+
+    spacing: root.compact ? 6px : 10px;
+    Text { text: @tr("WebDAV server URL"); color: Brand.ink(root.dark); font-weight: 600; }
+    LineEdit {
+        text <=> root.server;
+        placeholder-text: "https://cloud.example/dav/";
+        accessible-label: @tr("WebDAV server URL");
+        min-height: root.compact ? 48px : 0px;
+        enabled: !root.busy;
+    }
+    Text { text: @tr("Remote vault path"); color: Brand.ink(root.dark); font-weight: 600; }
+    LineEdit {
+        text <=> root.path;
+        placeholder-text: "Passwords/vault.kdbx";
+        accessible-label: @tr("Remote vault path");
+        min-height: root.compact ? 48px : 0px;
+        enabled: !root.busy;
+    }
+    if !root.compact: HorizontalLayout {
+        spacing: 12px;
+        VerticalLayout {
+            horizontal-stretch: 1; spacing: 6px;
+            Text { text: @tr("WebDAV Username (optional)"); color: Brand.ink(root.dark); font-weight: 600; }
+            LineEdit { text <=> root.username; enabled: !root.busy; }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1; spacing: 6px;
+            Text { text: @tr("WebDAV Password / Token"); color: Brand.ink(root.dark); font-weight: 600; }
+            LineEdit {
+                text <=> root.secret;
+                input-type: password;
+                enabled: !root.busy;
+            }
+        }
+    }
+    if root.compact: Text { text: @tr("WebDAV username (optional)"); color: Brand.ink(root.dark); font-weight: 600; }
+    if root.compact: LineEdit {
+        min-height: 48px;
+        text <=> root.username;
+        accessible-label: @tr("WebDAV username (optional)");
+        enabled: !root.busy;
+    }
+    if root.compact: Text { text: @tr("WebDAV password or token"); color: Brand.ink(root.dark); font-weight: 600; }
+    if root.compact: LineEdit {
+        min-height: 48px;
+        text <=> root.secret;
+        input-type: InputType.password;
+        accessible-label: @tr("WebDAV password or token");
+        enabled: !root.busy;
+    }
 }

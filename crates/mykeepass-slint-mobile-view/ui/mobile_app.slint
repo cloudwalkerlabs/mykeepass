@@ -1,5 +1,5 @@
 import { Button, LineEdit, ListView, Palette, ScrollView } from "std-widgets.slint";
-import { AttachmentRow, Brand, CustomFieldRow, EntryDetailField, EntryListRow, EntryPasswordActions, EntrySearch, PasskeyDetails, EntryRow, GroupRow, MasterPasswordFields, VaultListRow, VaultRow } from "../../mykeepass-slint-shared/ui/vault.slint";
+import { AttachmentRow, Brand, CustomFieldRow, EntryDetailField, EntryListRow, EntryPasswordActions, EntrySearch, PasskeyDetails, EntryRow, GroupRow, MasterPasswordFields, VaultListRow, VaultRow, WebDavFields } from "../../mykeepass-slint-shared/ui/vault.slint";
 export { AttachmentRow, CustomFieldRow, EntryRow, GroupRow, VaultRow }
 
 component Field inherits LineEdit {
@@ -46,7 +46,7 @@ export component MobileAppWindow inherits Window {
     in property <length> bottom-inset;
     in property <length> keyboard-height;
     in property <string> theme: "system";
-    out property <bool> dark-mode: Palette.color-scheme == ColorScheme.dark;
+    out property <bool> dark-mode: root.theme == "dark" || (root.theme == "system" && Palette.color-scheme == ColorScheme.dark);
     changed theme => { if (root.theme == "dark") { Palette.color-scheme = ColorScheme.dark; } else if (root.theme == "light") { Palette.color-scheme = ColorScheme.light; } }
 
     in property <string> screen: "chooser";
@@ -218,6 +218,7 @@ export component MobileAppWindow inherits Window {
             if root.credentials: ScrollView {
                 vertical-stretch: 1;
                 VerticalLayout {
+                    alignment: start;
                     spacing: 10px;
                     if root.screen == "unlock": VerticalLayout {
                         spacing: 4px;
@@ -234,7 +235,11 @@ export component MobileAppWindow inherits Window {
                             Action { text: "Device / cloud file"; primary: !root.webdav; horizontal-stretch: 1; enabled: !root.busy && !root.picker-busy; clicked => { root.choose-storage(false); } }
                             Action { text: "WebDAV"; primary: root.webdav; horizontal-stretch: 1; enabled: !root.busy && !root.picker-busy; clicked => { root.choose-storage(true); } }
                         }
-                        if root.creating: Field { text <=> root.name-input; placeholder-text: "Vault name"; enabled: !root.busy; }
+                        if root.creating: VerticalLayout {
+                            spacing: 6px;
+                            Text { text: "Vault name"; color: root.ink; font-weight: 600; }
+                            Field { text <=> root.name-input; accessible-label: "Vault name"; enabled: !root.busy; }
+                        }
                         if !root.webdav: VerticalLayout {
                             if root.document-name != "": Text { text: root.document-name; color: root.ink; wrap: char-wrap; }
                             Action {
@@ -243,14 +248,15 @@ export component MobileAppWindow inherits Window {
                                 clicked => { root.pick-document(); }
                             }
                         }
-                        if root.webdav: VerticalLayout {
-                            spacing: 6px;
-                            Field { text <=> root.webdav-url; placeholder-text: "WebDAV server URL"; enabled: !root.busy; }
-                            Field { text <=> root.webdav-path; placeholder-text: "Remote vault path"; enabled: !root.busy; }
-                            Field { text <=> root.webdav-user; placeholder-text: "WebDAV username (optional)"; enabled: !root.busy; }
+                        if root.webdav: WebDavFields {
+                            dark: root.dark-mode; busy: root.busy; compact: true;
+                            server <=> root.webdav-url;
+                            path <=> root.webdav-path;
+                            username <=> root.webdav-user;
+                            secret <=> root.webdav-secret;
                         }
                     }
-                    if root.webdav && (root.screen == "onboarding" || root.recovery): Field {
+                    if root.webdav && root.screen == "unlock" && root.recovery: Field {
                         text <=> root.webdav-secret; input-type: InputType.password;
                         placeholder-text: "WebDAV password or token";
                         enabled: !root.busy;
@@ -264,6 +270,7 @@ export component MobileAppWindow inherits Window {
                                 dark: root.dark-mode;
                                 busy: root.busy || root.picker-busy;
                                 action-height: 48px;
+                                native-reveal: true;
                                 password <=> root.password-input;
                                 show-password <=> root.show-password;
                                 accepted => { root.submit-credentials(); }

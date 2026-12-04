@@ -31,7 +31,7 @@ struct State {
     vaults: Vec<RegistryVaultSummary>,
     chosen: Option<RegistryVaultSummary>,
     document: Option<PickedDocument>,
-    keyfile: Option<PickedBytes>,
+    keyfile: Option<Arc<PickedBytes>>,
     form_generation: u64,
     open_op: u64,
     biometric_op: u64,
@@ -371,7 +371,7 @@ impl MobileUi {
                         }
                         Ok(Some(Picked::Keyfile(keyfile))) => {
                             win.set_keyfile_name(keyfile.display_name.as_str().into());
-                            state.keyfile = Some(keyfile);
+                            state.keyfile = Some(Arc::new(keyfile));
                         }
                         Ok(None) => {}
                         Err(error) => win.set_status_text(error.into()),
@@ -446,10 +446,9 @@ impl MobileUi {
         let command = AppCommand::OpenScopedVault {
             target,
             password,
-            keyfile: state.keyfile.take(),
+            keyfile: state.keyfile.clone(),
             webdav_secret: SecretString::from(win.get_webdav_secret().to_string()),
         };
-        win.set_keyfile_name(SharedString::default());
         self.submit_open(win, state, command);
     }
 

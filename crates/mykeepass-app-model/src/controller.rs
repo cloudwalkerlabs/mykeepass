@@ -227,7 +227,7 @@ pub enum AppCommand {
         /// Master password.
         password: SecretString,
         /// Keyfile selected by a platform picker.
-        keyfile: Option<PickedBytes>,
+        keyfile: Option<Arc<PickedBytes>>,
         /// Optional WebDAV password/token.
         webdav_secret: SecretString,
     },
@@ -2314,7 +2314,7 @@ pub enum ManagedVaultTarget {
 
 enum KeyFileSource {
     Path(PathBuf),
-    Scoped(PickedBytes),
+    Scoped(Arc<PickedBytes>),
 }
 
 struct OpenManagedParams {
@@ -2497,6 +2497,7 @@ async fn run_open_managed(
     let mut prepared = None;
     let mut webdav_credentials = None;
     let mut staged_path: Option<PathBuf> = None;
+    let mut fetched_revision = None;
 
     if !existing_flag || needs_fetch {
         let binding = record.storage.clone();
@@ -2538,11 +2539,14 @@ async fn run_open_managed(
                 .with_file_name(format!("incoming-{}.kdbx", Uuid::new_v4()));
             cleanup.staged_file = Some(staging.clone());
             staged_path = Some(staging.clone());
-            let bytes = downloaded.bytes;
-            tokio::task::spawn_blocking(move || mykeepass_kdbx::atomic_write(&staging, &bytes))
-                .await
-                .map_err(|e| e.to_string())?
-                .map_err(|e| e.to_string())?;
+            let digest = tokio::task::spawn_blocking(move || {
+                mykeepass_kdbx::atomic_write(&staging, &downloaded.bytes)?;
+                Ok::<_, std::io::Error>(ManagedVaultStore::digest(&downloaded.bytes))
+            })
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+            fetched_revision = Some((digest, downloaded.metadata.etag));
         }
         prepared = Some((provider, remote_path));
     }
@@ -2627,7 +2631,10 @@ async fn run_open_managed(
                 return Err("Opening cancelled".into());
             }
 
-            if !existing_flag && !is_create {
+            if let Some((digest, etag)) = fetched_revision {
+                record_copy.acknowledged_digest = Some(digest);
+                record_copy.storage_revision = etag;
+                record_copy.last_success = Some(chrono::Utc::now().to_rfc3339());
                 record_copy.initial_publication = false;
             }
             let mut cache = ProjectionCache::default();
