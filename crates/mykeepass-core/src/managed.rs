@@ -26,6 +26,15 @@ pub enum StorageBinding {
         /// Key used to resolve credentials through `SecretStore`.
         credential_key: String,
     },
+    /// Scoped platform document handle (Android SAF `content://` URI or iOS security-scoped bookmark).
+    PlatformDocument {
+        /// Opaque platform identifier (e.g. persistable SAF URI or bookmark token).
+        id: String,
+        /// User-facing document filename (e.g. `"vault.kdbx"`).
+        display_name: String,
+        /// Non-secret storage provider hint (e.g. `"Device / Cloud File"`).
+        provider_hint: String,
+    },
 }
 
 impl std::fmt::Debug for StorageBinding {
@@ -33,6 +42,9 @@ impl std::fmt::Debug for StorageBinding {
         match self {
             Self::LocalFile(_) => f.debug_tuple("LocalFile").finish_non_exhaustive(),
             Self::WebDav { .. } => f.debug_struct("WebDav").finish_non_exhaustive(),
+            Self::PlatformDocument { .. } => {
+                f.debug_struct("PlatformDocument").finish_non_exhaustive()
+            }
         }
     }
 }

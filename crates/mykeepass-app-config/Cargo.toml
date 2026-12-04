@@ -1,0 +1,20 @@
+[package]
+name = "mykeepass-app-config"
+description = "Platform-agnostic application paths, settings, and idle tracking without OS directory probes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+mykeepass-core.workspace = true
+mykeepass-kdbx.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+rand.workspace = true
+
+[lints]
+workspace = true

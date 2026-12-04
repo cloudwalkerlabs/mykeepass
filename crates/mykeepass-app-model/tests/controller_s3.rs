@@ -5,12 +5,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use mykeepass_app_config::{AppConfig, AppPaths, ThemePreference, WebDavSyncSettings};
 use mykeepass_app_model::{
     AppCommand, AppController, AppEvent, AutoSyncConfig, ClipboardPort, ControllerConfig,
     EntryDraftInput, MemoryClipboardPort, StorageDestination,
 };
 use mykeepass_core::{BiometricGate, PlatformError, SecretStore};
-use mykeepass_desktop_config::{AppConfig, AppPaths, ThemePreference, WebDavSyncSettings};
 use secrecy::SecretString;
 use tokio::sync::mpsc::UnboundedReceiver;
 use zeroize::Zeroizing;
@@ -112,7 +112,7 @@ async fn recv_timeout(rx: &mut UnboundedReceiver<AppEvent>) -> Result<AppEvent, 
 async fn managed_sync_change_storage_and_unsynced_removal_warning()
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
-    let paths = AppPaths::resolve(Some(dir.path().join("data")));
+    let paths = AppPaths::from_data_dir(dir.path().join("data"));
     let vault_a = dir.path().join("storage-a.kdbx");
     let vault_b = dir.path().join("storage-b.kdbx");
     let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::default());
@@ -277,7 +277,7 @@ async fn managed_sync_change_storage_and_unsynced_removal_warning()
 async fn clipboard_ownership_expiry_external_overwrite_and_clear_retry()
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
-    let paths = AppPaths::resolve(Some(dir.path().join("data")));
+    let paths = AppPaths::from_data_dir(dir.path().join("data"));
     let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::default());
 
     // 1. External clipboard content is preserved on clear.
@@ -361,7 +361,7 @@ async fn clipboard_ownership_expiry_external_overwrite_and_clear_retry()
 #[tokio::test]
 async fn lock_revokes_access_and_retries_a_failed_save() -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
-    let paths = AppPaths::resolve(Some(dir.path().join("data")));
+    let paths = AppPaths::from_data_dir(dir.path().join("data"));
     let mut cfg = ControllerConfig::new(paths, Arc::new(MemorySecretStore::default()));
     cfg.use_fast_test_kdf = true;
     cfg.auto_sync.enabled = false;
@@ -421,7 +421,7 @@ async fn lock_revokes_access_and_retries_a_failed_save() -> Result<(), Box<dyn s
 async fn biometrics_enroll_revoke_and_settings_persistence()
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
-    let paths = AppPaths::resolve(Some(dir.path().join("data")));
+    let paths = AppPaths::from_data_dir(dir.path().join("data"));
     let vault_file = dir.path().join("bio.kdbx");
     let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::default());
 
@@ -512,7 +512,7 @@ async fn biometrics_enroll_revoke_and_settings_persistence()
 async fn background_auto_sync_handles_local_edits_and_external_file_changes()
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
-    let paths = AppPaths::resolve(Some(dir.path().join("data")));
+    let paths = AppPaths::from_data_dir(dir.path().join("data"));
     let vault_file = dir.path().join("auto-sync.kdbx");
     let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::default());
 

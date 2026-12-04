@@ -15,7 +15,7 @@ use mykeepass_app::{
 use mykeepass_app_model::{
     AppCommand, AppController, ClipboardPort, ControllerConfig, sha256_text,
 };
-use mykeepass_desktop_config::AppPaths;
+use mykeepass_desktop_config::resolve_desktop_paths;
 use mykeepass_platform_desktop::clipboard::{ArboardClipboard, ClipboardBackend as _};
 use mykeepass_platform_desktop::{
     TRAY_ICON_PNG, TRAY_ICON_TEMPLATE_PNG, TrayAction, TrayController, TrayStatus,
@@ -188,7 +188,7 @@ fn spawn_tray_async(
 fn run_gui(launch: mykeepass_app::cli::LaunchOptions) -> Result<(), Box<dyn std::error::Error>> {
     let ui = native_window()?;
     track_idle_activity(ui.window());
-    let paths = AppPaths::resolve(launch.data_dir);
+    let paths = resolve_desktop_paths(launch.data_dir);
     let paths_for_ui = paths.clone();
     let dialogs = Rc::new(DialogWindows::for_paths(&paths));
     ACTIVE_DIALOGS.with(|slot| {

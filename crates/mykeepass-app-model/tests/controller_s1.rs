@@ -9,13 +9,13 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use mykeepass_app_config::{AppPaths, WebDavAuthKind, WebDavSyncSettings};
 use mykeepass_app_model::{
     AppCommand, AppController, AppEvent, ControllerConfig, ENTRY_PAGE_SIZE, EntryFilter,
     StorageDestination,
 };
 use mykeepass_core::managed::ManagedVaultStore;
 use mykeepass_core::{MasterCredentials, PlatformError, SecretStore, VaultService};
-use mykeepass_desktop_config::{AppPaths, WebDavAuthKind, WebDavSyncSettings};
 use mykeepass_kdbx::{
     DatabaseConfig, Entry, EntryValue, FIELD_PASSWORD, FIELD_TITLE, FIELD_URL, FIELD_USERNAME,
 };
@@ -78,7 +78,7 @@ async fn recv_timeout(rx: &mut UnboundedReceiver<AppEvent>) -> Result<AppEvent, 
 async fn local_create_lock_and_offline_reopen_with_production_kdf()
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
-    let paths = AppPaths::resolve(Some(dir.path().join("data")));
+    let paths = AppPaths::from_data_dir(dir.path().join("data"));
     let user_storage = dir.path().join("user-storage");
     std::fs::create_dir_all(&user_storage)?;
     let vault_file = user_storage.join("personal.kdbx");
@@ -197,7 +197,7 @@ async fn local_create_lock_and_offline_reopen_with_production_kdf()
 async fn keepassxc_fixture_and_plain_passkey_private_key_excluded_from_ui()
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
-    let paths = AppPaths::resolve(Some(dir.path().join("data")));
+    let paths = AppPaths::from_data_dir(dir.path().join("data"));
     let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::default());
 
     // Build a KDBX 4.1 file with a passkey entry whose private key is marked PLAIN
@@ -283,7 +283,7 @@ async fn real_keepassxc_v3_1_fixture_opens_and_flags_legacy_format()
         return Ok(());
     }
     let dir = tempfile::tempdir()?;
-    let paths = AppPaths::resolve(Some(dir.path().join("data")));
+    let paths = AppPaths::from_data_dir(dir.path().join("data"));
     let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::default());
     let (controller, mut rx) = AppController::with_channel(ControllerConfig::new(paths, secrets))?;
 
@@ -310,7 +310,7 @@ async fn real_keepassxc_v3_1_fixture_opens_and_flags_legacy_format()
 #[tokio::test]
 async fn loopback_webdav_open_and_offline_return() -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
-    let paths = AppPaths::resolve(Some(dir.path().join("data")));
+    let paths = AppPaths::from_data_dir(dir.path().join("data"));
     let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::default());
 
     let temp_kdbx = dir.path().join("seed.kdbx");
@@ -409,7 +409,7 @@ async fn loopback_webdav_open_and_offline_return() -> Result<(), Box<dyn std::er
 #[tokio::test]
 async fn lock_during_unlock_revokes_late_delivery() -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
-    let paths = AppPaths::resolve(Some(dir.path().join("data")));
+    let paths = AppPaths::from_data_dir(dir.path().join("data"));
     let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::default());
 
     let vault_path = dir.path().join("slow-prod.kdbx");
@@ -457,7 +457,7 @@ async fn lock_during_unlock_revokes_late_delivery() -> Result<(), Box<dyn std::e
 async fn ten_thousand_entry_search_is_bounded_and_responsive()
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
-    let paths = AppPaths::resolve(Some(dir.path().join("data")));
+    let paths = AppPaths::from_data_dir(dir.path().join("data"));
     let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::default());
 
     let big_path = dir.path().join("ten-k.kdbx");

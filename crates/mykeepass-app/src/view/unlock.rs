@@ -478,9 +478,10 @@ fn chooser(app: &MyKeePassApp) -> Element<'_, Message> {
             content.push(text("Welcome. Create a vault or open one from your storage.").size(15));
     }
     for entry in &app.managed.entries {
-        let kind = match entry.record.storage {
+        let kind = match &entry.record.storage {
             StorageBinding::LocalFile(_) => "Local file",
             StorageBinding::WebDav { .. } => "WebDAV",
+            StorageBinding::PlatformDocument { provider_hint, .. } => provider_hint.as_str(),
         };
         let status = if entry.missing {
             "Offline copy missing · recovery needed"

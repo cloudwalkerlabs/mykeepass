@@ -1,6 +1,6 @@
 [package]
 name = "mykeepass-desktop-config"
-description = "Shared desktop paths and settings without native service linkage"
+description = "Desktop OS directory resolution and re-exports of platform-agnostic app config"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,10 +9,7 @@ publish.workspace = true
 
 [dependencies]
 dirs.workspace = true
-mykeepass-core.workspace = true
-mykeepass-kdbx.workspace = true
-serde.workspace = true
-serde_json.workspace = true
+mykeepass-app-config.workspace = true
 
 [dev-dependencies]
 rand.workspace = true

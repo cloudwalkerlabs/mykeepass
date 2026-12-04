@@ -10,6 +10,78 @@ use std::time::{Duration, Instant};
 
 use secrecy::{ExposeSecret, SecretString};
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
+
+/// Scoped platform document selected or created through [`FilePickerPort`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PickedDocument {
+    /// Opaque platform identifier (e.g. Android SAF `content://` URI or iOS bookmark token).
+    pub id: String,
+    /// User-facing filename (e.g. `"personal.kdbx"`).
+    pub display_name: String,
+    /// Non-secret storage provider hint (e.g. `"Device / Cloud File"`, `"iCloud Drive"`).
+    pub provider_hint: String,
+}
+
+/// Zeroized byte payload imported through [`FilePickerPort`] (keyfiles, attachments, custom CAs).
+pub struct PickedBytes {
+    /// User-facing filename.
+    pub display_name: String,
+    /// File bytes wrapped in [`Zeroizing`] so sensitive payloads are wiped on drop.
+    pub bytes: Zeroizing<Vec<u8>>,
+}
+
+impl std::fmt::Debug for PickedBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PickedBytes")
+            .field("display_name", &self.display_name)
+            .field("len", &self.bytes.len())
+            .finish()
+    }
+}
+
+/// Platform-neutral file/document picker injected by mobile and desktop shells.
+///
+/// Implementations MUST be called on worker threads (never on UI threads) and
+/// return `Ok(None)` when the user cancels the picker.
+pub trait FilePickerPort: Send + Sync {
+    /// Prompts the user to select an existing `.kdbx` vault document.
+    ///
+    /// # Errors
+    /// Returns a human-readable error if the OS picker fails or permission is denied.
+    fn pick_open_vault(&self) -> Result<Option<PickedDocument>, String>;
+
+    /// Prompts the user to choose a destination for a new `.kdbx` vault document.
+    ///
+    /// # Errors
+    /// Returns a human-readable error if the OS picker fails or permission is denied.
+    fn pick_create_vault(&self, suggested_name: &str) -> Result<Option<PickedDocument>, String>;
+
+    /// Prompts the user to select a keyfile and streams its bytes into a zeroized buffer.
+    ///
+    /// # Errors
+    /// Returns a human-readable error if the OS picker or stream read fails.
+    fn pick_keyfile_bytes(&self) -> Result<Option<PickedBytes>, String>;
+
+    /// Prompts the user to select an attachment to import into `<Binaries>`.
+    ///
+    /// # Errors
+    /// Returns a human-readable error if the OS picker or stream read fails.
+    fn pick_import_attachment(&self) -> Result<Option<PickedBytes>, String>;
+
+    /// Prompts the user to export attachment bytes to a user-chosen destination.
+    /// Returns `Ok(true)` if exported or `Ok(false)` if the user cancelled.
+    ///
+    /// # Errors
+    /// Returns a human-readable error if the OS picker or stream write fails.
+    fn pick_export_attachment(&self, suggested_name: &str, bytes: &[u8]) -> Result<bool, String>;
+
+    /// Prompts the user to select a PEM-encoded custom root CA certificate.
+    ///
+    /// # Errors
+    /// Returns a human-readable error if the OS picker or stream read fails.
+    fn pick_custom_ca_pem(&self) -> Result<Option<PickedBytes>, String>;
+}
 
 /// Result of a native clipboard write/read/clear operation.
 pub trait ClipboardPort: Send + Sync {

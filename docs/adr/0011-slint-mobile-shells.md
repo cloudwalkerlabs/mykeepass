@@ -44,12 +44,14 @@ Adopt **Slint** for the main mobile application UI, calling
 adapters and lifecycle hooks. Do not reintroduce a cross-language domain bridge
 or JSON-RPC service.
 
-Add a dedicated generated-only mobile view crate (`mykeepass-slint-mobile-view`)
-with touch-first layouts, safe-area inset properties, and bottom-sheet
-navigation, sharing brand tokens, SVG icons, and non-secret presentation structs
-with desktop where practical. Subject `mykeepass-slint-mobile-view` to the same
-strict generated-only `deny(unsafe_code)` policy and `tools/check_slint_policy.py`
-enforcement as `mykeepass-slint-view`.
+Add a dedicated generated-only mobile shell view crate (`mykeepass-slint-mobile-view`)
+subject to the same strict generated-only `deny(unsafe_code)` policy and
+`tools/check_slint_policy.py` enforcement as `mykeepass-slint-view`. Rather than
+duplicating pages across platforms, extract shared responsive `.slint` modules
+(brand tokens, SVG icons, presentation structs, and core vault/onboarding/editor/generator/settings
+pages) imported by **both** `mykeepass-slint-view` (desktop multi-window `Dialog`s +
+Browser IPC tab) and `mykeepass-slint-mobile-view` (single-window mobile navigation,
+`Window.safe-area-insets`, touch sizing, and platform-picker switches).
 
 ### 2. Android-first delivery via GitHub Releases; iOS-compatible boundaries
 
@@ -88,9 +90,11 @@ enforcement as `mykeepass-slint-view`.
 
 ### 4. Licensing and renderer guardrails
 
-- Qualify Slint's Android renderer (`renderer-software` vs `renderer-femtovg`) in
-  M0 for scrolling responsiveness, IME input, APK size, and dependency graph
-  before committing to a production default. Retain the workspace-wide no-`wgpu`
+- **M0 renderer qualification result:** Slint `1.16.1`'s
+  `backend-android-activity-06` (`i-slint-backend-android-activity`)
+  unconditionally uses `i-slint-renderer-skia` (`skia-safe` + `skia-bindings`,
+  MIT-licensed) on Android, while desktop (`mykeepass-app`) remains strictly on
+  `backend-winit` + `renderer-software`. Retain the workspace-wide no-`wgpu`
   and no-`lru` guardrails.
 - Update `about.toml`, `about.hbs`, and `tools/check_slint_policy.py` for any
   reviewed Slint mobile backend crates under `LicenseRef-Slint-Royalty-free-2.0`,

@@ -1,0 +1,41 @@
+[package]
+name = "mykeepass-android"
+description = "Android native shell (cdylib) connecting Slint mobile views to mykeepass-app-model"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+name = "mykeepass_android"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+mykeepass-app-config.workspace = true
+mykeepass-app-model.workspace = true
+mykeepass-core.workspace = true
+mykeepass-slint-mobile-view.workspace = true
+secrecy.workspace = true
+slint.workspace = true
+tracing.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+slint = { workspace = true, features = ["backend-android-activity-06"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+# ADR 0011: narrow audited OS-glue exception for `#[unsafe(no_mangle)] fn android_main`
+# (and future JNI bridges) confined strictly to allowlisted files checked by
+# tools/check_slint_policy.py. All application wiring stays forbid(unsafe_code).
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+dbg_macro = "deny"

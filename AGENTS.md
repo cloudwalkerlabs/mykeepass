@@ -20,7 +20,10 @@ Engineering invariants, isolation rules, and the PR verification checklist for
 Keep these documents up to date when architecture, milestones, or security
 exceptions change. Do not create untracked scratch plans in the repo root; put
 active engineering docs under `docs/` and record major architectural shifts as
-new ADRs under `docs/adr/`.
+new ADRs under `docs/adr/`. Do not commit PR/verification screenshots to the
+repository — attach them directly to the pull request using `gh pr create --attach`
+or `gh pr edit --attach` instead (only keep README/brand screenshots under
+`docs/screenshots/` when intentionally updating README visuals).
 
 ## Non-negotiable engineering invariants
 

@@ -9,13 +9,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime};
 
+use mykeepass_app_config::{AppConfig, AppPaths, ThemePreference};
 use mykeepass_core::managed::{ManagedVault, ManagedVaultStore, StorageBinding};
 use mykeepass_core::{
     BackupStore, BiometricGate, GeneratedSecret, LocalBackupStore, MasterCredentials,
     PassphraseConfig, PasswordConfig, SecretStore, VaultService, VaultWorker, generate_passphrase,
     generate_password,
 };
-use mykeepass_desktop_config::{AppConfig, AppPaths, ThemePreference};
 use mykeepass_kdbx::{DatabaseConfig, Entry, KeyFile};
 use mykeepass_sync::managed::ManagedSync;
 use secrecy::{ExposeSecret, SecretString};
@@ -25,9 +25,11 @@ use zeroize::Zeroizing;
 
 use crate::editing::{EntryDraftInput, apply_draft_to_entry};
 use crate::projection::{EntryFilter, ProjectionCache, ProjectionRequest, WorkspacePage};
-use crate::provider::{StorageDestination, build_storage_binding, prepare_storage_provider};
+use crate::provider::{
+    DocumentStorageFactory, StorageDestination, build_storage_binding, prepare_storage_provider,
+};
 use crate::services::{
-    BiometricQuickUnlockStatus, ClipboardPort, ClipboardStatus, ClipboardTracker,
+    BiometricQuickUnlockStatus, ClipboardPort, ClipboardStatus, ClipboardTracker, FilePickerPort,
     MemoryClipboardPort,
 };
 
@@ -548,6 +550,10 @@ pub struct ControllerConfig {
     pub clipboard: Option<Arc<dyn ClipboardPort>>,
     /// Optional biometric gate override.
     pub biometrics: Option<Arc<dyn BiometricGate>>,
+    /// Optional platform document storage factory (Android SAF / future iOS bookmarks).
+    pub document_storage: Option<Arc<dyn DocumentStorageFactory>>,
+    /// Optional platform file/document picker port.
+    pub file_picker: Option<Arc<dyn FilePickerPort>>,
     /// Automatic background sync policy while a vault is unlocked.
     pub auto_sync: AutoSyncConfig,
     /// Use fast Argon2id parameters when creating vaults (tests only; defaults to `false`).
@@ -564,6 +570,8 @@ impl ControllerConfig {
             backup_store: None,
             clipboard: None,
             biometrics: None,
+            document_storage: None,
+            file_picker: None,
             auto_sync: AutoSyncConfig::default(),
             use_fast_test_kdf: false,
         }
@@ -625,6 +633,8 @@ pub struct AppController {
     backup_store: Arc<dyn BackupStore>,
     clipboard: Arc<StdMutex<ClipboardTracker>>,
     biometrics: Option<Arc<dyn BiometricGate>>,
+    document_storage: Option<Arc<dyn DocumentStorageFactory>>,
+    file_picker: Option<Arc<dyn FilePickerPort>>,
     auto_sync: AutoSyncConfig,
     use_fast_test_kdf: bool,
     session_epoch: Arc<AtomicU64>,
@@ -674,6 +684,8 @@ impl AppController {
             backup_store,
             clipboard: Arc::new(StdMutex::new(ClipboardTracker::new(clipboard_port))),
             biometrics: config.biometrics,
+            document_storage: config.document_storage,
+            file_picker: config.file_picker,
             auto_sync: config.auto_sync,
             use_fast_test_kdf: config.use_fast_test_kdf,
             session_epoch: Arc::new(AtomicU64::new(1)),
@@ -687,6 +699,12 @@ impl AppController {
             active_session: Arc::new(StdMutex::new(None)),
             sink,
         })
+    }
+
+    /// Returns the injected platform file/document picker, if configured.
+    #[must_use]
+    pub fn file_picker(&self) -> Option<Arc<dyn FilePickerPort>> {
+        self.file_picker.clone()
     }
 
     /// Creates a controller wired to an unbounded [`mpsc::UnboundedReceiver`] for tests.
@@ -1064,6 +1082,7 @@ impl AppController {
         let paths = self.paths.clone();
         let secret_store = Arc::clone(&self.secret_store);
         let backup_store = Arc::clone(&self.backup_store);
+        let document_storage = self.document_storage.clone();
         let auto_sync = self.auto_sync;
         let use_fast_test_kdf = self.use_fast_test_kdf;
         let session_epoch = Arc::clone(&self.session_epoch);
@@ -1081,6 +1100,7 @@ impl AppController {
                 webdav_secret,
                 secret_store: Arc::clone(&secret_store),
                 backup_store,
+                document_storage: document_storage.clone(),
                 use_fast_test_kdf,
                 cancelled: Arc::clone(&cancelled),
                 shared_cancelled: Arc::clone(&shared_cancelled),
@@ -1122,6 +1142,7 @@ impl AppController {
                         local_change_notify: Arc::clone(&session.local_change_notify),
                         shutdown_rx: session.shutdown_tx.subscribe(),
                         secrets: Arc::clone(&secret_store),
+                        document_storage: document_storage.clone(),
                         session_epoch: Arc::clone(&session_epoch),
                         sink: Arc::clone(&sink),
                         config: auto_sync,
@@ -1669,6 +1690,7 @@ impl AppController {
             )
         };
         let secrets = Arc::clone(&self.secret_store);
+        let document_storage = self.document_storage.clone();
         let session_epoch = Arc::clone(&self.session_epoch);
         let sink = Arc::clone(&self.sink);
 
@@ -1685,6 +1707,7 @@ impl AppController {
                 sync_session,
                 sync_lock,
                 secrets,
+                document_storage,
                 session_epoch,
                 sink,
             })
@@ -1723,6 +1746,7 @@ impl AppController {
             )
         };
         let secrets = Arc::clone(&self.secret_store);
+        let document_storage = self.document_storage.clone();
         let session_epoch = Arc::clone(&self.session_epoch);
         let sink = Arc::clone(&self.sink);
 
@@ -1755,6 +1779,10 @@ impl AppController {
                         StorageBinding::WebDav { .. },
                         StorageBinding::WebDav { .. }
                     )
+                    | (
+                        StorageBinding::PlatformDocument { .. },
+                        StorageBinding::PlatformDocument { .. }
+                    )
             );
             if !same_provider_kind {
                 sink(AppEvent::StorageChanged {
@@ -1777,7 +1805,12 @@ impl AppController {
 
             let binding_for_prep = new_binding.clone();
             let prep = tokio::task::spawn_blocking(move || {
-                prepare_storage_provider(&binding_for_prep, secrets.as_ref(), &webdav_secret)
+                prepare_storage_provider(
+                    &binding_for_prep,
+                    secrets.as_ref(),
+                    &webdav_secret,
+                    document_storage.as_deref(),
+                )
             })
             .await
             .map_err(|e| e.to_string())
@@ -2178,6 +2211,7 @@ struct OpenManagedParams {
     webdav_secret: SecretString,
     secret_store: Arc<dyn SecretStore>,
     backup_store: Arc<dyn BackupStore>,
+    document_storage: Option<Arc<dyn DocumentStorageFactory>>,
     use_fast_test_kdf: bool,
     cancelled: Arc<AtomicBool>,
     shared_cancelled: Arc<AtomicBool>,
@@ -2195,6 +2229,13 @@ fn provider_label_for(binding: &StorageBinding) -> String {
     match binding {
         StorageBinding::LocalFile(_) => "Local file".into(),
         StorageBinding::WebDav { .. } => "WebDAV".into(),
+        StorageBinding::PlatformDocument { provider_hint, .. } => {
+            if provider_hint.trim().is_empty() {
+                "Device / Cloud File".into()
+            } else {
+                provider_hint.clone()
+            }
+        }
     }
 }
 
@@ -2301,6 +2342,11 @@ async fn run_open_managed(
                         |s| s.to_string_lossy().into_owned(),
                     )
                 }
+                StorageBinding::PlatformDocument { display_name, .. } => {
+                    PathBuf::from(display_name)
+                        .file_stem()
+                        .map_or_else(|| "Vault".into(), |s| s.to_string_lossy().into_owned())
+                }
             });
             store
                 .allocate(derived_name, binding)
@@ -2334,8 +2380,14 @@ async fn run_open_managed(
         let binding = record.storage.clone();
         let secrets = Arc::clone(&params.secret_store);
         let input = params.webdav_secret.clone();
+        let document_storage = params.document_storage.clone();
         let (provider, remote_path) = tokio::task::spawn_blocking(move || {
-            prepare_storage_provider(&binding, secrets.as_ref(), &input)
+            prepare_storage_provider(
+                &binding,
+                secrets.as_ref(),
+                &input,
+                document_storage.as_deref(),
+            )
         })
         .await
         .map_err(|e| e.to_string())??;
@@ -2453,12 +2505,15 @@ async fn run_open_managed(
 
     cleanup.retain = true;
 
-    // For local-file creation, perform initial publication right away so the
-    // user's chosen `.kdbx` file exists immediately on disk.
+    // For local-file or scoped platform-document creation, perform initial publication
+    // right away so the user's chosen `.kdbx` document is populated immediately.
     let mut final_managed = managed_sync;
     if is_create
         && let Some((provider, remote_path)) = prepared
-        && matches!(record.storage, StorageBinding::LocalFile(_))
+        && matches!(
+            record.storage,
+            StorageBinding::LocalFile(_) | StorageBinding::PlatformDocument { .. }
+        )
     {
         let _ = final_managed
             .reconcile(
@@ -2544,6 +2599,7 @@ struct ReconcileParams {
     sync_session: Arc<StdMutex<mykeepass_sync::SyncSessionState>>,
     sync_lock: Arc<AsyncMutex<()>>,
     secrets: Arc<dyn SecretStore>,
+    document_storage: Option<Arc<dyn DocumentStorageFactory>>,
     session_epoch: Arc<AtomicU64>,
     sink: EventCallback,
 }
@@ -2569,8 +2625,14 @@ async fn execute_reconcile_cycle(params: ReconcileParams) -> Result<(), String> 
     let binding = managed_copy.record.storage.clone();
     let secrets = Arc::clone(&params.secrets);
     let webdav_secret = params.webdav_secret;
+    let document_storage = params.document_storage;
     let prep = tokio::task::spawn_blocking(move || {
-        prepare_storage_provider(&binding, secrets.as_ref(), &webdav_secret)
+        prepare_storage_provider(
+            &binding,
+            secrets.as_ref(),
+            &webdav_secret,
+            document_storage.as_deref(),
+        )
     })
     .await
     .map_err(|e| e.to_string())
@@ -2718,6 +2780,7 @@ struct BackgroundSyncContext {
     local_change_notify: Arc<Notify>,
     shutdown_rx: watch::Receiver<bool>,
     secrets: Arc<dyn SecretStore>,
+    document_storage: Option<Arc<dyn DocumentStorageFactory>>,
     session_epoch: Arc<AtomicU64>,
     sink: EventCallback,
     config: AutoSyncConfig,
@@ -2732,7 +2795,9 @@ async fn probe_local_fingerprint(
         let guard = managed.lock().ok()?;
         match &guard.record.storage {
             StorageBinding::LocalFile(p) => p.clone(),
-            StorageBinding::WebDav { .. } => return None,
+            StorageBinding::WebDav { .. } | StorageBinding::PlatformDocument { .. } => {
+                return None;
+            }
         }
     };
     tokio::task::spawn_blocking(move || {
@@ -2826,6 +2891,7 @@ async fn run_background_sync_loop(mut ctx: BackgroundSyncContext) {
             sync_session: Arc::clone(&ctx.sync_session),
             sync_lock: Arc::clone(&ctx.sync_lock),
             secrets: Arc::clone(&ctx.secrets),
+            document_storage: ctx.document_storage.clone(),
             session_epoch: Arc::clone(&ctx.session_epoch),
             sink: Arc::clone(&ctx.sink),
         })

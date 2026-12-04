@@ -1,0 +1,26 @@
+[package]
+name = "mykeepass-slint-mobile-view"
+description = "Generated-only touch-first Slint mobile view boundary for MyKeePass"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+slint.workspace = true
+
+[build-dependencies]
+slint-build.workspace = true
+
+# ADR 0011: generated vtables contain local unsafe allowances. Handwritten
+# source is fixed and checked by tools/check_slint_policy.py; build.rs forbids unsafe.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+dbg_macro = "deny"

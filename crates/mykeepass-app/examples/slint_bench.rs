@@ -84,7 +84,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let dir = tempfile::tempdir()?;
-    let paths = AppPaths::resolve(Some(dir.path().join("data")));
+    let paths = AppPaths::from_data_dir(dir.path().join("data"));
     let vault_path = dir.path().join("ten-k-prod.kdbx");
 
     // 1. Build a 10,000-entry production-KDF (64 MiB Argon2id) vault.
