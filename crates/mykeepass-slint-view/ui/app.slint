@@ -1,6 +1,6 @@
 import { AboutSlint, Button, CheckBox, LineEdit, ListView, Palette, ScrollView, Spinner, StandardButton } from "std-widgets.slint";
 
-import { VaultRow, GroupRow, EntryRow, CustomFieldRow, AttachmentRow, EntryListRow, MasterPasswordFields, EntryPasswordActions, Brand } from "../../mykeepass-slint-shared/ui/vault.slint";
+import { VaultRow, GroupRow, EntryRow, CustomFieldRow, AttachmentRow, EntryListRow, MasterPasswordFields, EntryPasswordActions, EntryDetailField, EntrySearch, PasskeyDetails, VaultListRow, Brand } from "../../mykeepass-slint-shared/ui/vault.slint";
 export { VaultRow, GroupRow, EntryRow, CustomFieldRow, AttachmentRow }
 
 export struct HistoryRow {
@@ -1727,81 +1727,13 @@ export component AppWindow inherits Window {
                 vertical-stretch: 1;
                 for vault in root.vaults: Rectangle {
                     height: 92px;
-                    background: transparent;
-                    Rectangle {
-                        x: 0px;
+                    VaultListRow {
                         y: 4px;
                         width: parent.width - 6px;
                         height: parent.height - 8px;
-                        background: vault-ta.has-hover ? root.surface-hover : root.surface;
-                        border-color: vault-keys.has-focus ? root.accent : root.line;
-                        border-width: vault-keys.has-focus ? 1.5px : 1px;
-                        border-radius: 10px;
-                        accessible-role: list-item;
-                        accessible-label: vault.name + ", " + (vault.offline-present ? vault.provider : vault.provider + ", recovery needed");
-                        accessible-action-default => {
-                            root.choose-vault(vault.id, vault.name, vault.provider, vault.offline-present);
-                        }
-                        vault-keys := FocusScope {
-                            key-pressed(event) => {
-                                if (event.text == Key.Return || event.text == Key.Space) {
-                                    root.choose-vault(vault.id, vault.name, vault.provider, vault.offline-present);
-                                    return accept;
-                                }
-                                reject
-                            }
-                        }
-                        vault-ta := TouchArea {
-                            mouse-cursor: pointer;
-                            clicked => {
-                                vault-keys.focus();
-                                root.choose-vault(vault.id, vault.name, vault.provider, vault.offline-present);
-                            }
-                        }
-                        HorizontalLayout {
-                            padding-left: 16px;
-                            padding-right: 16px;
-                            spacing: 14px;
-                            VerticalLayout {
-                                alignment: center;
-                                Rectangle {
-                                    width: 42px; height: 42px;
-                                    border-radius: 10px;
-                                    background: root.accent-soft;
-                                    Image {
-                                        source: @image-url("../../mykeepass-slint-shared/ui/icons/database.svg");
-                                        width: 20px; height: 20px;
-                                        x: (parent.width - self.width) / 2;
-                                        y: (parent.height - self.height) / 2;
-                                        colorize: root.dark ? #A9BCE0 : root.accent;
-                                    }
-                                }
-                            }
-                            VerticalLayout {
-                                horizontal-stretch: 1;
-                                spacing: 4px;
-                                alignment: center;
-                                Text { text: vault.name; color: root.ink; font-size: 16px; font-weight: 600; }
-                                Text {
-                                    text: vault.offline-present ? vault.provider : vault.provider + " · recovery needed";
-                                    color: vault.offline-present ? root.muted : root.warn-fg;
-                                    font-size: 13px;
-                                }
-                            }
-                            VerticalLayout {
-                                alignment: center;
-                                Button {
-                                    text: vault.offline-present ? @tr("Unlock") : @tr("Recover");
-                                    icon: vault.offline-present ? @image-url("../../mykeepass-slint-shared/ui/icons/lock.svg") : @image-url("../../mykeepass-slint-shared/ui/icons/sync.svg");
-                                    icon-size: 15px;
-                                    colorize-icon: true;
-                                    primary: vault.offline-present;
-                                    clicked => {
-                                        root.choose-vault(vault.id, vault.name, vault.provider, vault.offline-present);
-                                    }
-                                }
-                            }
-                        }
+                        item: vault;
+                        dark: root.dark;
+                        selected => { root.choose-vault(vault.id, vault.name, vault.provider, vault.offline-present); }
                     }
                 }
             }
@@ -2573,12 +2505,9 @@ export component AppWindow inherits Window {
                         padding: 10px;
                         spacing: 8px;
 
-                        search-input := LineEdit {
-                            property <int> focus-seq: root.search-focus-nonce;
-                            changed focus-seq => { self.focus(); }
+                        search-input := EntrySearch {
+                            focus-sequence: root.search-focus-nonce;
                             text <=> root.search-query;
-                            placeholder-text: "Search entries…";
-                            accessible-label: @tr("Search entries");
                             edited(val) => { root.search-changed(val); }
                         }
 
@@ -2945,32 +2874,15 @@ export component AppWindow inherits Window {
                             Text { text: root.detail-url; color: root.ink; font-size: 13.5px; wrap: char-wrap; }
                         }
 
-                        if root.detail-tags != "": VerticalLayout {
-                            spacing: 6px;
-                            Text { text: @tr("Tags"); color: root.muted; font-size: 12px; font-weight: 600; }
-                            Text { text: root.detail-tags; color: root.ink; font-size: 13.5px; wrap: word-wrap; }
+                        if root.detail-tags != "": EntryDetailField {
+                            dark: root.dark; label: @tr("Tags"); value: root.detail-tags; wrap-words: true;
                         }
 
-                        if root.detail-has-passkey: Rectangle {
-                            background: root.accent-soft; border-color: root.line; border-width: 1px; border-radius: 9px;
-                            VerticalLayout {
-                                padding: 14px; spacing: 6px;
-                                HorizontalLayout {
-                                    spacing: 6px;
-                                    VerticalLayout {
-                                        alignment: center;
-                                        Image {
-                                            source: @image-url("../../mykeepass-slint-shared/ui/icons/shield.svg");
-                                            width: 14px; height: 14px;
-                                            colorize: root.dark ? #A9BCE0 : root.accent;
-                                        }
-                                    }
-                                    Text { text: @tr("WebAuthn Passkey"); color: root.ink; font-weight: 700; font-size: 13px; vertical-alignment: center; }
-                                }
-                                Text { text: "Relying Party: " + root.detail-passkey-rp; color: root.ink; font-size: 12.5px; wrap: word-wrap; }
-                                Text { text: "User: " + root.detail-passkey-user; color: root.muted; font-size: 12px; wrap: word-wrap; }
-                                Text { text: "Credential: " + root.detail-passkey-cred; color: root.muted; font-size: 12px; wrap: char-wrap; }
-                            }
+                        if root.detail-has-passkey: PasskeyDetails {
+                            dark: root.dark;
+                            relying-party: root.detail-passkey-rp;
+                            user: root.detail-passkey-user;
+                            credential: root.detail-passkey-cred;
                         }
 
                         if root.detail-custom-fields.length > 0: VerticalLayout {

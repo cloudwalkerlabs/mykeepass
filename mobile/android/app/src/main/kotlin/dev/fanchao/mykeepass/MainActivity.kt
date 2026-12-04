@@ -2,6 +2,8 @@ package dev.fanchao.mykeepass
 
 import android.app.NativeActivity
 import android.content.Intent
+import android.content.res.Configuration
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.view.WindowInsetsController
@@ -28,6 +30,12 @@ class MainActivity : NativeActivity() {
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         hasClipboardFocus = hasFocus
         super.onWindowFocusChanged(hasFocus)
+    }
+
+    fun openWebLink(value: String) {
+        val uri = Uri.parse(value)
+        require(uri.scheme == "http" || uri.scheme == "https")
+        startActivity(Intent(Intent.ACTION_VIEW, uri).addCategory(Intent.CATEGORY_BROWSABLE))
     }
 
     fun clipboardWrite(bytes: ByteArray) = secretClipboard.write(bytes)
@@ -77,13 +85,20 @@ class MainActivity : NativeActivity() {
             WindowManager.LayoutParams.FLAG_SECURE,
         )
         super.onCreate(savedInstanceState)
+        updateSystemBars(resources.configuration)
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        updateSystemBars(newConfig)
+    }
+
+    private fun updateSystemBars(config: Configuration) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            window.insetsController?.setSystemBarsAppearance(
-                WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
-                    WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS,
-                WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
-                    WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS,
-            )
+            val lightBars = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+            val dark = config.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
+            window.insetsController?.setSystemBarsAppearance(if (dark) 0 else lightBars, lightBars)
         }
     }
 }

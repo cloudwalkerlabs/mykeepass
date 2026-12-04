@@ -56,6 +56,19 @@ impl AndroidServices {
         self.authenticating.load(Ordering::Acquire) != 0
     }
 
+    pub(crate) fn open_url(&self, url: &str) -> Result<(), String> {
+        self.call("No app could open this link", |call| {
+            let link = call.env.new_string(url)?;
+            call.invoke(
+                jni_str!("openWebLink"),
+                jni_sig!((JString) -> void),
+                &[JValue::Object(link.as_ref())],
+            )?;
+            Ok(())
+        })
+        .map_err(|error| error.to_string())
+    }
+
     fn begin_authentication(&self) -> Authentication<'_> {
         self.authenticating.fetch_add(1, Ordering::AcqRel);
         Authentication(&self.authenticating)

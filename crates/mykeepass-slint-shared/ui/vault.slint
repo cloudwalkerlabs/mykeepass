@@ -39,6 +39,7 @@ export struct AttachmentRow {
 }
 
 export global Brand {
+    public pure function warning(dark: bool) -> color { return dark ? #f2c97d : #7a4f01; }
     public pure function ink(dark: bool) -> color { return dark ? #EEEAE3 : #1F2430; }
     public pure function muted(dark: bool) -> color { return dark ? #A3A8B4 : #5D6370; }
     public pure function surface(dark: bool) -> color { return dark ? #1F2430 : #ffffff; }
@@ -246,4 +247,151 @@ export component EntryPasswordActions inherits HorizontalLayout {
         accessible-label: root.revealed ? @tr("Hide password") : @tr("Reveal password");
         clicked => { root.toggle(); }
     }
+}
+
+export component VaultListRow inherits Rectangle {
+    in property <VaultRow> item;
+    in property <bool> dark;
+    in property <bool> compact;
+    callback selected(string);
+
+    background: touch.pressed || touch.has-hover ? Brand.surface-hover(root.dark) : Brand.surface(root.dark);
+    border-radius: 10px;
+    border-width: keys.has-focus ? 1.5px : 1px;
+    border-color: keys.has-focus ? Brand.accent(false) : Brand.line(root.dark);
+    accessible-role: list-item;
+    accessible-label: root.item.name + ", " + root.item.provider + (!root.item.offline-present ? ", recovery needed" : root.item.pending ? ", sync pending" : "");
+    accessible-action-default => { root.selected(root.item.id); }
+    keys := FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == Key.Space) {
+                root.selected(root.item.id);
+                return accept;
+            }
+            reject
+        }
+    }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { keys.focus(); root.selected(root.item.id); }
+    }
+    if root.compact: HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 10px;
+        spacing: 10px;
+        VerticalLayout {
+            alignment: center;
+            Image {
+                source: @image-url("icons/database.svg");
+                width: 22px; height: 22px;
+                colorize: Brand.accent(root.dark);
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            spacing: 3px;
+            horizontal-stretch: 1;
+            Text { text: root.item.name; color: Brand.ink(root.dark); font-weight: 700; overflow: elide; }
+            Text {
+                text: root.item.provider + (!root.item.offline-present ? " · Recovery needed" : root.item.pending ? " · Sync pending" : "");
+                color: Brand.muted(root.dark); font-size: 12px; overflow: elide;
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            Image {
+                source: root.item.offline-present ? @image-url("icons/lock.svg") : @image-url("icons/sync.svg");
+                width: 16px; height: 16px;
+                colorize: Brand.muted(root.dark);
+            }
+        }
+    }
+    if !root.compact: HorizontalLayout {
+            padding-left: 16px;
+            padding-right: 16px;
+            spacing: 14px;
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 42px; height: 42px;
+                    border-radius: 10px;
+                    background: Brand.accent-soft(root.dark);
+                    Image {
+                        source: @image-url("icons/database.svg");
+                        width: 20px; height: 20px;
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        colorize: root.dark ? #A9BCE0 : Brand.accent(root.dark);
+                    }
+                }
+            }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                spacing: 4px;
+                alignment: center;
+                Text { text: root.item.name; color: Brand.ink(root.dark); font-size: 16px; font-weight: 600; }
+                Text {
+                    text: root.item.offline-present ? root.item.provider : root.item.provider + " · recovery needed";
+                    color: root.item.offline-present ? Brand.muted(root.dark) : Brand.warning(root.dark);
+                    font-size: 13px;
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                Button {
+                    text: root.item.offline-present ? @tr("Unlock") : @tr("Recover");
+                    icon: root.item.offline-present ? @image-url("icons/lock.svg") : @image-url("icons/sync.svg");
+                    icon-size: 15px;
+                    colorize-icon: true;
+                    primary: root.item.offline-present;
+                    clicked => {
+                        root.selected(root.item.id);
+                    }
+                }
+            }
+        }
+}
+
+export component EntryDetailField inherits VerticalLayout {
+    in property <bool> dark;
+    in property <string> label;
+    in property <string> value;
+    in property <bool> wrap-words;
+    spacing: 6px;
+    Text { text: root.label; color: Brand.muted(root.dark); font-size: 12px; font-weight: 600; }
+    Text { text: root.value; color: Brand.ink(root.dark); font-size: 13.5px; wrap: root.wrap-words ? word-wrap : char-wrap; }
+}
+
+
+export component PasskeyDetails inherits Rectangle {
+    in property <bool> dark;
+    in property <string> relying-party;
+    in property <string> user;
+    in property <string> credential;
+    background: Brand.accent-soft(root.dark); border-color: Brand.line(root.dark); border-width: 1px; border-radius: 9px;
+    VerticalLayout {
+        padding: 14px; spacing: 6px;
+        HorizontalLayout {
+            spacing: 6px;
+            VerticalLayout {
+                alignment: center;
+                Image {
+                    source: @image-url("icons/shield.svg");
+                    width: 14px; height: 14px;
+                    colorize: Brand.accent(root.dark);
+                }
+            }
+            Text { text: @tr("WebAuthn Passkey"); color: Brand.ink(root.dark); font-weight: 700; font-size: 13px; vertical-alignment: center; }
+        }
+        Text { text: "Relying Party: " + root.relying-party; color: Brand.ink(root.dark); font-size: 12.5px; wrap: word-wrap; }
+        Text { text: "User: " + root.user; color: Brand.muted(root.dark); font-size: 12px; wrap: word-wrap; }
+        Text { text: "Credential: " + root.credential; color: Brand.muted(root.dark); font-size: 12px; wrap: char-wrap; }
+    }
+}
+
+export component EntrySearch inherits LineEdit {
+    in property <int> focus-sequence;
+    changed focus-sequence => { self.focus(); }
+    placeholder-text: @tr("Search entries…");
+    accessible-label: @tr("Search entries");
 }
