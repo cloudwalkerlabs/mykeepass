@@ -6,6 +6,10 @@
 # icon/app_icon.svg is the full drawing; icon/app_icon_small.svg is simplified
 # for 32 px and below.
 #
+# Android's adaptive launcher icon is a set of hand-written vector drawables
+# in mobile/android/app/src/main/res/drawable/ic_launcher_*.xml; update them
+# by hand when the acorn's shapes change.
+#
 # Needs rsvg-convert (librsvg) and ImageMagick 7 (`magick`).
 set -euo pipefail
 cd "$(dirname "$0")"
