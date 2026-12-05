@@ -11,9 +11,8 @@ checklist.
 Follow [SLINT_MIGRATION.md](SLINT_MIGRATION.md) S0–S5 for production dependency
 policy, managed-vault slice, editing/storage/native parity, release qualification
 and default cutover. The MVP replaces Iced on Linux/macOS/Windows with its current
-behavior, including the managed-storage foundation below. Mobile implementation
-is deferred; keep the portable-core/controller boundary reusable. KMP/Compose,
-its native bridge and dedicated internal JSON-RPC service/tooling are retired.
+behavior, including the managed-storage foundation below. KMP/Compose, its
+native bridge and dedicated internal JSON-RPC service/tooling are retired.
 Iced remains the working default until the replacement gates pass.
 
 ## Completed foundation — Managed vault storage and unified sync (Iced)
@@ -121,8 +120,7 @@ The active UI track is [Slint S0–S5](SLINT_MIGRATION.md), not the retired Comp
 M0–M7 plan. Historical product phases 0–3 remain completed. Phase 4 engine/browser
 work may proceed independently; its new approval UI targets Slint. Unimplemented
 Phase 4 features are separate from current-desktop parity. Phase 5 release
-verification must qualify the Slint desktop packages after cutover. Mobile apps
-remain future product scope and do not gate the desktop MVP.
+verification must qualify the Slint desktop packages after cutover.
 
 ---
 
@@ -255,15 +253,6 @@ optional WebDAV settings with the managed-vault/storage workflow.
 
 ## Phase 6+ — Post-v0.1 Expansion
 
-- **Mobile Apps (planned — [ADR 0011](adr/0011-slint-mobile-shells.md), [MOBILE_PLAN.md](MOBILE_PLAN.md)):**
-  Android-first Slint mobile shell distributed via GitHub Releases (signed APK),
-  reusing Portable Core and `mykeepass-app-model` directly in Rust with thin
-  native OS glue for Keystore, `BiometricPrompt`, SAF scoped documents, and
-  clipboard security. Shared abstractions (`mykeepass-app-config`,
-  `StorageBinding::PlatformDocument`, `FilePickerPort`, touch-first
-  `mykeepass-slint-mobile-view`) stay iOS-compatible so an iOS shell can be
-  plugged in later without refactoring. OS Autofill and Passkey extensions are
-  deferred to mobile v2.
 - **Additional Features:** TOTP 2FA codes & browser TOTP autofill, Fluent
   `i18n-embed` localization, standalone `mykeepass-cli`, and additional
   `RemoteStorage` providers (S3, SFTP, OpenDAL cloud backends).

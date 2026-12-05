@@ -25,13 +25,13 @@ export component StorageStatusPanel inherits Rectangle {
             text: root.provider;
             color: Brand.ink(root.dark);
             font-weight: 700;
-            font-size: 16px;
+            font-size: 1rem + 4px;
             wrap: word-wrap;
         }
         if root.local-saved: Text {
             text: @tr("Saved on this device");
             color: Brand.ink(root.dark);
-            font-size: 13px;
+            font-size: 1rem + 1px;
         }
         HorizontalLayout {
             spacing: 8px;
@@ -53,11 +53,11 @@ export component StorageStatusPanel inherits Rectangle {
             }
         }
         if root.detail != "": Text {
-            text: root.detail; color: Brand.muted(root.dark); font-size: 13px; wrap: word-wrap;
+            text: root.detail; color: Brand.muted(root.dark); font-size: 1rem + 1px; wrap: word-wrap;
         }
         if root.last-success != "": Text {
             text: @tr("Last synced {0}", root.last-success);
-            color: Brand.muted(root.dark); font-size: 13px; wrap: word-wrap;
+            color: Brand.muted(root.dark); font-size: 1rem + 1px; wrap: word-wrap;
         }
         VaultButton {
             dark: root.dark;
@@ -88,7 +88,7 @@ export component AboutPanel inherits VerticalLayout {
             alignment: center;
             spacing: 2px;
             Text { text: "MyKeePass"; color: Brand.ink(root.dark); font-size: 20px; font-weight: 700; }
-            Text { text: @tr("A pure-Rust KeePass password manager · Licensed under MIT"); color: Brand.muted(root.dark); font-size: 13px; wrap: word-wrap; }
+            Text { text: @tr("A pure-Rust KeePass password manager · Licensed under MIT"); color: Brand.muted(root.dark); font-size: 1rem + 1px; wrap: word-wrap; }
         }
     }
 

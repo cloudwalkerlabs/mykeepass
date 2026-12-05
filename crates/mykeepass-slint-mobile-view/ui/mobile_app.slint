@@ -49,6 +49,7 @@ component Pager inherits HorizontalLayout {
 
 export component MobileAppWindow inherits Window {
     title: "MyKeePass";
+    default-font-size: 14px;
     preferred-width: 412px;
     preferred-height: 824px;
     background: Brand.background(root.dark-mode);
@@ -157,6 +158,7 @@ export component MobileAppWindow inherits Window {
     callback generate-secret(bool);
 
     callback back-requested();
+    callback system-back-availability-changed(bool);
     callback navigate(string);
     callback choose-vault(string);
     callback registry-page-changed(int);
@@ -192,12 +194,14 @@ export component MobileAppWindow inherits Window {
         root.screen == "generator" || root.screen == "confirm" || (root.screen == "about" && root.vault-active);
     property <color> ink: Brand.ink(root.dark-mode);
     property <color> muted: Brand.muted(root.dark-mode);
+    property <bool> handles-system-back: root.screen != "chooser";
 
     changed screen => { navigation.focus(); }
+    changed handles-system-back => { root.system-back-availability-changed(root.handles-system-back); }
     navigation := FocusScope {
         init => { self.focus(); }
         key-pressed(event) => {
-            if ((event.text == Key.Escape || event.text == Key.Back) && root.screen != "chooser") {
+            if (event.text == Key.Escape && root.handles-system-back) {
                 root.back-requested();
                 return accept;
             }
@@ -257,7 +261,7 @@ export component MobileAppWindow inherits Window {
                 }
             }
             if root.status-text != "": Text {
-                text: root.status-text; color: root.ink; font-size: 13px; wrap: word-wrap;
+                text: root.status-text; color: root.ink; font-size: 1rem + 1px; wrap: word-wrap;
             }
             if root.workspace && root.save-retry: Action {
                 dark: root.dark-mode;
@@ -270,7 +274,7 @@ export component MobileAppWindow inherits Window {
                     (root.save-retry ? root.sync-label : "Saved on this device · " + root.sync-label);
                 color: root.sync-state == "error" || root.sync-state == "offline"
                     ? Brand.warning(root.dark-mode) : root.muted;
-                font-size: 13px;
+                font-size: 1rem + 1px;
                 wrap: word-wrap;
             }
             if root.workspace && root.clipboard-banner != "": Card {
@@ -289,7 +293,7 @@ export component MobileAppWindow inherits Window {
                     touch-layout: true;
                     start(creating) => { root.navigate(creating ? "create" : "open"); }
                 }
-                Text { text: "Vaults on this device"; color: root.muted; font-size: 13px; font-weight: 600; }
+                Text { text: "Vaults on this device"; color: root.muted; font-size: 1rem + 1px; font-weight: 600; }
                 if root.vaults.length == 0 && !root.busy: Text {
                     text: "Open a KeePass vault or create one.";
                     color: root.muted; wrap: word-wrap; vertical-stretch: 1;

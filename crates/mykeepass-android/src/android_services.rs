@@ -62,6 +62,21 @@ impl AndroidServices {
         self.picking_document.load(Ordering::Acquire) != 0
     }
 
+    pub(crate) fn is_activity(&self, env: &Env<'_>, activity: &JObject<'_>) -> JniResult<bool> {
+        env.is_same_object(&self.activity, activity)
+    }
+
+    pub(crate) fn set_handles_back(&self, enabled: bool) -> Result<(), PlatformError> {
+        self.call("Android could not update its Back callback", |call| {
+            call.invoke(
+                jni_str!("setHandlesBack"),
+                jni_sig!((boolean) -> void),
+                &[JValue::Bool(enabled.into())],
+            )?;
+            Ok(())
+        })
+    }
+
     pub(crate) fn open_url(&self, url: &str) -> Result<(), String> {
         self.call("No app could open this link", |call| {
             let link = call.env.new_string(url)?;

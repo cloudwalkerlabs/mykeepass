@@ -1136,6 +1136,7 @@ export component AppWindow inherits Window {
     in-out property <bool> onboarding-webdav: false;
     in-out property <string> form-vault-name;
     in-out property <string> form-local-path;
+    in property <bool> vault-picker-open;
     in-out property <string> form-webdav-url;
     in-out property <string> form-webdav-path: "vault.kdbx";
     in-out property <string> form-webdav-user;
@@ -1231,6 +1232,7 @@ export component AppWindow inherits Window {
     callback retry();
     callback change-page(int);
     callback start-onboarding(bool); // true = create, false = open
+    callback pick-onboarding-vault();
     callback cancel-to-startup();
     callback submit-onboarding();
     callback choose-vault(string, string, string, bool); // id, name, provider, offline-present
@@ -1654,7 +1656,7 @@ export component AppWindow inherits Window {
                             icon-size: 15px;
                             colorize-icon: true;
                             primary: !root.onboarding-webdav;
-                            enabled: !root.busy;
+                            enabled: !root.busy && !root.vault-picker-open;
                             clicked => { root.onboarding-webdav = false; }
                         }
                         Button {
@@ -1663,7 +1665,7 @@ export component AppWindow inherits Window {
                             icon-size: 15px;
                             colorize-icon: true;
                             primary: root.onboarding-webdav;
-                            enabled: !root.busy;
+                            enabled: !root.busy && !root.vault-picker-open;
                             clicked => { root.onboarding-webdav = true; }
                         }
                         Rectangle { horizontal-stretch: 1; background: transparent; }
@@ -1682,10 +1684,23 @@ export component AppWindow inherits Window {
                     if !root.onboarding-webdav: VerticalLayout {
                         spacing: 6px;
                         Text { text: @tr("Local .kdbx File Path"); color: root.ink; font-weight: 600; }
-                        LineEdit {
-                            text <=> root.form-local-path;
-                            placeholder-text: "/path/to/vault.kdbx";
-                            enabled: !root.busy;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            LineEdit {
+                                text <=> root.form-local-path;
+                                placeholder-text: @tr("Choose a vault file");
+                                accessible-label: @tr("Local .kdbx File Path");
+                                horizontal-stretch: 1;
+                                enabled: !root.busy && !root.vault-picker-open;
+                            }
+                            Button {
+                                text: @tr("Browse…");
+                                accessible-label: root.onboarding-create
+                                    ? @tr("Choose where to save the vault")
+                                    : @tr("Choose a vault to open");
+                                enabled: !root.busy && !root.vault-picker-open;
+                                clicked => { root.pick-onboarding-vault(); }
+                            }
                         }
                     }
 
@@ -1736,7 +1751,7 @@ export component AppWindow inherits Window {
                         VaultSubmitAction {
                             dark: root.dark;
                             creating: root.onboarding-create;
-                            enabled: !root.busy;
+                            enabled: !root.busy && !root.vault-picker-open;
                             clicked => { root.submit-onboarding(); }
                         }
                     }

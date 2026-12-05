@@ -23,8 +23,8 @@ in 0001/0007 and the native domain-bridge direction/exception in 0008. The
 retired KMP/Compose source and evidence remain in Git history; the historical
 records retain their reasoning. ADR 0002's pure-core boundary remains in force.
 ADR 0011 extends the direct-Rust Slint architecture to mobile with an
-Android-first GitHub Releases roadmap ([`docs/MOBILE_PLAN.md`](../MOBILE_PLAN.md))
-while keeping shared abstractions iOS-compatible.
+Android shell distributed as a signed APK through GitHub Releases and shared
+abstractions suitable for a future iOS shell.
 
 ADR 0009 supersedes the remote-only storage/sync model in ADR 0003. Its lossless
 codec and deterministic merge decisions remain accepted; the original record
