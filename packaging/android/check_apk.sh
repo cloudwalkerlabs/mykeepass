@@ -12,8 +12,20 @@ build_tools="${ANDROID_HOME:?Set ANDROID_HOME}/build-tools/36.0.0"
 for abi in arm64-v8a x86_64; do
     unzip -t "$apk" "lib/$abi/libmykeepass_android.so"
 done
-if ! "$build_tools/aapt2" dump badging "$apk" |
-    grep -q "^application: .*icon='res/mipmap-anydpi[^']*/ic_launcher.xml'"; then
+# Release optimization can shorten resource file paths without changing IDs.
+launcher_icon_id=$("$build_tools/aapt2" dump resources "$apk" |
+    awk '$1 == "resource" && $3 == "mipmap/ic_launcher" { print $2 }')
+if [[ -z "$launcher_icon_id" ]] ||
+    ! "$build_tools/aapt2" dump xmltree "$apk" --file AndroidManifest.xml |
+        awk -v icon="@$launcher_icon_id" '
+            $1 == "E:" { in_application = ($2 == "application") }
+            in_application && $1 == "A:" &&
+                $2 ~ /^http:\/\/schemas\.android\.com\/apk\/res\/android:icon\(/ {
+                split($2, attribute, "=")
+                if (attribute[2] == icon) found = 1
+            }
+            END { exit !found }
+        '; then
     echo "The APK does not declare the MyKeePass launcher icon." >&2
     exit 1
 fi
