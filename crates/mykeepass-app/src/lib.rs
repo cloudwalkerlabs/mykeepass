@@ -7,9 +7,9 @@
 pub mod browser_ui;
 pub mod cli;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -24,7 +24,7 @@ use mykeepass_core::{PassphraseConfig, PasswordConfig, PlatformError, SearchHit,
 use mykeepass_desktop_config::{
     AppConfig, AppPaths, ThemePreference, WebDavAuthKind, WebDavSyncSettings,
 };
-use mykeepass_platform_desktop::{TrayAction, TrayStatus};
+use mykeepass_platform_desktop::{DesktopFileDialog, TrayAction, TrayStatus};
 use mykeepass_slint_view::{
     AboutDialog, AppWindow, AttachmentRow, CustomFieldRow, EntryRow, GeneratorDialog, GroupRow,
     HistoryRow, SettingsDialog, VaultRow,
@@ -656,6 +656,7 @@ pub fn wire_callbacks(
     paths: &AppPaths,
 ) {
     let query_state = Rc::new(RefCell::new(QueryState::default()));
+    let onboarding_generation = Rc::new(Cell::new(0_u64));
     let manifest_installer = browser_ui::manifest_installer_for_paths(paths);
 
     // Native titlebar dragging / zoom (used by unified macOS titlebar)
@@ -749,8 +750,10 @@ pub fn wire_callbacks(
     // Enter Create / Open onboarding
     {
         let weak = ui.as_weak();
+        let generation = Rc::clone(&onboarding_generation);
         ui.on_start_onboarding(move |create| {
             if let Some(ui) = weak.upgrade() {
+                generation.set(generation.get().wrapping_add(1));
                 ui.set_error("".into());
                 ui.set_notice("".into());
                 ui.set_onboarding_create(create);
@@ -759,6 +762,68 @@ pub fn wire_callbacks(
                 ui.set_form_webdav_ca_path("".into());
                 ui.set_form_show_password(false);
                 ui.set_screen("onboarding".into());
+            }
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        let runtime = controller.runtime_handle();
+        ui.on_pick_onboarding_vault(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if ui.get_busy() || ui.get_vault_picker_open() || ui.get_onboarding_webdav() {
+                return;
+            }
+            let Some(runtime) = &runtime else {
+                ui.set_error("Unable to open the file picker.".into());
+                return;
+            };
+            let creating = ui.get_onboarding_create();
+            let generation = onboarding_generation.get();
+            let current_path = ui.get_form_local_path();
+            let start_dir = Path::new(current_path.as_str())
+                .parent()
+                .map(Path::to_path_buf);
+            ui.set_vault_picker_open(true);
+            let weak = ui.as_weak();
+            let onboarding_generation = Rc::clone(&onboarding_generation);
+            let runtime = runtime.clone();
+            if slint::spawn_local(async move {
+                let result = runtime
+                    .spawn(async move {
+                        if creating {
+                            DesktopFileDialog::pick_vault_save(start_dir.as_deref(), "vault.kdbx")
+                                .await
+                        } else {
+                            DesktopFileDialog::pick_vault_open(start_dir.as_deref()).await
+                        }
+                    })
+                    .await;
+                let Some(ui) = weak.upgrade() else { return };
+                ui.set_vault_picker_open(false);
+                if ui.get_screen() != "onboarding"
+                    || generation != onboarding_generation.get()
+                    || ui.get_onboarding_webdav()
+                {
+                    return;
+                }
+                match result {
+                    Ok(Some(path)) => {
+                        if let Some(path) = path.to_str() {
+                            ui.set_form_local_path(path.into());
+                            ui.set_error("".into());
+                        } else {
+                            ui.set_error("The selected path is not valid Unicode.".into());
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(_) => ui.set_error("Unable to open the file picker.".into()),
+                }
+            })
+            .is_err()
+            {
+                ui.set_vault_picker_open(false);
+                ui.set_error("Unable to open the file picker.".into());
             }
         });
     }
@@ -788,7 +853,7 @@ pub fn wire_callbacks(
         let ctrl = Arc::clone(controller);
         ui.on_submit_onboarding(move || {
             let Some(ui) = weak.upgrade() else { return };
-            if ui.get_busy() {
+            if ui.get_busy() || ui.get_vault_picker_open() {
                 return;
             }
             ui.set_error("".into());
@@ -811,7 +876,12 @@ pub fn wire_callbacks(
                     ..WebDavSyncSettings::default()
                 })
             } else {
-                StorageDestination::LocalFile(PathBuf::from(ui.get_form_local_path().as_str()))
+                let path = ui.get_form_local_path();
+                if path.is_empty() {
+                    ui.set_error("Choose a local vault file.".into());
+                    return;
+                }
+                StorageDestination::LocalFile(PathBuf::from(path.as_str()))
             };
 
             let password = SecretString::from(ui.get_form_password().to_string());

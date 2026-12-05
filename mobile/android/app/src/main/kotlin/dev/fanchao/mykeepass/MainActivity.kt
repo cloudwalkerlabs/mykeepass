@@ -1,5 +1,6 @@
 package dev.fanchao.mykeepass
 
+import android.annotation.TargetApi
 import android.app.AlertDialog
 import android.app.NativeActivity
 import android.content.Intent
@@ -12,6 +13,8 @@ import android.view.WindowManager
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.window.OnBackInvokedCallback
+import android.window.OnBackInvokedDispatcher
 
 /**
  * Thin Android NativeActivity shell hosting `libmykeepass_android.so` (Slint).
@@ -21,12 +24,36 @@ import android.webkit.WebViewClient
  * - android:allowBackup="false" prevents plaintext/metadata cloud backup leakage.
  */
 class MainActivity : NativeActivity() {
+    companion object {
+        init {
+            // NativeActivity loads the entry point. ART also needs the library for the JNI callback.
+            System.loadLibrary("mykeepass_android")
+        }
+    }
+
     private val biometrics = AndroidBiometrics(this)
     private val secrets = AndroidSecretStore(this)
     private val sealedSecrets = AndroidSecretStore(this, biometrics)
     private val files = AndroidFiles(this)
     private val secretClipboard = AndroidClipboard(this)
     private var licensesDialog: AlertDialog? = null
+    private var handlesBack = false
+    private var systemBack: SystemBack? = null
+
+    private external fun dispatchBackToSlint()
+
+    fun setHandlesBack(enabled: Boolean) = runOnUiThread {
+        if (!isDestroyed && handlesBack != enabled) {
+            handlesBack = enabled
+            systemBack?.update(enabled)
+        }
+    }
+
+    @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
+    override fun onBackPressed() {
+        // On Android 12 and earlier, the Activity receives Back after the IME.
+        if (handlesBack) dispatchBackToSlint() else super.onBackPressed()
+    }
 
     @Volatile
     internal var hasClipboardFocus = false
@@ -111,6 +138,7 @@ class MainActivity : NativeActivity() {
     }
 
     override fun onDestroy() {
+        if (handlesBack) systemBack?.update(false)
         files.cancel()
         biometrics.cancel()
         super.onDestroy()
@@ -122,6 +150,9 @@ class MainActivity : NativeActivity() {
             WindowManager.LayoutParams.FLAG_SECURE,
         )
         super.onCreate(savedInstanceState)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            systemBack = SystemBack(onBackInvokedDispatcher, ::dispatchBackToSlint)
+        }
         updateSystemBars(resources.configuration)
     }
 
@@ -136,6 +167,22 @@ class MainActivity : NativeActivity() {
                 WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
             val dark = config.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
             window.insetsController?.setSystemBarsAppearance(if (dark) 0 else lightBars, lightBars)
+        }
+    }
+
+    @TargetApi(Build.VERSION_CODES.TIRAMISU)
+    private class SystemBack(
+        private val dispatcher: OnBackInvokedDispatcher,
+        onBack: () -> Unit,
+    ) {
+        private val callback = OnBackInvokedCallback { onBack() }
+
+        fun update(enabled: Boolean) {
+            if (enabled) {
+                dispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, callback)
+            } else {
+                dispatcher.unregisterOnBackInvokedCallback(callback)
+            }
         }
     }
 }

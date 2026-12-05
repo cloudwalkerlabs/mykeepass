@@ -128,6 +128,15 @@ Use a synthetic vault on an isolated Android device and the
    this device**, check the discard warning, then cancel or confirm using the
    synthetic vault. Confirm the external file remains after removal.
 
+## Verify system Back
+
+On an isolated Android device, swipe inward from the system Back edge or use
+the three-button navigation Back button. From an entry, Back returns to the
+entry list. From the list, it locks the vault and returns to the chooser.
+From the chooser, Back uses Android's normal navigation. In an editor, verify
+that Back dismisses the keyboard first and then shows the discard prompt for
+an unsaved draft.
+
 ## Build a signed APK for GitHub Releases
 
 Configure these repository Actions secrets before running **Build**:

@@ -2,11 +2,12 @@
 
 use std::cell::{Cell, OnceCell};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 
-use jni::JavaVM;
+use jni::errors::{Error, LogErrorAndDefault};
 use jni::objects::JObject;
 use jni::refs::Global;
+use jni::{EnvUnowned, JavaVM};
 use mykeepass_app_model::{AppCommand, AppController};
 use mykeepass_slint_mobile_view::MobileAppWindow;
 use slint::android::android_activity::{MainEvent, PollEvent};
@@ -14,6 +15,37 @@ use slint::{ComponentHandle, Timer};
 
 use crate::android_services::AndroidServices;
 use crate::shell::{DOCUMENT_PICKER_GRACE, mobile_app_paths, wire_mobile_window};
+
+struct BackTarget {
+    services: Weak<AndroidServices>,
+    window: slint::Weak<MobileAppWindow>,
+}
+
+static BACK_TARGET: Mutex<Option<BackTarget>> = Mutex::new(None);
+
+/// Forward Back from the Activity thread to the Slint event loop.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_fanchao_mykeepass_MainActivity_dispatchBackToSlint<'local>(
+    mut env: EnvUnowned<'local>,
+    activity: JObject<'local>,
+) {
+    env.with_env(|env| -> Result<(), Error> {
+        let Ok(target) = BACK_TARGET.lock() else {
+            return Ok(());
+        };
+        if let Some(target) = target.as_ref()
+            && let Some(services) = target.services.upgrade()
+            && services.is_activity(env, &activity)?
+        {
+            let _ = target.window.upgrade_in_event_loop(|window| {
+                window.invoke_back_requested();
+            });
+        }
+        Ok(())
+    })
+    .resolve::<LogErrorAndDefault>();
+}
 
 /// Android `NativeActivity` entry point invoked by `android-activity`.
 #[allow(unsafe_code)]
@@ -56,6 +88,18 @@ pub extern "Rust" fn android_main(app: slint::android::AndroidApp) {
         // The Activity posts the request to Android's UI thread.
         if license_services.open_licenses().is_err() {
             tracing::warn!("Failed to open third-party licenses");
+        }
+    });
+    if let Ok(mut target) = BACK_TARGET.lock() {
+        *target = Some(BackTarget {
+            services: Arc::downgrade(&services),
+            window: window.as_weak(),
+        });
+    }
+    let back_services = services.clone();
+    window.on_system_back_availability_changed(move |enabled| {
+        if back_services.set_handles_back(enabled).is_err() {
+            tracing::warn!("Failed to update the Android Back callback");
         }
     });
     let _ = lifecycle.set(Lifecycle {

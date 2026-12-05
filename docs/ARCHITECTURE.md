@@ -234,7 +234,8 @@ flowchart TB
 ```
 
 The Android Slint shell injects Keystore, biometrics, clipboard, and document
-adapters into `AppController`. Kotlin owns Android OS APIs. Rust worker threads
+adapters into `AppController`. Kotlin owns Android OS APIs and forwards
+system Back from nested screens to the Slint event loop. Rust worker threads
 call those adapters through JNI, while the controller owns vault operations
 and the background flush-and-lock barrier. SAF uses persisted permissions
 and SHA-256 revisions. Managed SAF writes check the current revision and
@@ -242,7 +243,7 @@ verify the stored bytes after publication. External writers can race the
 revision check because SAF offers no atomic conditional replacement.
 Shared config, document and picker interfaces, and
 touch-first Slint views remain available for an eventual iOS shell. See
-[ADR 0011](adr/0011-slint-mobile-shells.md) and the [mobile plan](MOBILE_PLAN.md).
+[ADR 0011](adr/0011-slint-mobile-shells.md) and the [Android build and verification instructions](../mobile/android/README.md).
 
 ---
 

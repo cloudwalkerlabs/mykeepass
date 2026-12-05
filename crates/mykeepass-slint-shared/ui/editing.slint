@@ -38,19 +38,19 @@ export component EntryEditor inherits VerticalLayout {
 
     VerticalLayout {
         spacing: 5px;
-        Text { text: @tr("Title"); color: Brand.muted(root.dark); font-size: 12px; font-weight: 600; }
+        Text { text: @tr("Title"); color: Brand.muted(root.dark); font-size: 1rem; font-weight: 600; }
         LineEdit { text <=> root.title; accessible-label: @tr("Title"); min-height: root.touch-target; enabled: !root.busy; edited => { root.edited(); } placeholder-text: "Entry title"; }
     }
 
     VerticalLayout {
         spacing: 5px;
-        Text { text: @tr("Username"); color: Brand.muted(root.dark); font-size: 12px; font-weight: 600; }
+        Text { text: @tr("Username"); color: Brand.muted(root.dark); font-size: 1rem; font-weight: 600; }
         LineEdit { text <=> root.username; accessible-label: @tr("Username"); min-height: root.touch-target; enabled: !root.busy; edited => { root.edited(); } placeholder-text: "username or email"; }
     }
 
     VerticalLayout {
         spacing: 5px;
-        Text { text: @tr("Password"); color: Brand.muted(root.dark); font-size: 12px; font-weight: 600; }
+        Text { text: @tr("Password"); color: Brand.muted(root.dark); font-size: 1rem; font-weight: 600; }
         HorizontalLayout {
             spacing: 6px;
             LineEdit {
@@ -76,19 +76,19 @@ export component EntryEditor inherits VerticalLayout {
 
     VerticalLayout {
         spacing: 5px;
-        Text { text: @tr("URL"); color: Brand.muted(root.dark); font-size: 12px; font-weight: 600; }
+        Text { text: @tr("URL"); color: Brand.muted(root.dark); font-size: 1rem; font-weight: 600; }
         LineEdit { text <=> root.url; accessible-label: @tr("URL"); min-height: root.touch-target; enabled: !root.busy; edited => { root.edited(); } placeholder-text: "https://example.com"; }
     }
 
     VerticalLayout {
         spacing: 5px;
-        Text { text: @tr("Tags"); color: Brand.muted(root.dark); font-size: 12px; font-weight: 600; }
+        Text { text: @tr("Tags"); color: Brand.muted(root.dark); font-size: 1rem; font-weight: 600; }
         LineEdit { text <=> root.tags; accessible-label: @tr("Tags"); min-height: root.touch-target; enabled: !root.busy; edited => { root.edited(); } placeholder-text: "work; finance"; }
     }
 
     VerticalLayout {
         spacing: 5px;
-        Text { text: @tr("Notes"); color: Brand.muted(root.dark); font-size: 12px; font-weight: 600; }
+        Text { text: @tr("Notes"); color: Brand.muted(root.dark); font-size: 1rem; font-weight: 600; }
         TextEdit { wrap: word-wrap; text <=> root.notes; accessible-label: @tr("Notes"); min-height: root.touch-target; enabled: !root.busy; edited => { root.edited(); } placeholder-text: "Additional notes…"; }
     }
 
@@ -173,9 +173,9 @@ export component GeneratorPanel inherits VerticalLayout {
                 padding: 16px; spacing: 6px; alignment: center;
                 Text {
                     text: root.generator-output != "" ? root.generator-output : "Generating…";
-                    color: Brand.ink(root.dark); font-size: 16px; font-weight: 600; wrap: char-wrap;
+                    color: Brand.ink(root.dark); font-size: 1rem + 4px; font-weight: 600; wrap: char-wrap;
                 }
-                Text { text: root.generator-entropy; color: root.dark ? #A9BCE0 : Brand.accent(root.dark); font-size: 12px; font-weight: 600; }
+                Text { text: root.generator-entropy; color: root.dark ? #A9BCE0 : Brand.accent(root.dark); font-size: 1rem; font-weight: 600; }
             }
         }
     }
