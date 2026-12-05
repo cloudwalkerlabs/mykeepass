@@ -15,6 +15,13 @@ them and commit the rendered output.
 | `app_icon_small.svg` | Flat and slightly larger, for 32 px and below (tray, small app icons) |
 | `tray_icon_template.svg` | Black silhouette for the macOS menu bar template |
 
+Android uses an adaptive launcher icon drawn as vector drawables in
+`mobile/android/app/src/main/res/drawable/ic_launcher_*.xml`: the paper tile
+as the background, the acorn from `app_icon.svg` as the foreground and the
+silhouette from `tray_icon_template.svg` as the monochrome layer for themed
+icons. The script does not render them, so copy any change to those SVGs'
+shapes into the drawables by hand.
+
 ## Colours
 
 | Role | Light | Dark |

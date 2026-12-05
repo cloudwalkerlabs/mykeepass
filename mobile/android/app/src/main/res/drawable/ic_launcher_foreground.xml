@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Launcher icon foreground: the acorn of assets/icon/app_icon.svg, in its
+     256-unit coordinates. The 360-unit viewport maps the SVG's 240-unit tile
+     onto the 72 dp a launcher mask shows, so the acorn keeps the desktop
+     icon's proportions and stays inside the 66 dp safe zone. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="360"
+    android:viewportHeight="360">
+    <group
+        android:translateX="52"
+        android:translateY="52">
+        <!-- Stem -->
+        <path
+            android:fillColor="#1F2430"
+            android:pathData="M120.8,51.2A7.2,7.2 0,0 1,135.2 51.2V65.6A7.2,7.2 0,0 1,120.8 65.6Z" />
+        <!-- Nut, with the cap's shadow and a soft highlight on its left half -->
+        <path
+            android:fillColor="#E4572E"
+            android:pathData="M75.2,128H180.8V152A52.8,67.2 0,0 1,75.2 152Z" />
+        <path
+            android:fillAlpha="0.16"
+            android:fillColor="#000000"
+            android:pathData="M75.2,128H180.8V142.4H75.2Z" />
+        <path
+            android:fillAlpha="0.12"
+            android:fillColor="#FFFFFF"
+            android:pathData="M75.2,152A52.8,67.2 0,0 0,128 219.2V128H75.2Z" />
+        <!-- Cap -->
+        <path
+            android:fillColor="#1F2430"
+            android:pathData="M65.6,128A62.4,62.4 0,0 1,190.4 128Z" />
+    </group>
+</vector>
