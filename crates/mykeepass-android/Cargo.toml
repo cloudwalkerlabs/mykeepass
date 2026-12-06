@@ -34,6 +34,7 @@ sha2.workspace = true
 slint = { workspace = true, features = ["backend-android-activity-06"] }
 
 [dev-dependencies]
+slint = { workspace = true, features = ["renderer-software"] }
 tempfile = "3"
 
 # ADR 0011: narrow audited OS-glue exception for `#[unsafe(no_mangle)] fn android_main`

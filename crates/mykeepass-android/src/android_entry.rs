@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, Weak};
 use jni::errors::{Error, LogErrorAndDefault};
 use jni::objects::JObject;
 use jni::refs::Global;
+use jni::sys::jint;
 use jni::{EnvUnowned, JavaVM};
 use mykeepass_app_model::{AppCommand, AppController};
 use mykeepass_slint_mobile_view::MobileAppWindow;
@@ -16,12 +17,48 @@ use slint::{ComponentHandle, Timer};
 use crate::android_services::AndroidServices;
 use crate::shell::{DOCUMENT_PICKER_GRACE, mobile_app_paths, wire_mobile_window};
 
-struct BackTarget {
+#[derive(Clone, Copy, Default)]
+struct WindowInsetsPx {
+    top: i32,
+    bottom: i32,
+    left: i32,
+    right: i32,
+    ime_bottom: i32,
+}
+
+struct ActivityTarget {
     services: Weak<AndroidServices>,
     window: slint::Weak<MobileAppWindow>,
 }
 
-static BACK_TARGET: Mutex<Option<BackTarget>> = Mutex::new(None);
+struct ActivityBridge {
+    target: Option<ActivityTarget>,
+    latest_insets: Option<WindowInsetsPx>,
+}
+
+static ACTIVITY_BRIDGE: Mutex<ActivityBridge> = Mutex::new(ActivityBridge {
+    target: None,
+    latest_insets: None,
+});
+
+fn px_to_logical(px: i32, scale_factor: f32) -> f32 {
+    let clamped = u16::try_from(px.max(0)).unwrap_or(u16::MAX);
+    let scale = if scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
+    };
+    f32::from(clamped) / scale
+}
+
+fn apply_window_insets(window: &MobileAppWindow, insets: WindowInsetsPx) {
+    let scale = window.window().scale_factor();
+    window.set_top_inset(px_to_logical(insets.top, scale));
+    window.set_bottom_inset(px_to_logical(insets.bottom, scale));
+    window.set_left_inset(px_to_logical(insets.left, scale));
+    window.set_right_inset(px_to_logical(insets.right, scale));
+    window.set_keyboard_height(px_to_logical(insets.ime_bottom, scale));
+}
 
 /// Forward Back from the Activity thread to the Slint event loop.
 #[allow(unsafe_code)]
@@ -31,15 +68,60 @@ pub extern "system" fn Java_dev_fanchao_mykeepass_MainActivity_dispatchBackToSli
     activity: JObject<'local>,
 ) {
     env.with_env(|env| -> Result<(), Error> {
-        let Ok(target) = BACK_TARGET.lock() else {
+        let Ok(bridge) = ACTIVITY_BRIDGE.lock() else {
             return Ok(());
         };
-        if let Some(target) = target.as_ref()
+        if let Some(target) = bridge.target.as_ref()
             && let Some(services) = target.services.upgrade()
             && services.is_activity(env, &activity)?
         {
             let _ = target.window.upgrade_in_event_loop(|window| {
                 window.invoke_back_requested();
+            });
+        }
+        Ok(())
+    })
+    .resolve::<LogErrorAndDefault>();
+}
+
+/// Forward system-bar and IME window insets from the Activity thread to Slint.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_fanchao_mykeepass_MainActivity_dispatchInsetsToSlint<'local>(
+    mut env: EnvUnowned<'local>,
+    activity: JObject<'local>,
+    top: jint,
+    bottom: jint,
+    left: jint,
+    right: jint,
+    ime_bottom: jint,
+) {
+    env.with_env(|env| -> Result<(), Error> {
+        let insets = WindowInsetsPx {
+            top,
+            bottom,
+            left,
+            right,
+            ime_bottom,
+        };
+        let Ok(mut bridge) = ACTIVITY_BRIDGE.lock() else {
+            return Ok(());
+        };
+        let Some(target) = bridge.target.as_ref() else {
+            bridge.latest_insets = Some(insets);
+            return Ok(());
+        };
+        let window = if let Some(services) = target.services.upgrade()
+            && services.is_activity(env, &activity)?
+        {
+            Some(target.window.clone())
+        } else {
+            None
+        };
+        if let Some(window) = window {
+            bridge.latest_insets = Some(insets);
+            let _ = window.upgrade_in_event_loop(move |window| {
+                apply_window_insets(&window, insets);
             });
         }
         Ok(())
@@ -90,11 +172,14 @@ pub extern "Rust" fn android_main(app: slint::android::AndroidApp) {
             tracing::warn!("Failed to open third-party licenses");
         }
     });
-    if let Ok(mut target) = BACK_TARGET.lock() {
-        *target = Some(BackTarget {
+    if let Ok(mut bridge) = ACTIVITY_BRIDGE.lock() {
+        bridge.target = Some(ActivityTarget {
             services: Arc::downgrade(&services),
             window: window.as_weak(),
         });
+        if let Some(insets) = bridge.latest_insets {
+            apply_window_insets(&window, insets);
+        }
     }
     let back_services = services.clone();
     window.on_system_back_availability_changed(move |enabled| {
@@ -151,6 +236,14 @@ impl Lifecycle {
                 if self.cleanup_on_focus.replace(false) {
                     // Android can deny clipboard reads while the Activity lacks focus.
                     controller.submit(AppCommand::ClearClipboard);
+                }
+            }
+            MainEvent::ConfigChanged { .. } => {
+                if let Ok(bridge) = ACTIVITY_BRIDGE.lock()
+                    && let (Some(insets), Some(window)) =
+                        (bridge.latest_insets, self.window.upgrade())
+                {
+                    apply_window_insets(&window, insets);
                 }
             }
             _ => {}
