@@ -3820,7 +3820,7 @@ version = "0.1.0"
 dependencies = [
  "mykeepass-core",
  "mykeepass-kdbx",
- "rand 0.8.8",
+ "rand 0.10.4",
  "serde",
  "serde_json",
 ]
@@ -3859,7 +3859,7 @@ dependencies = [
  "mykeepass-core",
  "mykeepass-kdbx",
  "mykeepass-passkey",
- "rand 0.8.8",
+ "rand 0.10.4",
  "rustix 1.1.6",
  "salsa20",
  "secrecy",
@@ -3883,7 +3883,7 @@ dependencies = [
  "chrono",
  "mykeepass-kdbx",
  "mykeepass-passkey",
- "rand 0.8.8",
+ "rand 0.10.4",
  "secrecy",
  "serde",
  "serde_json",
@@ -3900,7 +3900,7 @@ version = "0.1.0"
 dependencies = [
  "dirs",
  "mykeepass-app-config",
- "rand 0.8.8",
+ "rand 0.10.4",
 ]
 
 [[package]]
@@ -3917,7 +3917,7 @@ dependencies = [
  "hex",
  "hmac 0.12.1",
  "quick-xml",
- "rand 0.8.8",
+ "rand 0.10.4",
  "salsa20",
  "secrecy",
  "sha2 0.10.9",
@@ -3950,7 +3950,7 @@ dependencies = [
  "ed25519-dalek",
  "p256",
  "psl",
- "rand 0.8.8",
+ "rand 0.10.4",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -3975,7 +3975,7 @@ dependencies = [
  "mykeepass-core",
  "mykeepass-desktop-config",
  "mykeepass-kdbx",
- "rand 0.8.8",
+ "rand 0.10.4",
  "rfd",
  "secrecy",
  "serde",
@@ -4046,7 +4046,7 @@ dependencies = [
  "mykeepass-merge",
  "mykeepass-sync",
  "quick-xml",
- "rand 0.8.8",
+ "rand 0.10.4",
  "rcgen",
  "reqwest",
  "rustls",
