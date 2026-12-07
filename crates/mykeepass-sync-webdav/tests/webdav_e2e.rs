@@ -925,15 +925,18 @@ async fn e2e_https_custom_root_ca_pinning() -> Result<(), Box<dyn std::error::Er
     let leaf_issuer = rcgen::Issuer::new(ca_params, ca_key);
     let leaf_cert = leaf_params.signed_by(&leaf_key, &leaf_issuer)?;
 
-    let server_tls_config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()?
-    .with_no_client_auth()
-    .with_single_cert(
-        vec![leaf_cert.der().clone()],
-        rustls::pki_types::PrivateKeyDer::Pkcs8(leaf_key.serialize_der().into()),
-    )?;
+    #[expect(
+        deprecated,
+        reason = "The loopback test uses the same ring provider as the WebDAV client and exercises CA trust"
+    )]
+    let provider = rustls::crypto::ring::default_provider();
+    let server_tls_config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![leaf_cert.der().clone()],
+            rustls::pki_types::PrivateKeyDer::Pkcs8(leaf_key.serialize_der().into()),
+        )?;
     let tls_acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_tls_config));
 
     let listener = TcpListener::bind("127.0.0.1:0").await?;
