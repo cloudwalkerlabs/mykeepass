@@ -40,7 +40,7 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo fmt --all --check
-      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2
         with:
           tool: cargo-audit@0.22.2
       - name: Dependency security and boundary checks
@@ -116,7 +116,7 @@ jobs:
           tools/run_isolated_desktop.sh \
             target/debug/examples/native_smoke --data-dir "$smoke_dir/data" \
             --output "$RUNNER_TEMP/slint-linux-native.png"
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: slint-linux-native-window
           path: ${{ runner.temp }}/slint-linux-native.png
@@ -156,7 +156,7 @@ jobs:
           } finally {
             Remove-Item -Recurse -Force $smoke
           }
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: slint-windows-native-window
           path: ${{ runner.temp }}/slint-windows-native.png
@@ -165,7 +165,7 @@ jobs:
         run: |
           $env:MYKEEPASS_SCREENSHOT_DIR = Join-Path $env:RUNNER_TEMP "slint-screenshots"
           cargo test -p mykeepass-app --test view --locked
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: slint-windows-software-layouts
           path: ${{ runner.temp }}/slint-screenshots
@@ -189,7 +189,7 @@ jobs:
         run: |
           cargo ndk --platform 26 -t arm64-v8a -t x86_64 -o mobile/android/app/src/main/jniLibs \
             build -p mykeepass-android --locked
-      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2
         with:
           tool: cargo-about@0.9
       - name: Generate bundled notices
@@ -205,7 +205,7 @@ jobs:
           packaging/android/check_apk.sh mobile/android/app/build/outputs/apk/debug/app-debug.apk
           "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify \
             mobile/android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: android-debug-apks
           path: |
@@ -222,7 +222,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2
         with:
           tool: cargo-about@0.9
       - run: cargo about generate --locked --fail about.hbs -o THIRD_PARTY_LICENSES.html
