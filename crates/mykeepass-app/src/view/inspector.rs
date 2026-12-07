@@ -471,7 +471,7 @@ fn detail_view<'a>(
             for snap in detail.history.iter().rev() {
                 let ts = snap.modified_at.map_or_else(
                     || "Unknown time".to_owned(),
-                    |dt| dt.format("%Y-%m-%d %H:%M UTC").to_string(),
+                    |dt| dt.as_utc().strftime("%Y-%m-%d %H:%M UTC").to_string(),
                 );
                 let mut diff_summary = format!("Title: {}  •  User: {}", snap.title, snap.username);
                 if snap.password_differs {
@@ -520,11 +520,11 @@ fn detail_view<'a>(
     // Timestamps footer
     let created = detail.created_at.map_or_else(
         || "—".to_owned(),
-        |dt| dt.format("%Y-%m-%d %H:%M UTC").to_string(),
+        |dt| dt.as_utc().strftime("%Y-%m-%d %H:%M UTC").to_string(),
     );
     let modified = detail.modified_at.map_or_else(
         || "—".to_owned(),
-        |dt| dt.format("%Y-%m-%d %H:%M UTC").to_string(),
+        |dt| dt.as_utc().strftime("%Y-%m-%d %H:%M UTC").to_string(),
     );
     sections = sections.push(
         row![

@@ -9,7 +9,7 @@ publish.workspace = true
 
 [dependencies]
 async-trait.workspace = true
-chrono.workspace = true
+jiff.workspace = true
 mykeepass-core.workspace = true
 mykeepass-kdbx.workspace = true
 mykeepass-merge.workspace = true

@@ -5,7 +5,7 @@
 //! merge or background sync scheduler code.
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 use crate::SyncError;
 
@@ -26,7 +26,7 @@ pub struct RemoteMetadata {
     /// Opaque entity tag used for `If-Match` optimistic concurrency.
     pub etag: Option<String>,
     /// Last-Modified timestamp reported by the server, if available.
-    pub last_modified: Option<DateTime<Utc>>,
+    pub last_modified: Option<Timestamp>,
     /// File length in bytes, if reported by the server.
     pub content_length: Option<u64>,
 }

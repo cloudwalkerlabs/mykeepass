@@ -542,11 +542,11 @@ fn storage_section(app: &MyKeePassApp) -> iced::widget::Column<'_, Message> {
     let last = app
         .sync_snapshot
         .last_sync_at
-        .map(|t| t.to_rfc3339())
+        .map(|t| t.to_string())
         .or_else(|| active.record.last_success.clone())
         .unwrap_or("Never".into());
-    let last = chrono::DateTime::parse_from_rfc3339(&last).map_or(last.clone(), |time| {
-        time.format("%Y-%m-%d %H:%M UTC").to_string()
+    let last = last.parse::<jiff::Timestamp>().map_or(last.clone(), |time| {
+        time.strftime("%Y-%m-%d %H:%M UTC").to_string()
     });
     let mut section = column![
         text("Vault storage").size(20),

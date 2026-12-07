@@ -9,13 +9,12 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
 use mykeepass_core::{
     PASSKEY_ATTRIBUTE_PREFIX, SearchHit, SearchOptions, VaultError, VaultService,
 };
 use mykeepass_kdbx::{
     Database, Entry, EntryValue, FIELD_NOTES, FIELD_PASSWORD, FIELD_TITLE, FIELD_URL,
-    FIELD_USERNAME, FormatVersion, Group,
+    FIELD_USERNAME, FormatVersion, Group, VaultTime,
 };
 use secrecy::SecretString;
 use uuid::Uuid;
@@ -155,7 +154,7 @@ pub struct HistoryItemView {
     /// Index in `entry.history`.
     pub index: usize,
     /// Timestamp of the snapshot's last modification.
-    pub modified_at: Option<DateTime<Utc>>,
+    pub modified_at: Option<VaultTime>,
     /// Snapshot title.
     pub title: String,
     /// Snapshot username.
@@ -190,9 +189,9 @@ pub struct EntryDetailView {
     /// Tags.
     pub tags: String,
     /// Created timestamp.
-    pub created_at: Option<DateTime<Utc>>,
+    pub created_at: Option<VaultTime>,
     /// Modified timestamp.
-    pub modified_at: Option<DateTime<Utc>>,
+    pub modified_at: Option<VaultTime>,
     /// Optional WebAuthn passkey summary (never includes private key material).
     pub passkey: Option<PasskeySummary>,
     /// Custom string fields (excluding standard and `KPEX_PASSKEY_*` fields).

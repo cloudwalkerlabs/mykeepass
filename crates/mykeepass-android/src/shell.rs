@@ -909,7 +909,12 @@ fn show_detail(
             username: snapshot.username.as_str().into(),
             modified: snapshot.modified_at.map_or_else(
                 || "Unknown date".into(),
-                |dt| dt.format("%Y-%m-%d %H:%M UTC").to_string().into(),
+                |dt| {
+                    dt.as_utc()
+                        .strftime("%Y-%m-%d %H:%M UTC")
+                        .to_string()
+                        .into()
+                },
             ),
             password_differs: snapshot.password_differs,
         }

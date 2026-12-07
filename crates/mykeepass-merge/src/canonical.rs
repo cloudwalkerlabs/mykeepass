@@ -1,10 +1,9 @@
 //! Deterministic canonical hashing and content comparison helpers for KDBX
 //! objects, used for equal-timestamp tie-breaking and history deduplication.
 
-use chrono::{DateTime, Utc};
 use mykeepass_kdbx::{
     AutoType, AutoTypeAssociation, BinaryPool, BinaryRef, CustomData, CustomDataItem, CustomIcon,
-    Entry, EntryString, EntryValue, Group, XmlElement, XmlNode,
+    Entry, EntryString, EntryValue, Group, VaultTime, XmlElement, XmlNode,
 };
 use secrecy::ExposeSecret;
 use sha2::{Digest, Sha256};
@@ -38,12 +37,12 @@ fn feed_opt_bool(h: &mut Sha256, b: Option<bool>) {
     }
 }
 
-fn feed_opt_time(h: &mut Sha256, dt: Option<DateTime<Utc>>) {
+fn feed_opt_time(h: &mut Sha256, dt: Option<VaultTime>) {
     match dt {
         Some(t) => {
             h.update([1u8]);
-            h.update(t.timestamp().to_le_bytes());
-            h.update(t.timestamp_subsec_nanos().to_le_bytes());
+            h.update(t.unix_seconds().to_le_bytes());
+            h.update(t.as_utc().subsec_nanosecond().to_le_bytes());
         }
         None => h.update([0u8]),
     }

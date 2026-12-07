@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use mykeepass_core::{BackupStore, VaultError, VaultService, VaultWorker};
 use mykeepass_kdbx::{Database, FormatVersion, KdbxError};
 use mykeepass_merge::{MergeOptions, MergeReport, MergeResult, merge_databases_with_options};
@@ -50,7 +50,7 @@ pub struct SyncSessionState {
     /// Local [`VaultService::revision`] observed after the last successful sync.
     pub last_synced_local_revision: Option<u64>,
     /// Timestamp of the last successful sync.
-    pub last_synced_at: Option<DateTime<Utc>>,
+    pub last_synced_at: Option<Timestamp>,
     /// Set when local edits were queued while offline or during an in-flight upload.
     pub pending_upload: bool,
     /// Registered targets may never be silently recreated.
@@ -140,7 +140,7 @@ pub async fn sync_once(
             && session.last_synced_etag == remote_meta.etag
             && session.last_synced_local_revision == Some(local_rev)
         {
-            session.last_synced_at = Some(Utc::now());
+            session.last_synced_at = Some(Timestamp::now());
             return Ok(SyncOutcome {
                 action: SyncAction::UpToDate,
                 format: format_version,
@@ -206,7 +206,7 @@ async fn try_initial_upload(
 
     session.last_synced_etag.clone_from(&new_meta.etag);
     session.last_synced_local_revision = Some(exported_rev);
-    session.last_synced_at = Some(Utc::now());
+    session.last_synced_at = Some(Timestamp::now());
     session.pending_upload = still_pending;
 
     Ok(SyncOutcome {
@@ -313,7 +313,7 @@ async fn run_merge_retry_loop(
                 let still_pending = vault.lock().await.revision() != Some(committed_rev);
                 session.last_synced_etag.clone_from(&new_meta.etag);
                 session.last_synced_local_revision = Some(committed_rev);
-                session.last_synced_at = Some(Utc::now());
+                session.last_synced_at = Some(Timestamp::now());
                 session.pending_upload = still_pending;
                 session.target_registered = true;
 
@@ -491,7 +491,7 @@ async fn commit_pull_only(
 
     session.last_synced_etag.clone_from(&remote_meta.etag);
     session.last_synced_local_revision = Some(final_rev);
-    session.last_synced_at = Some(Utc::now());
+    session.last_synced_at = Some(Timestamp::now());
     session.pending_upload = false;
 
     Ok(Some(SyncOutcome {

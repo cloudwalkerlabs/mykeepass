@@ -58,7 +58,9 @@ impl ManagedSync {
         let expected_revision = session.last_synced_local_revision;
         let context = self.clone();
         let revision = result.remote.etag.clone();
-        let time = session.last_synced_at.map(|time| time.to_rfc3339());
+        let time = session
+            .last_synced_at
+            .map(|time| time.display_with_offset(jiff::tz::Offset::UTC).to_string());
         let record = if session.pending_upload {
             None
         } else {

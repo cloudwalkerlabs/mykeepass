@@ -1,6 +1,6 @@
 //! Browser pairing associations stored in root group `CustomData["KeePassXC-Browser Settings"]`.
 
-use mykeepass_kdbx::{CustomData, CustomDataItem, Database};
+use mykeepass_kdbx::{CustomData, CustomDataItem, Database, VaultTime};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest as _, Sha256};
@@ -136,12 +136,12 @@ fn write_browser_settings(
         .find(|i| i.key == BROWSER_SETTINGS_CUSTOM_DATA_KEY)
     {
         item.value = serialized;
-        item.last_modification_time = Some(chrono::Utc::now());
+        item.last_modification_time = Some(VaultTime::now());
     } else {
         custom_data.items.push(CustomDataItem {
             key: BROWSER_SETTINGS_CUSTOM_DATA_KEY.to_owned(),
             value: serialized,
-            last_modification_time: Some(chrono::Utc::now()),
+            last_modification_time: Some(VaultTime::now()),
             unknown_elements: Vec::new(),
         });
     }

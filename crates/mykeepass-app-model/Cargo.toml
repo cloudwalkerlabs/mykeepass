@@ -14,7 +14,7 @@ mykeepass-kdbx.workspace = true
 mykeepass-sync.workspace = true
 mykeepass-sync-webdav.workspace = true
 
-chrono.workspace = true
+jiff = { workspace = true, features = ["tz-system", "tzdb-bundle-platform", "tzdb-concatenated", "tzdb-zoneinfo"] }
 secrecy.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

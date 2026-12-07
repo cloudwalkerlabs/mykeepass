@@ -21,6 +21,7 @@ pub mod error;
 pub mod header;
 pub mod key;
 pub mod model;
+mod time;
 pub mod variant_dict;
 pub mod xml;
 
@@ -46,6 +47,7 @@ pub use crate::model::{
     EntryValue, FIELD_NOTES, FIELD_PASSWORD, FIELD_TITLE, FIELD_URL, FIELD_USERNAME, Group,
     MemoryProtection, Meta, Times, XmlElement, XmlNode,
 };
+pub use crate::time::VaultTime;
 pub use crate::variant_dict::{VariantDictionary, VariantValue};
 
 use crate::crypto::{
@@ -466,7 +468,7 @@ fn decompress_gzip(data: &[u8], limit: usize) -> Result<Zeroizing<Vec<u8>>, Kdbx
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Utc;
+    use crate::VaultTime;
     use secrecy::SecretString;
     use uuid::Uuid;
 
@@ -569,7 +571,7 @@ mod tests {
                 uuid: icon_uuid,
                 data: vec![0x89, 0x50, 0x4E, 0x47],
                 name: Some("vault-icon".into()),
-                last_modification_time: Some(Utc::now()),
+                last_modification_time: Some(VaultTime::now()),
                 unknown_elements: Vec::new(),
             });
 
@@ -610,7 +612,7 @@ mod tests {
             let deleted_uuid = Uuid::new_v4();
             db.deleted_objects.push(DeletedObject {
                 uuid: deleted_uuid,
-                deletion_time: Utc::now(),
+                deletion_time: VaultTime::now(),
                 unknown_elements: Vec::new(),
             });
 

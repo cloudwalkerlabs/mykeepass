@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::Utc;
+use jiff::Timestamp;
 use mykeepass_core::{BackupStore, LocalBackupStore, MasterCredentials, VaultService};
 use mykeepass_kdbx::{DatabaseConfig, Entry, FIELD_PASSWORD, FIELD_TITLE};
 use mykeepass_sync::{
@@ -92,7 +92,7 @@ impl RemoteStorage for MemoryRemote {
         let files = self.files.lock().await;
         Ok(files.get(path).map(|f| RemoteMetadata {
             etag: Some(f.etag.clone()),
-            last_modified: Some(Utc::now()),
+            last_modified: Some(Timestamp::now()),
             content_length: Some(u64::try_from(f.bytes.len()).unwrap_or(0)),
         }))
     }
@@ -109,7 +109,7 @@ impl RemoteStorage for MemoryRemote {
             bytes: file.bytes.clone(),
             metadata: RemoteMetadata {
                 etag: Some(file.etag.clone()),
-                last_modified: Some(Utc::now()),
+                last_modified: Some(Timestamp::now()),
                 content_length: Some(u64::try_from(file.bytes.len()).unwrap_or(0)),
             },
         })
@@ -170,7 +170,7 @@ impl RemoteStorage for MemoryRemote {
 
         Ok(RemoteMetadata {
             etag: Some(etag),
-            last_modified: Some(Utc::now()),
+            last_modified: Some(Timestamp::now()),
             content_length: Some(len),
         })
     }
@@ -718,7 +718,7 @@ async fn local_provider_uses_lossless_merge_and_preserves_missing_target()
         .find_entry_mut(id)
         .ok_or("missing entry")?
         .times
-        .last_modification_time = Some(Utc::now() + chrono::Duration::seconds(2));
+        .last_modification_time = Some((Timestamp::now() + Duration::from_secs(2)).into());
     let bytes = external.encrypt_with_active_credentials(&mut external_db)?;
     mykeepass_kdbx::atomic_write(&target, &bytes)?;
     let mut entry = Entry::new();

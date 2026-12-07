@@ -9,6 +9,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime};
 
+use jiff::{
+    Timestamp,
+    tz::{Offset, TimeZone},
+};
 use mykeepass_app_config::{AppConfig, AppPaths, ThemePreference};
 use mykeepass_core::managed::{ManagedVault, ManagedVaultStore, StorageBinding};
 use mykeepass_core::{
@@ -2907,7 +2911,11 @@ async fn run_open_managed(
             if let Some((digest, etag)) = fetched_revision {
                 record_copy.acknowledged_digest = Some(digest);
                 record_copy.storage_revision = etag;
-                record_copy.last_success = Some(chrono::Utc::now().to_rfc3339());
+                record_copy.last_success = Some(
+                    Timestamp::now()
+                        .display_with_offset(Offset::UTC)
+                        .to_string(),
+                );
                 record_copy.initial_publication = false;
             }
             let mut cache = ProjectionCache::default();
@@ -2997,8 +3005,7 @@ async fn run_open_managed(
             .record
             .last_success
             .as_deref()
-            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-            .map(|dt| dt.with_timezone(&chrono::Utc)),
+            .and_then(|s| s.parse().ok()),
         pending_upload: initial_pending,
         target_registered: !final_managed.record.initial_publication,
     };
@@ -3151,7 +3158,9 @@ async fn execute_reconcile_cycle(params: ReconcileParams) -> Result<(), String> 
     // Refresh managed record metadata after reconciliation.
     let store_refresh = managed_copy.store.clone();
     let id_refresh = managed_copy.record.id.clone();
-    let mut last_success = sync_session.last_synced_at.map(|dt| dt.to_rfc3339());
+    let mut last_success = sync_session
+        .last_synced_at
+        .map(|dt| dt.display_with_offset(Offset::UTC).to_string());
     if let Ok(Some(updated)) = tokio::task::spawn_blocking(move || {
         store_refresh
             .list()
@@ -3367,11 +3376,11 @@ async fn run_background_sync_loop(mut ctx: BackgroundSyncContext) {
 
 fn format_last_success(timestamp: Option<&str>) -> Option<String> {
     timestamp.map(|value| {
-        chrono::DateTime::parse_from_rfc3339(value).map_or_else(
+        value.parse::<Timestamp>().map_or_else(
             |_| value.to_owned(),
             |dt| {
-                dt.with_timezone(&chrono::Local)
-                    .format("%Y-%m-%d %H:%M")
+                dt.to_zoned_datetime(TimeZone::system())
+                    .strftime("%Y-%m-%d %H:%M")
                     .to_string()
             },
         )
@@ -3379,9 +3388,13 @@ fn format_last_success(timestamp: Option<&str>) -> Option<String> {
 }
 
 fn format_sync_time(rfc3339: &str) -> String {
-    chrono::DateTime::parse_from_rfc3339(rfc3339).map_or_else(
+    rfc3339.parse::<Timestamp>().map_or_else(
         |_| rfc3339.to_owned(),
-        |dt| dt.with_timezone(&chrono::Local).format("%H:%M").to_string(),
+        |dt| {
+            dt.to_zoned_datetime(TimeZone::system())
+                .strftime("%H:%M")
+                .to_string()
+        },
     )
 }
 
