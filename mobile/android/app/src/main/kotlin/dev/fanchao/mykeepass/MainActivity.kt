@@ -8,6 +8,7 @@ import android.content.res.Configuration
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
 import android.webkit.WebResourceRequest
@@ -41,6 +42,13 @@ class MainActivity : NativeActivity() {
     private var systemBack: SystemBack? = null
 
     private external fun dispatchBackToSlint()
+    private external fun dispatchInsetsToSlint(
+        top: Int,
+        bottom: Int,
+        left: Int,
+        right: Int,
+        imeBottom: Int,
+    )
 
     fun setHandlesBack(enabled: Boolean) = runOnUiThread {
         if (!isDestroyed && handlesBack != enabled) {
@@ -153,7 +161,40 @@ class MainActivity : NativeActivity() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             systemBack = SystemBack(onBackInvokedDispatcher, ::dispatchBackToSlint)
         }
+        installWindowInsetsListener()
         updateSystemBars(resources.configuration)
+    }
+
+    private fun installWindowInsetsListener() {
+        val decorView = window.decorView
+        decorView.setOnApplyWindowInsetsListener { view, insets ->
+            forwardWindowInsets(insets)
+            view.onApplyWindowInsets(insets)
+        }
+        decorView.requestApplyInsets()
+    }
+
+    private fun forwardWindowInsets(insets: WindowInsets) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val bars = insets.getInsets(
+                WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout(),
+            )
+            val ime = insets.getInsets(WindowInsets.Type.ime())
+            dispatchInsetsToSlint(bars.top, bars.bottom, bars.left, bars.right, ime.bottom)
+        } else {
+            @Suppress("DEPRECATION")
+            val top = insets.systemWindowInsetTop
+            @Suppress("DEPRECATION")
+            val bottom = insets.systemWindowInsetBottom
+            @Suppress("DEPRECATION")
+            val left = insets.systemWindowInsetLeft
+            @Suppress("DEPRECATION")
+            val right = insets.systemWindowInsetRight
+            @Suppress("DEPRECATION")
+            val stableBottom = insets.stableInsetBottom
+            val imeBottom = if (bottom > stableBottom) bottom else 0
+            dispatchInsetsToSlint(top, stableBottom, left, right, imeBottom)
+        }
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {

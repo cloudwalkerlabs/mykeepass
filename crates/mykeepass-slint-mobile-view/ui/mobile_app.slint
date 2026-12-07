@@ -55,6 +55,8 @@ export component MobileAppWindow inherits Window {
     background: Brand.background(root.dark-mode);
     in property <length> top-inset;
     in property <length> bottom-inset;
+    in property <length> left-inset;
+    in property <length> right-inset;
     in property <length> keyboard-height;
     in property <string> theme: "system";
     out property <bool> dark-mode: root.theme == "dark" || (root.theme == "system" && Palette.color-scheme == ColorScheme.dark);
@@ -199,6 +201,7 @@ export component MobileAppWindow inherits Window {
     changed screen => { navigation.focus(); }
     changed handles-system-back => { root.system-back-availability-changed(root.handles-system-back); }
     navigation := FocusScope {
+        focus-on-click: false;
         init => { self.focus(); }
         key-pressed(event) => {
             if (event.text == Key.Escape && root.handles-system-back) {
@@ -210,8 +213,8 @@ export component MobileAppWindow inherits Window {
         VerticalLayout {
             padding-top: max(root.safe-area-insets.top, root.top-inset) + 8px;
             padding-bottom: max(max(root.safe-area-insets.bottom, root.bottom-inset), max(root.virtual-keyboard-size.height, root.keyboard-height)) + 10px;
-            padding-left: root.safe-area-insets.left + 16px;
-            padding-right: root.safe-area-insets.right + 16px;
+            padding-left: max(root.safe-area-insets.left, root.left-inset) + 16px;
+            padding-right: max(root.safe-area-insets.right, root.right-inset) + 16px;
             spacing: 10px;
 
             HorizontalLayout {
