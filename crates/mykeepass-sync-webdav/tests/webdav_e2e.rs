@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use mykeepass_core::{BackupStore, LocalBackupStore, MasterCredentials, VaultService};
 use mykeepass_kdbx::{DatabaseConfig, Entry, FIELD_PASSWORD, FIELD_TITLE};
 use mykeepass_sync::{
@@ -56,7 +56,7 @@ enum ServerAuth {
 struct DavResource {
     bytes: Vec<u8>,
     etag: String,
-    last_modified: DateTime<Utc>,
+    last_modified: Timestamp,
     version: u64,
 }
 
@@ -93,7 +93,7 @@ impl DavServerState {
             DavResource {
                 bytes,
                 etag: etag.clone(),
-                last_modified: Utc::now(),
+                last_modified: Timestamp::now(),
                 version: next_ver,
             },
         );
@@ -356,7 +356,10 @@ async fn dispatch_dav(
             let Some(res) = files.get(path) else {
                 return ("404 Not Found".into(), Vec::new(), Vec::new());
             };
-            let last_mod = res.last_modified.to_rfc2822();
+            let last_mod = res
+                .last_modified
+                .strftime("%a, %d %b %Y %H:%M:%S GMT")
+                .to_string();
             let xml = format!(
                 r#"<?xml version="1.0" encoding="utf-8"?>
 <d:multistatus xmlns:d="DAV:">
@@ -393,7 +396,12 @@ async fn dispatch_dav(
                 "200 OK".into(),
                 vec![
                     ("ETag".into(), res.etag.clone()),
-                    ("Last-Modified".into(), res.last_modified.to_rfc2822()),
+                    (
+                        "Last-Modified".into(),
+                        res.last_modified
+                            .strftime("%a, %d %b %Y %H:%M:%S GMT")
+                            .to_string(),
+                    ),
                 ],
                 Vec::new(),
             )
@@ -407,7 +415,12 @@ async fn dispatch_dav(
                 "200 OK".into(),
                 vec![
                     ("ETag".into(), res.etag.clone()),
-                    ("Last-Modified".into(), res.last_modified.to_rfc2822()),
+                    (
+                        "Last-Modified".into(),
+                        res.last_modified
+                            .strftime("%a, %d %b %Y %H:%M:%S GMT")
+                            .to_string(),
+                    ),
                     ("Content-Type".into(), "application/octet-stream".into()),
                 ],
                 res.bytes.clone(),
@@ -441,7 +454,7 @@ async fn dispatch_dav(
             let existed = files.contains_key(path);
             let next_ver = files.get(path).map_or(1, |f| f.version + 1);
             let etag = format!("\"etag-{next_ver}\"");
-            let now = Utc::now();
+            let now = Timestamp::now();
             files.insert(
                 path.to_owned(),
                 DavResource {
@@ -460,7 +473,10 @@ async fn dispatch_dav(
                 status.into(),
                 vec![
                     ("ETag".into(), etag),
-                    ("Last-Modified".into(), now.to_rfc2822()),
+                    (
+                        "Last-Modified".into(),
+                        now.strftime("%a, %d %b %Y %H:%M:%S GMT").to_string(),
+                    ),
                 ],
                 Vec::new(),
             )
@@ -492,7 +508,7 @@ async fn dispatch_dav(
                 .get(&dest_path)
                 .map_or(src.version + 1, |f| f.version + 1);
             let etag = format!("\"etag-{next_ver}\"");
-            let now = Utc::now();
+            let now = Timestamp::now();
             files.insert(
                 dest_path,
                 DavResource {
@@ -506,7 +522,10 @@ async fn dispatch_dav(
                 "201 Created".into(),
                 vec![
                     ("ETag".into(), etag),
-                    ("Last-Modified".into(), now.to_rfc2822()),
+                    (
+                        "Last-Modified".into(),
+                        now.strftime("%a, %d %b %Y %H:%M:%S GMT").to_string(),
+                    ),
                 ],
                 Vec::new(),
             )
@@ -1079,7 +1098,8 @@ async fn storage_provider_conformance(
     common.set_protected_field(FIELD_PASSWORD, SecretString::from("base"));
     let common_id = local.add_entry(root, common)?;
     let mut deleted = Entry::new();
-    deleted.times = mykeepass_kdbx::Times::now_at(Utc::now() - chrono::Duration::hours(1));
+    deleted.times =
+        mykeepass_kdbx::Times::now_at((Timestamp::now() - Duration::from_secs(3600)).into());
     let deleted_id = local.add_entry(root, deleted)?;
     local.save_as(private)?;
     let base = std::fs::read(private)?;

@@ -15,13 +15,14 @@ use std::io::Cursor;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use chrono::{DateTime, SecondsFormat, TimeZone, Utc};
+use jiff::{SignedDuration, civil::DateTime, fmt::temporal::Pieces};
 use quick_xml::events::{BytesCData, BytesDecl, BytesEnd, BytesStart, BytesText, Event};
 use quick_xml::{Reader, Writer};
 use secrecy::{ExposeSecret, SecretString};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+use crate::VaultTime;
 use crate::crypto::InnerStreamCipher;
 use crate::error::KdbxError;
 use crate::header::FormatVersion;
@@ -135,7 +136,7 @@ pub fn parse_xml(
         }
     }
 
-    let meta = meta.unwrap_or_else(|| Meta::new(Utc::now()));
+    let meta = meta.unwrap_or_else(|| Meta::new(VaultTime::now()));
     let root = root_group.ok_or_else(|| KdbxError::Xml("missing <Root><Group> element".into()))?;
 
     Ok(ParsedXmlDocument {
@@ -355,7 +356,7 @@ fn format_uuid(uuid: Uuid) -> String {
     BASE64.encode(uuid.as_bytes())
 }
 
-fn parse_timestamp(text: &str) -> Result<Option<DateTime<Utc>>, KdbxError> {
+fn parse_timestamp(text: &str) -> Result<Option<VaultTime>, KdbxError> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Ok(None);
@@ -363,10 +364,17 @@ fn parse_timestamp(text: &str) -> Result<Option<DateTime<Utc>>, KdbxError> {
 
     // Try ISO-8601 / RFC 3339 first (KDBX 3.1).
     if trimmed.contains('-') && trimmed.contains('T') {
-        let dt = DateTime::parse_from_rfc3339(trimmed)
-            .map_err(|e| KdbxError::Xml(format!("invalid ISO-8601 timestamp {trimmed:?}: {e}")))?
-            .with_timezone(&Utc);
-        return Ok(Some(dt));
+        let pieces = Pieces::parse(trimmed)
+            .map_err(|e| KdbxError::Xml(format!("invalid ISO-8601 timestamp {trimmed:?}: {e}")))?;
+        let (Some(time), Some(offset)) = (pieces.time(), pieces.to_numeric_offset()) else {
+            return Err(KdbxError::Xml(format!(
+                "ISO-8601 timestamp requires a time and offset: {trimmed:?}"
+            )));
+        };
+        let utc = DateTime::from_parts(pieces.date(), time)
+            .checked_sub(SignedDuration::from_secs(i64::from(offset.seconds())))
+            .map_err(|e| KdbxError::Xml(format!("invalid ISO-8601 timestamp {trimmed:?}: {e}")))?;
+        return Ok(Some(VaultTime::from_utc(utc)));
     }
 
     // Otherwise decode KDBX 4 base64-encoded 8-byte LE i64 seconds since 0001-01-01T00:00:00Z.
@@ -380,19 +388,17 @@ fn parse_timestamp(text: &str) -> Result<Option<DateTime<Utc>>, KdbxError> {
     })?;
     let kdbx_secs = i64::from_le_bytes(arr);
     let unix_secs = kdbx_secs.saturating_sub(KEEPASS_UNIX_EPOCH_OFFSET_SECS);
-    let dt = Utc
-        .timestamp_opt(unix_secs, 0)
-        .single()
-        .ok_or_else(|| KdbxError::Xml(format!("timestamp out of range: {unix_secs}")))?;
+    let dt = VaultTime::from_unix_seconds(unix_secs)
+        .map_err(|e| KdbxError::Xml(format!("timestamp out of range: {unix_secs}: {e}")))?;
     Ok(Some(dt))
 }
 
-fn format_timestamp(dt: DateTime<Utc>, version: FormatVersion) -> String {
+fn format_timestamp(dt: VaultTime, version: FormatVersion) -> String {
     match version {
-        FormatVersion::V3_1 => dt.to_rfc3339_opts(SecondsFormat::Secs, true),
+        FormatVersion::V3_1 => dt.as_utc().strftime("%Y-%m-%dT%H:%M:%SZ").to_string(),
         FormatVersion::V4_0 | FormatVersion::V4_1 => {
             let kdbx_secs = dt
-                .timestamp()
+                .unix_seconds()
                 .saturating_add(KEEPASS_UNIX_EPOCH_OFFSET_SECS);
             BASE64.encode(kdbx_secs.to_le_bytes())
         }
@@ -404,7 +410,7 @@ fn decode_meta(
     el: XmlElement,
     remaining_expansion: &mut usize,
 ) -> Result<(Meta, BTreeMap<usize, (Vec<u8>, bool)>), KdbxError> {
-    let mut meta = Meta::new(Utc::now());
+    let mut meta = Meta::new(VaultTime::now());
     // Clear default timestamps so absent fields stay None unless present in XML.
     meta.database_name_changed = None;
     meta.database_description_changed = None;
@@ -683,7 +689,7 @@ fn decode_deleted_objects(el: XmlElement) -> Result<Vec<DeletedObject>, KdbxErro
             continue;
         }
         let mut uuid = Uuid::nil();
-        let mut deletion_time = Utc::now();
+        let mut deletion_time = VaultTime::now();
         let mut unknown_elements = Vec::new();
 
         for sub_node in child.children {
@@ -1067,7 +1073,7 @@ fn write_text_element(
 fn write_opt_timestamp(
     writer: &mut Writer<Cursor<Vec<u8>>>,
     tag: &str,
-    dt: Option<DateTime<Utc>>,
+    dt: Option<VaultTime>,
     version: FormatVersion,
 ) -> Result<(), KdbxError> {
     if let Some(dt) = dt {
@@ -1693,5 +1699,45 @@ fn remap_v3_entry_refs(entry: &mut Entry, map: &std::collections::HashMap<usize,
     }
     for hist in &mut entry.history {
         remap_v3_entry_refs(hist, map);
+    }
+}
+
+#[cfg(test)]
+mod timestamp_tests {
+    use super::{BASE64, Engine, FormatVersion, KdbxError, format_timestamp, parse_timestamp};
+
+    #[test]
+    fn kee_pass_date_range_round_trips() -> Result<(), KdbxError> {
+        for (text, seconds) in [
+            ("0001-01-01T00:00:00Z", 0_i64),
+            ("1970-01-01T00:00:00Z", 62_135_596_800),
+            ("9999-12-31T23:59:59Z", 315_537_897_599),
+        ] {
+            let wire = BASE64.encode(seconds.to_le_bytes());
+            let iso_date = parse_timestamp(text)?;
+            assert_eq!(parse_timestamp(&wire)?, iso_date);
+            let date = iso_date.ok_or_else(|| KdbxError::Xml("missing test timestamp".into()))?;
+            assert_eq!(format_timestamp(date, FormatVersion::V3_1), text);
+            assert_eq!(format_timestamp(date, FormatVersion::V4_0), wire);
+            assert_eq!(format_timestamp(date, FormatVersion::V4_1), wire);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fractional_pre_epoch_time_uses_the_containing_utc_second() -> Result<(), KdbxError> {
+        let date = parse_timestamp("1970-01-01T00:59:59.750+01:00")?
+            .ok_or_else(|| KdbxError::Xml("missing test timestamp".into()))?;
+        assert_eq!(date.unix_seconds(), -1);
+        assert_eq!(date.as_utc().subsec_nanosecond(), 750_000_000);
+        assert_eq!(
+            format_timestamp(date, FormatVersion::V4_1),
+            BASE64.encode(62_135_596_799_i64.to_le_bytes())
+        );
+        assert_eq!(
+            format_timestamp(date, FormatVersion::V3_1),
+            "1969-12-31T23:59:59Z"
+        );
+        Ok(())
     }
 }

@@ -12,7 +12,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use mykeepass_core::{BackupStore, VaultService};
 use mykeepass_merge::MergeOptions;
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
@@ -49,7 +49,7 @@ pub struct SyncSnapshot {
     /// Current state of the sync state machine.
     pub status: SyncStatus,
     /// Timestamp of the last successful sync.
-    pub last_sync_at: Option<DateTime<Utc>>,
+    pub last_sync_at: Option<Timestamp>,
     /// Outcome of the last successful sync.
     pub last_outcome: Option<SyncOutcome>,
     /// Human-readable message for the most recent error, if any.
@@ -57,7 +57,7 @@ pub struct SyncSnapshot {
     /// Number of consecutive transient sync failures (drives exponential backoff).
     pub consecutive_failures: u32,
     /// Next scheduled retry time when in [`SyncStatus::OfflineBackoff`].
-    pub next_retry_at: Option<DateTime<Utc>>,
+    pub next_retry_at: Option<Timestamp>,
     /// `true` if local changes are queued waiting to be uploaded.
     pub pending_local_changes: bool,
 }
@@ -475,9 +475,7 @@ impl OrchestratorRunner {
                     .config
                     .backoff_delay(self.snapshot.consecutive_failures);
                 let next_instant = Instant::now() + delay;
-                let next_utc = chrono::Duration::from_std(delay)
-                    .ok()
-                    .map(|d| Utc::now() + d);
+                let next_utc = Timestamp::now().checked_add(delay).ok();
 
                 warn!(
                     failures = self.snapshot.consecutive_failures,

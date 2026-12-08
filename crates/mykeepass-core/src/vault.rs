@@ -5,10 +5,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use chrono::Utc;
 use mykeepass_kdbx::{
     BinaryAttachment, BinaryRef, CompositeKey, Database, DatabaseConfig, DeletedObject, Entry,
-    FormatVersion, Group, KeyFile,
+    FormatVersion, Group, KeyFile, VaultTime,
 };
 use secrecy::SecretString;
 use sha2::{Digest, Sha256};
@@ -389,7 +388,7 @@ impl VaultService {
     ) -> Result<(), VaultError> {
         let unlocked = self.state.as_mut().ok_or(VaultError::Locked)?;
         unlocked.credentials = new_credentials;
-        unlocked.database.meta.master_key_changed = Some(Utc::now());
+        unlocked.database.meta.master_key_changed = Some(VaultTime::now());
         unlocked.mark_dirty();
         Ok(())
     }
@@ -658,7 +657,7 @@ impl VaultService {
             .find_group_mut(group_uuid)
             .ok_or(VaultError::GroupNotFound(group_uuid))?;
         group.name = new_name.into();
-        group.times.touch_modified(Utc::now());
+        group.times.touch_modified(VaultTime::now());
         unlocked.mark_dirty();
         Ok(())
     }
@@ -704,7 +703,7 @@ impl VaultService {
             remove_group_recursive(&mut unlocked.database.root, group_uuid)
                 .ok_or(VaultError::GroupNotFound(group_uuid))?;
         group.previous_parent_group = Some(old_parent_uuid);
-        group.times.touch_moved(Utc::now());
+        group.times.touch_moved(VaultTime::now());
 
         let dest = unlocked
             .database
@@ -740,7 +739,7 @@ impl VaultService {
             remove_group_recursive(&mut unlocked.database.root, group_uuid)
                 .ok_or(VaultError::GroupNotFound(group_uuid))?;
 
-        let now = Utc::now();
+        let now = VaultTime::now();
         if use_recycle_bin {
             let bin_uuid = ensure_recycle_bin(&mut unlocked.database, now);
             group.previous_parent_group = Some(old_parent_uuid);
@@ -785,7 +784,7 @@ impl VaultService {
         }
         let entries = std::mem::take(&mut bin.entries);
         let groups = std::mem::take(&mut bin.groups);
-        let now = Utc::now();
+        let now = VaultTime::now();
         bin.times.touch_modified(now);
         let tombstones = &mut unlocked.database.deleted_objects;
         tombstones.extend(entries.into_iter().map(|entry| DeletedObject {
@@ -836,7 +835,7 @@ impl VaultService {
 
         entry.push_history_snapshot(max_items, max_size);
         updater(entry);
-        entry.times.touch_modified(Utc::now());
+        entry.times.touch_modified(VaultTime::now());
         unlocked.mark_dirty();
         Ok(())
     }
@@ -875,7 +874,7 @@ impl VaultService {
         *entry = snapshot;
         entry.uuid = original_uuid;
         entry.times.creation_time = original_creation;
-        entry.times.touch_modified(Utc::now());
+        entry.times.touch_modified(VaultTime::now());
         entry.history = preserved_history;
         entry.trim_history(max_items, max_size);
         unlocked.mark_dirty();
@@ -900,7 +899,7 @@ impl VaultService {
             remove_entry_recursive(&mut unlocked.database.root, entry_uuid)
                 .ok_or(VaultError::EntryNotFound(entry_uuid))?;
         entry.previous_parent_group = Some(old_parent_uuid);
-        entry.times.touch_moved(Utc::now());
+        entry.times.touch_moved(VaultTime::now());
 
         let dest = unlocked
             .database
@@ -927,7 +926,7 @@ impl VaultService {
             remove_entry_recursive(&mut unlocked.database.root, entry_uuid)
                 .ok_or(VaultError::EntryNotFound(entry_uuid))?;
 
-        let now = Utc::now();
+        let now = VaultTime::now();
         if use_recycle_bin {
             let bin_uuid = ensure_recycle_bin(&mut unlocked.database, now);
             entry.previous_parent_group = Some(old_parent_uuid);
@@ -986,7 +985,7 @@ impl VaultService {
         } else {
             entry.binaries.push(BinaryRef { key: name, ref_id });
         }
-        entry.times.touch_modified(Utc::now());
+        entry.times.touch_modified(VaultTime::now());
         unlocked.mark_dirty();
         Ok(ref_id)
     }
@@ -1042,7 +1041,7 @@ impl VaultService {
 
         entry.push_history_snapshot(max_items, max_size);
         entry.binaries.remove(idx);
-        entry.times.touch_modified(Utc::now());
+        entry.times.touch_modified(VaultTime::now());
         unlocked.mark_dirty();
         Ok(())
     }
@@ -1080,7 +1079,7 @@ fn build_cr_adapter(
     }
 }
 
-fn ensure_recycle_bin(db: &mut Database, now: chrono::DateTime<Utc>) -> Uuid {
+fn ensure_recycle_bin(db: &mut Database, now: VaultTime) -> Uuid {
     if !db.meta.recycle_bin_uuid.is_nil() && db.find_group(db.meta.recycle_bin_uuid).is_some() {
         return db.meta.recycle_bin_uuid;
     }
@@ -1135,11 +1134,7 @@ fn remove_entry_recursive(parent: &mut Group, target: Uuid) -> Option<(Entry, Uu
     None
 }
 
-fn record_group_tombstones(
-    group: &Group,
-    now: chrono::DateTime<Utc>,
-    out: &mut Vec<DeletedObject>,
-) {
+fn record_group_tombstones(group: &Group, now: VaultTime, out: &mut Vec<DeletedObject>) {
     for entry in &group.entries {
         out.push(DeletedObject {
             uuid: entry.uuid,

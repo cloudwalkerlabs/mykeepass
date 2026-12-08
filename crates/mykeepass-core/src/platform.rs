@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use chrono::Utc;
+use jiff::Timestamp;
 use mykeepass_kdbx::{ChallengeResponseKey, KdbxError, atomic_write};
 use rand::RngCore;
 use zeroize::Zeroizing;
@@ -159,7 +159,7 @@ impl BackupStore for LocalBackupStore {
         let dir = self.vault_dir(vault_id);
         std::fs::create_dir_all(&dir).map_err(|e| PlatformError::Backend(e.to_string()))?;
 
-        let ts = Utc::now().format("%Y%m%dT%H%M%S%.6fZ");
+        let ts = Timestamp::now().strftime("%Y%m%dT%H%M%S%.6fZ");
         let mut suffix = [0u8; 4];
         rand::rngs::OsRng.fill_bytes(&mut suffix);
         let suffix_hex = format!(

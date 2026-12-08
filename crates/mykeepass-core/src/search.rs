@@ -1,8 +1,8 @@
 //! Fast, relevance-ranked vault search honoring KDBX `EnableSearching` inheritance.
 
-use chrono::Utc;
 use mykeepass_kdbx::{
     Database, Entry, FIELD_NOTES, FIELD_PASSWORD, FIELD_TITLE, FIELD_URL, FIELD_USERNAME, Group,
+    VaultTime,
 };
 use uuid::Uuid;
 
@@ -83,7 +83,7 @@ pub fn search_database(db: &Database, query: &str, options: &SearchOptions) -> V
         None
     };
 
-    let now = Utc::now();
+    let now = VaultTime::now();
     let mut hits = Vec::new();
     let mut path_segments = Vec::new();
 
@@ -129,7 +129,7 @@ fn visit_group(
     recycle_bin_uuid: Option<Uuid>,
     tokens: &[String],
     options: &SearchOptions,
-    now: chrono::DateTime<Utc>,
+    now: VaultTime,
     path_segments: &mut Vec<String>,
     hits: &mut Vec<SearchHit>,
 ) {
@@ -188,7 +188,7 @@ fn score_entry(
     group_name_lower: &str,
     tokens: &[String],
     options: &SearchOptions,
-    now: chrono::DateTime<Utc>,
+    now: VaultTime,
 ) -> Option<u32> {
     if !options.include_expired
         && entry.times.expires

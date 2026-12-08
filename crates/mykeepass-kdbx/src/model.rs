@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use chrono::{DateTime, Utc};
+use crate::VaultTime;
 use rand::RngCore;
 use secrecy::{ExposeSecret, SecretString};
 use uuid::Uuid;
@@ -211,7 +211,7 @@ impl Database {
     /// Creates a new empty database with an explicit [`DatabaseConfig`].
     #[must_use]
     pub fn with_config(database_name: impl Into<String>, config: DatabaseConfig) -> Self {
-        let now = Utc::now();
+        let now = VaultTime::now();
         let name = database_name.into();
         let mut root = Group::new(if name.is_empty() { "Root" } else { &name });
         root.icon_id = 48; // Standard folder icon in KeePass
@@ -287,21 +287,21 @@ pub struct Meta {
     /// Database display name.
     pub database_name: String,
     /// Timestamp when `database_name` was last changed.
-    pub database_name_changed: Option<DateTime<Utc>>,
+    pub database_name_changed: Option<VaultTime>,
     /// Database description.
     pub database_description: String,
     /// Timestamp when `database_description` was last changed.
-    pub database_description_changed: Option<DateTime<Utc>>,
+    pub database_description_changed: Option<VaultTime>,
     /// Default username for new entries.
     pub default_user_name: String,
     /// Timestamp when `default_user_name` was last changed.
-    pub default_user_name_changed: Option<DateTime<Utc>>,
+    pub default_user_name_changed: Option<VaultTime>,
     /// Maintenance history retention period in days.
     pub maintenance_history_days: u32,
     /// Optional hex database accent color.
     pub color: String,
     /// Timestamp when master key was last changed.
-    pub master_key_changed: Option<DateTime<Utc>>,
+    pub master_key_changed: Option<VaultTime>,
     /// Recommended master key change interval in days (`-1` = disabled).
     pub master_key_change_rec: i64,
     /// Forced master key change interval in days (`-1` = disabled).
@@ -317,11 +317,11 @@ pub struct Meta {
     /// UUID of the recycle bin group (`Uuid::nil()` if not yet created).
     pub recycle_bin_uuid: Uuid,
     /// Timestamp when recycle bin settings were last changed.
-    pub recycle_bin_changed: Option<DateTime<Utc>>,
+    pub recycle_bin_changed: Option<VaultTime>,
     /// UUID of the entry templates group (`Uuid::nil()` if unset).
     pub entry_templates_group: Uuid,
     /// Timestamp when entry templates group was last changed.
-    pub entry_templates_group_changed: Option<DateTime<Utc>>,
+    pub entry_templates_group_changed: Option<VaultTime>,
     /// Maximum history items retained per entry (`-1` = unlimited).
     pub history_max_items: i32,
     /// Maximum history size in bytes per entry (`-1` = unlimited).
@@ -331,7 +331,7 @@ pub struct Meta {
     /// UUID of the last top visible group.
     pub last_top_visible_group: Uuid,
     /// KDBX 4.1 settings modification timestamp.
-    pub settings_changed: Option<DateTime<Utc>>,
+    pub settings_changed: Option<VaultTime>,
     /// `<CustomData>` key-value items on `<Meta>`.
     pub custom_data: CustomData,
     /// Any unrecognized XML elements inside `<Meta>` preserved losslessly.
@@ -341,7 +341,7 @@ pub struct Meta {
 impl Meta {
     /// Creates a new `<Meta>` block with standard KeePassXC-compatible defaults.
     #[must_use]
-    pub fn new(now: DateTime<Utc>) -> Self {
+    pub fn new(now: VaultTime) -> Self {
         Self {
             generator: "MyKeePass".into(),
             database_name: String::new(),
@@ -415,7 +415,7 @@ pub struct CustomIcon {
     /// Optional KDBX 4.1 icon display name.
     pub name: Option<String>,
     /// Optional KDBX 4.1 last modification timestamp.
-    pub last_modification_time: Option<DateTime<Utc>>,
+    pub last_modification_time: Option<VaultTime>,
     /// Any unrecognized XML elements inside `<Icon>`.
     pub unknown_elements: Vec<XmlElement>,
 }
@@ -449,7 +449,7 @@ impl CustomData {
     pub fn set(&mut self, key: impl Into<String>, value: impl Into<String>) {
         let key = key.into();
         let value = value.into();
-        let now = Some(Utc::now());
+        let now = Some(VaultTime::now());
         if let Some(item) = self.items.iter_mut().find(|i| i.key == key) {
             item.value = value;
             item.last_modification_time = now;
@@ -478,7 +478,7 @@ pub struct CustomDataItem {
     /// Item value.
     pub value: String,
     /// Optional KDBX 4.1 last modification timestamp.
-    pub last_modification_time: Option<DateTime<Utc>>,
+    pub last_modification_time: Option<VaultTime>,
     /// Any unrecognized XML elements inside `<Item>`.
     pub unknown_elements: Vec<XmlElement>,
 }
@@ -487,19 +487,19 @@ pub struct CustomDataItem {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Times {
     /// Creation timestamp.
-    pub creation_time: Option<DateTime<Utc>>,
+    pub creation_time: Option<VaultTime>,
     /// Last modification timestamp.
-    pub last_modification_time: Option<DateTime<Utc>>,
+    pub last_modification_time: Option<VaultTime>,
     /// Last access timestamp.
-    pub last_access_time: Option<DateTime<Utc>>,
+    pub last_access_time: Option<VaultTime>,
     /// Expiry timestamp.
-    pub expiry_time: Option<DateTime<Utc>>,
+    pub expiry_time: Option<VaultTime>,
     /// Whether expiry is enforced.
     pub expires: bool,
     /// Access/usage counter.
     pub usage_count: u64,
     /// Last parent-group move timestamp.
-    pub location_changed: Option<DateTime<Utc>>,
+    pub location_changed: Option<VaultTime>,
     /// Any unrecognized XML elements inside `<Times>`.
     pub unknown_elements: Vec<XmlElement>,
 }
@@ -507,7 +507,7 @@ pub struct Times {
 impl Times {
     /// Creates a new `<Times>` block stamped with `now`.
     #[must_use]
-    pub const fn now_at(now: DateTime<Utc>) -> Self {
+    pub const fn now_at(now: VaultTime) -> Self {
         Self {
             creation_time: Some(now),
             last_modification_time: Some(now),
@@ -521,13 +521,13 @@ impl Times {
     }
 
     /// Updates `last_modification_time` and `last_access_time` to `now`.
-    pub const fn touch_modified(&mut self, now: DateTime<Utc>) {
+    pub const fn touch_modified(&mut self, now: VaultTime) {
         self.last_modification_time = Some(now);
         self.last_access_time = Some(now);
     }
 
     /// Updates `location_changed` and `last_modification_time` to `now`.
-    pub const fn touch_moved(&mut self, now: DateTime<Utc>) {
+    pub const fn touch_moved(&mut self, now: VaultTime) {
         self.location_changed = Some(now);
         self.last_modification_time = Some(now);
     }
@@ -535,7 +535,7 @@ impl Times {
 
 impl Default for Times {
     fn default() -> Self {
-        Self::now_at(Utc::now())
+        Self::now_at(VaultTime::now())
     }
 }
 
@@ -961,7 +961,7 @@ pub struct DeletedObject {
     /// UUID of the permanently deleted group, entry, or custom icon.
     pub uuid: Uuid,
     /// UTC timestamp of deletion.
-    pub deletion_time: DateTime<Utc>,
+    pub deletion_time: VaultTime,
     /// Any unrecognized XML elements inside `<DeletedObject>`.
     pub unknown_elements: Vec<XmlElement>,
 }

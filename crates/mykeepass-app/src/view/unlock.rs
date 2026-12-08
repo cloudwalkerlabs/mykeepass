@@ -500,9 +500,9 @@ fn chooser(app: &MyKeePassApp) -> Element<'_, Message> {
                             "Last success: {}",
                             entry.record.last_success.as_deref().map_or_else(
                                 || "Never".into(),
-                                |value| chrono::DateTime::parse_from_rfc3339(value).map_or_else(
+                                |value| value.parse::<jiff::Timestamp>().map_or_else(
                                     |_| value.to_owned(),
-                                    |time| time.format("%Y-%m-%d %H:%M UTC").to_string()
+                                    |time| time.strftime("%Y-%m-%d %H:%M UTC").to_string()
                                 )
                             )
                         ))

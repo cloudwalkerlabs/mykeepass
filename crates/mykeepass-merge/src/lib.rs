@@ -116,20 +116,20 @@ pub fn merge_databases_with_options(
 
 #[cfg(test)]
 mod tests {
-    use chrono::{TimeZone, Utc};
+    use jiff::Timestamp;
     use mykeepass_kdbx::{
         BinaryRef, CustomIcon, Database, DatabaseConfig, DeletedObject, Entry, FIELD_PASSWORD,
-        FIELD_TITLE, Group, XmlElement, XmlNode,
+        FIELD_TITLE, Group, VaultTime, XmlElement, XmlNode,
     };
     use secrecy::SecretString;
     use uuid::Uuid;
 
     use super::*;
 
-    fn ts(secs: i64) -> chrono::DateTime<Utc> {
-        Utc.timestamp_opt(secs, 0)
-            .single()
-            .unwrap_or(chrono::DateTime::<Utc>::UNIX_EPOCH)
+    fn ts(secs: i64) -> VaultTime {
+        Timestamp::from_second(secs)
+            .unwrap_or(Timestamp::UNIX_EPOCH)
+            .into()
     }
 
     fn make_base_db() -> Database {

@@ -303,6 +303,7 @@ mykeepass/
 ### 4.1 Lossless KDBX 4.0/4.1 Codec (`mykeepass-kdbx`)
 
 - **Formats:** Full KDBX 4.0/4.1 read/write (Argon2d, Argon2id, AES-256-CBC, ChaCha20, Twofish; inner stream ChaCha20 & Salsa20; GZip compression); KDBX 3.1 read and safe upgrade to 4.1.
+- **Timestamps:** Vault dates use Jiff calendar fields in UTC to cover the full KeePass date range through year 9999. KDBX 4 keeps its little-endian seconds since 0001-01-01, and sync uses Jiff instants with RFC 3339 for persisted sync status.
 - **Composite keys:** Master Password + Keyfiles (v1/v2 XML with SHA-256 verification, 32-byte raw, 64-byte hex, arbitrary file hash). The codec also retains Hardware HMAC-SHA1 Challenge-Response hooks for future adapters; the desktop does not supply a hardware-token backend.
 - **Lossless round-tripping:** Preserves unrecognized XML elements/attributes, `CustomData` (`KeePassXC-Browser Settings`), `KPEX_PASSKEY_*`, custom icons, `History`, and `DeletedObjects`.
 - **File attachments (`<Binaries>`):** Inner header binary pool with SHA-256 deduplication and unreferenced-blob GC on save.

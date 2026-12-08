@@ -1,7 +1,7 @@
 //! Pure-Rust WebDAV `PROPFIND` XML request builder and `207 Multi-Status`
 //! response parser built on `quick-xml`.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use mykeepass_sync::{RemoteMetadata, SyncError};
 use quick_xml::Reader;
 use quick_xml::events::Event;
@@ -148,17 +148,14 @@ fn record_prop_text(tag: &str, text: &str, propstat: &mut PropstatState) {
     }
 }
 
-/// Parses an HTTP-date string (RFC 7231 / RFC 2822 / RFC 3339) into UTC [`DateTime`].
+/// Parses an HTTP-date string (RFC 7231 / RFC 2822 / RFC 3339) into a UTC [`Timestamp`].
 #[must_use]
-pub fn parse_http_date(raw: &str) -> Option<DateTime<Utc>> {
+pub fn parse_http_date(raw: &str) -> Option<Timestamp> {
     let trimmed = raw.trim();
-    if let Ok(dt) = DateTime::parse_from_rfc2822(trimmed) {
-        return Some(dt.with_timezone(&Utc));
-    }
-    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
-        return Some(dt.with_timezone(&Utc));
-    }
-    None
+    jiff::fmt::rfc2822::DateTimeParser::new()
+        .parse_timestamp(trimmed)
+        .or_else(|_| trimmed.parse())
+        .ok()
 }
 
 fn local_name_string(bytes: &[u8]) -> String {
@@ -176,6 +173,16 @@ fn is_http_200_status(status_line: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_http_dates_and_rfc3339_offsets() -> Result<(), jiff::Error> {
+        let expected = Some("1994-11-06T08:49:37Z".parse::<Timestamp>()?);
+        assert_eq!(parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT"), expected);
+        assert_eq!(parse_http_date("Sun, 06 Nov 1994 10:49:37 +0200"), expected);
+        assert_eq!(parse_http_date("1994-11-06T10:49:37+02:00"), expected);
+        assert_eq!(parse_http_date("invalid"), None);
+        Ok(())
+    }
 
     #[test]
     fn parses_nextcloud_style_multistatus_and_ignores_404_propstat() -> Result<(), SyncError> {

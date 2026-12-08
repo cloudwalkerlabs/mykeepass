@@ -3,10 +3,10 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use chrono::{DateTime, Utc};
 use mykeepass_kdbx::{
     BinaryPool, CustomData, CustomDataItem, CustomIcon, Database, DatabaseConfig, DeletedObject,
-    Entry, FormatVersion, Group, Meta, Times, UnknownHeaderField, VariantDictionary, XmlElement,
+    Entry, FormatVersion, Group, Meta, Times, UnknownHeaderField, VariantDictionary, VaultTime,
+    XmlElement,
 };
 use uuid::Uuid;
 
@@ -290,7 +290,7 @@ fn merge_tombstones(
 /// (`DeletionTime > LastModificationTime`).
 fn tombstone_dominates(
     tombstone: &DeletedObject,
-    last_modification_time: Option<DateTime<Utc>>,
+    last_modification_time: Option<VaultTime>,
 ) -> bool {
     match last_modification_time {
         Some(mtime) => tombstone.deletion_time > mtime,
@@ -312,7 +312,7 @@ enum ParentSource {
 struct PreferredParent {
     parent_uuid: Uuid,
     source: ParentSource,
-    location_changed: Option<DateTime<Utc>>,
+    location_changed: Option<VaultTime>,
 }
 
 fn resolve_groups(
@@ -735,7 +735,7 @@ fn merge_two_entries(
 
     // Deduplicate by (last_modification_time, content_digest), also excluding
     // any snapshot identical to the active winning entry.
-    let mut deduped: BTreeMap<(Option<DateTime<Utc>>, [u8; 32]), Entry> = BTreeMap::new();
+    let mut deduped: BTreeMap<(Option<VaultTime>, [u8; 32]), Entry> = BTreeMap::new();
     for snap in candidates {
         let key = (
             snap.times.last_modification_time,
@@ -962,7 +962,7 @@ fn merge_recycle_bin(
     local: &Meta,
     remote: &Meta,
     surviving_groups: &BTreeSet<Uuid>,
-) -> (bool, Uuid, Option<DateTime<Utc>>) {
+) -> (bool, Uuid, Option<VaultTime>) {
     let pick_remote = match cmp_opt_time(local.recycle_bin_changed, remote.recycle_bin_changed) {
         Ordering::Less => true,
         Ordering::Greater => false,
@@ -1000,7 +1000,7 @@ fn merge_templates_group(
     local: &Meta,
     remote: &Meta,
     surviving_groups: &BTreeSet<Uuid>,
-) -> (Uuid, Option<DateTime<Utc>>) {
+) -> (Uuid, Option<VaultTime>) {
     let pick_remote = match cmp_opt_time(
         local.entry_templates_group_changed,
         remote.entry_templates_group_changed,
@@ -1045,10 +1045,10 @@ fn meta_settings_tiebreak(meta: &Meta) -> (i32, i64, u32, &str, i64, i64) {
 
 fn pick_timestamped_string(
     local_val: &str,
-    local_time: Option<DateTime<Utc>>,
+    local_time: Option<VaultTime>,
     remote_val: &str,
-    remote_time: Option<DateTime<Utc>>,
-) -> (String, Option<DateTime<Utc>>) {
+    remote_time: Option<VaultTime>,
+) -> (String, Option<VaultTime>) {
     match cmp_opt_time(local_time, remote_time) {
         Ordering::Less => (remote_val.to_owned(), remote_time),
         Ordering::Greater => (local_val.to_owned(), local_time),
@@ -1234,14 +1234,14 @@ fn merge_times(local: &Times, remote: &Times, pick_remote: bool) -> Times {
 #[allow(clippy::too_many_arguments)]
 fn resolve_parent_move(
     local_parent: Uuid,
-    local_loc_time: Option<DateTime<Utc>>,
-    local_mtime: Option<DateTime<Utc>>,
+    local_loc_time: Option<VaultTime>,
+    local_mtime: Option<VaultTime>,
     local_prev_parent: Option<Uuid>,
     remote_parent: Uuid,
-    remote_loc_time: Option<DateTime<Utc>>,
-    remote_mtime: Option<DateTime<Utc>>,
+    remote_loc_time: Option<VaultTime>,
+    remote_mtime: Option<VaultTime>,
     remote_prev_parent: Option<Uuid>,
-) -> (Uuid, ParentSource, Option<DateTime<Utc>>, Option<Uuid>) {
+) -> (Uuid, ParentSource, Option<VaultTime>, Option<Uuid>) {
     let pick_remote = match cmp_opt_time(local_loc_time, remote_loc_time) {
         Ordering::Less => true,
         Ordering::Greater => false,
@@ -1275,7 +1275,7 @@ fn resolve_parent_move(
     }
 }
 
-fn cmp_opt_time(a: Option<DateTime<Utc>>, b: Option<DateTime<Utc>>) -> Ordering {
+fn cmp_opt_time(a: Option<VaultTime>, b: Option<VaultTime>) -> Ordering {
     match (a, b) {
         (Some(ta), Some(tb)) => ta.cmp(&tb),
         (Some(_), None) => Ordering::Greater,
@@ -1284,7 +1284,7 @@ fn cmp_opt_time(a: Option<DateTime<Utc>>, b: Option<DateTime<Utc>>) -> Ordering 
     }
 }
 
-fn max_opt_time(a: Option<DateTime<Utc>>, b: Option<DateTime<Utc>>) -> Option<DateTime<Utc>> {
+fn max_opt_time(a: Option<VaultTime>, b: Option<VaultTime>) -> Option<VaultTime> {
     match (a, b) {
         (Some(ta), Some(tb)) => Some(ta.max(tb)),
         (Some(t), None) | (None, Some(t)) => Some(t),
@@ -1292,7 +1292,7 @@ fn max_opt_time(a: Option<DateTime<Utc>>, b: Option<DateTime<Utc>>) -> Option<Da
     }
 }
 
-fn min_opt_time(a: Option<DateTime<Utc>>, b: Option<DateTime<Utc>>) -> Option<DateTime<Utc>> {
+fn min_opt_time(a: Option<VaultTime>, b: Option<VaultTime>) -> Option<VaultTime> {
     match (a, b) {
         (Some(ta), Some(tb)) => Some(ta.min(tb)),
         (Some(t), None) | (None, Some(t)) => Some(t),

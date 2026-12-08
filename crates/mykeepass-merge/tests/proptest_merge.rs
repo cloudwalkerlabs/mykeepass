@@ -4,10 +4,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use chrono::{DateTime, TimeZone, Utc};
+use jiff::Timestamp;
 use mykeepass_kdbx::{
     BinaryPool, BinaryRef, Database, DatabaseConfig, DeletedObject, Entry, FIELD_NOTES,
-    FIELD_PASSWORD, FIELD_TITLE, FIELD_USERNAME, Group, Times,
+    FIELD_PASSWORD, FIELD_TITLE, FIELD_USERNAME, Group, Times, VaultTime,
 };
 use mykeepass_merge::{MergeError, MergeReport, merge_databases};
 use proptest::prelude::*;
@@ -21,10 +21,10 @@ fn fixed_uuid(idx: u8) -> Uuid {
     ])
 }
 
-fn ts(secs: i64) -> DateTime<Utc> {
-    Utc.timestamp_opt(1_700_000_000 + secs, 0)
-        .single()
-        .unwrap_or(DateTime::<Utc>::UNIX_EPOCH)
+fn ts(secs: i64) -> VaultTime {
+    Timestamp::from_second(1_700_000_000 + secs)
+        .unwrap_or(Timestamp::UNIX_EPOCH)
+        .into()
 }
 
 #[derive(Debug, Clone)]
@@ -302,7 +302,7 @@ fn build_database(spec: &GenDbSpec, unlimited_history: bool) -> Database {
 /// Resolved semantic view of an entry (independent of `BinaryPool` numbering).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct SemanticEntrySnapshot {
-    mtime: Option<DateTime<Utc>>,
+    mtime: Option<VaultTime>,
     title: Option<String>,
     username: Option<String>,
     password: Option<String>,
@@ -495,13 +495,13 @@ proptest! {
         }
 
         // Same tombstones.
-        let ab_tombs: BTreeMap<Uuid, DateTime<Utc>> = ab
+        let ab_tombs: BTreeMap<Uuid, VaultTime> = ab
             .database
             .deleted_objects
             .iter()
             .map(|d| (d.uuid, d.deletion_time))
             .collect();
-        let ba_tombs: BTreeMap<Uuid, DateTime<Utc>> = ba
+        let ba_tombs: BTreeMap<Uuid, VaultTime> = ba
             .database
             .deleted_objects
             .iter()
@@ -530,14 +530,14 @@ proptest! {
             .map_err(TestCaseError::fail)?;
 
         // Compute max tombstone time per UUID from inputs.
-        let mut max_tomb: BTreeMap<Uuid, DateTime<Utc>> = BTreeMap::new();
+        let mut max_tomb: BTreeMap<Uuid, VaultTime> = BTreeMap::new();
         for t in a.deleted_objects.iter().chain(b.deleted_objects.iter()) {
             max_tomb
                 .entry(t.uuid)
                 .and_modify(|dt| *dt = (*dt).max(t.deletion_time))
                 .or_insert(t.deletion_time);
         }
-        let merged_tombs: BTreeMap<Uuid, DateTime<Utc>> = merged
+        let merged_tombs: BTreeMap<Uuid, VaultTime> = merged
             .database
             .deleted_objects
             .iter()

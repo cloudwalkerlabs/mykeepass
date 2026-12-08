@@ -500,7 +500,7 @@ pub fn apply_workspace_page(ui: &AppWindow, page: &WorkspacePage) {
                     .modified_at
                     .map_or_else(
                         || "Unknown date".into(),
-                        |dt| dt.format("%Y-%m-%d %H:%M UTC").to_string(),
+                        |dt| dt.as_utc().strftime("%Y-%m-%d %H:%M UTC").to_string(),
                     )
                     .into(),
                 password_differs: h.password_differs,
