@@ -27,11 +27,19 @@ type HmacSha256 = Hmac<Sha256>;
 /// Default block size for KDBX 4 HMAC block streams (1 MiB).
 pub const HMAC_BLOCK_SIZE: usize = 1024 * 1024;
 
-const MAX_ARGON2_MEMORY_BYTES: u64 = 256 * 1024 * 1024;
-const MAX_ARGON2_MEMORY_PASSES: u64 = 1024 * 1024 * 1024;
-const MAX_ARGON2_ITERATIONS: u64 = 32;
-const MAX_ARGON2_LANES: u32 = 16;
-const MAX_AES_KDF_ROUNDS: u64 = 20_000_000;
+// KDF limits bound the memory and CPU a hostile vault header can demand. They
+// must still accept every vault KeePassXC can produce: its default is 64 MiB of
+// Argon2 with the iteration count benchmarked to 1 s (up to 5 s) on the saving
+// machine, which reaches dozens or hundreds of iterations on fast hardware.
+const MAX_ARGON2_MEMORY_BYTES: u64 = 1024 * 1024 * 1024;
+/// Total bytes of Argon2 memory filled (memory × iterations).
+const MAX_ARGON2_MEMORY_PASSES: u64 = 32 * 1024 * 1024 * 1024;
+/// Matches KeePassXC's parallelism spin box maximum.
+const MAX_ARGON2_LANES: u32 = 128;
+/// Argon2 rounds memory up to at least 8 KiB per lane.
+const MIN_ARGON2_MEMORY_PER_LANE: u64 = 8 * 1024;
+/// Matches KeePassXC's transform rounds spin box maximum.
+const MAX_AES_KDF_ROUNDS: u64 = 1_000_000_000;
 static KDF_WORKER: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Salsa20 fixed 8-byte IV specified by the KDBX format.
@@ -533,13 +541,7 @@ impl KdfConfig {
                 secret_key,
                 associated_data,
             } => {
-                if *memory_bytes > MAX_ARGON2_MEMORY_BYTES
-                    || *iterations > MAX_ARGON2_ITERATIONS
-                    || *parallelism > MAX_ARGON2_LANES
-                    || memory_bytes.saturating_mul(*iterations) > MAX_ARGON2_MEMORY_PASSES
-                {
-                    return Err(KdbxError::ResourceLimit("Argon2 work"));
-                }
+                check_argon2_limits(*memory_bytes, *iterations, *parallelism)?;
                 let m_cost_kib = u32::try_from(*memory_bytes / 1024)
                     .map_err(|_| KdbxError::InvalidKdf("Argon2 memory KiB overflows u32".into()))?;
                 let t_cost = u32::try_from(*iterations)
@@ -601,6 +603,21 @@ impl KdfConfig {
             }
         }
     }
+}
+
+/// Rejects Argon2 parameters whose memory, lanes or total work exceed the limits.
+fn check_argon2_limits(memory_bytes: u64, iterations: u64, lanes: u32) -> Result<(), KdbxError> {
+    if memory_bytes > MAX_ARGON2_MEMORY_BYTES {
+        return Err(KdbxError::ResourceLimit("Argon2 memory"));
+    }
+    if lanes > MAX_ARGON2_LANES {
+        return Err(KdbxError::ResourceLimit("Argon2 parallelism"));
+    }
+    let effective_memory = memory_bytes.max(MIN_ARGON2_MEMORY_PER_LANE * u64::from(lanes));
+    if effective_memory.saturating_mul(iterations) > MAX_ARGON2_MEMORY_PASSES {
+        return Err(KdbxError::ResourceLimit("Argon2 work"));
+    }
+    Ok(())
 }
 
 /// Computes KDBX AES-KDF: `SHA256(AES-256-ECB(seed)^rounds(composite_key))`.
@@ -950,5 +967,39 @@ mod tests {
         assert_eq!(*a1, *a2);
         assert_ne!(*t1, *a1);
         Ok(())
+    }
+
+    #[test]
+    fn argon2_limits_accept_keepassxc_benchmarked_settings() {
+        const MIB: u64 = 1024 * 1024;
+        // KeePassXC default memory with iterations benchmarked on fast hardware.
+        for iterations in [10, 17, 33, 100, 512] {
+            assert!(check_argon2_limits(64 * MIB, iterations, 4).is_ok());
+        }
+        assert!(check_argon2_limits(1024 * MIB, 32, 16).is_ok());
+        assert!(check_argon2_limits(MIB, 10_000, 2).is_ok());
+        assert!(check_argon2_limits(64 * MIB, 2, 128).is_ok());
+    }
+
+    #[test]
+    fn argon2_limits_reject_excessive_declarations() {
+        const MIB: u64 = 1024 * 1024;
+        assert!(matches!(
+            check_argon2_limits(1024 * MIB + 1024, 1, 1),
+            Err(KdbxError::ResourceLimit("Argon2 memory"))
+        ));
+        assert!(matches!(
+            check_argon2_limits(64 * MIB, 1, 129),
+            Err(KdbxError::ResourceLimit("Argon2 parallelism"))
+        ));
+        assert!(matches!(
+            check_argon2_limits(64 * MIB, 513, 4),
+            Err(KdbxError::ResourceLimit("Argon2 work"))
+        ));
+        // Tiny declared memory cannot dodge the work limit.
+        assert!(matches!(
+            check_argon2_limits(0, u64::MAX, 1),
+            Err(KdbxError::ResourceLimit("Argon2 work"))
+        ));
     }
 }
