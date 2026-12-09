@@ -2,6 +2,10 @@ plugins {
     id("com.android.application")
 }
 
+dependencies {
+    implementation("androidx.credentials:credentials:1.6.0")
+}
+
 android {
     namespace = "dev.fanchao.mykeepass"
     compileSdk = 36

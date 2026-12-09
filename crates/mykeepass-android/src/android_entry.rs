@@ -306,3 +306,118 @@ fn activity_services(
     })?;
     Ok(Arc::new(AndroidServices::new(vm, activity)))
 }
+
+/// Lists offline vault choices for the secure Credential Manager Activity.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_fanchao_mykeepass_PasskeyActivity_listVaults<'local>(
+    mut env: EnvUnowned<'local>,
+    _activity: JObject<'local>,
+    data_dir: jni::objects::JString<'local>,
+) -> jni::sys::jstring {
+    env.with_env(|env| -> Result<_, Error> {
+        let data_dir = data_dir.try_to_string(env)?;
+        provider_result(
+            env,
+            crate::passkey_provider::list_vaults(std::path::Path::new(&data_dir)),
+        )
+    })
+    .resolve::<LogErrorAndDefault>()
+}
+
+/// Performs a single Credential Manager operation on the Activity's worker.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_fanchao_mykeepass_PasskeyActivity_runPasskey<'local>(
+    mut env: EnvUnowned<'local>,
+    activity: JObject<'local>,
+    data_dir: jni::objects::JString<'local>,
+    vault_id: jni::objects::JString<'local>,
+    password: jni::objects::JByteArray<'local>,
+    key_file: jni::objects::JByteArray<'local>,
+    request: jni::objects::JString<'local>,
+    hash: jni::objects::JByteArray<'local>,
+) -> jni::sys::jstring {
+    use jni::{JValue, jni_sig, jni_str};
+    use zeroize::Zeroizing;
+
+    env.with_env(|env| -> Result<_, Error> {
+        let data_dir = data_dir.try_to_string(env)?;
+        let vault_id = vault_id.try_to_string(env)?;
+        let request = request.try_to_string(env)?;
+        let password = {
+            let bytes = Zeroizing::new(env.convert_byte_array(&password)?);
+            let zeros = vec![0; bytes.len()];
+            password.set_region(env, 0, &zeros)?;
+            let Ok(text) = std::str::from_utf8(&bytes) else {
+                return provider_result(env, Err("Invalid vault password"));
+            };
+            secrecy::SecretString::from(text.to_owned())
+        };
+        let key_file = if key_file.is_null() {
+            None
+        } else {
+            Some(Zeroizing::new(env.convert_byte_array(&key_file)?))
+        };
+        let hash = if hash.is_null() {
+            None
+        } else {
+            let Ok(hash) = env.convert_byte_array(&hash)?.try_into() else {
+                return provider_result(env, Err("Invalid client data hash"));
+            };
+            Some(hash)
+        };
+        let result = {
+            let env = std::cell::RefCell::new(&mut *env);
+            crate::passkey_provider::Operation {
+                data_dir: std::path::Path::new(&data_dir),
+                vault_id: &vault_id,
+                password,
+                key_file: key_file.as_deref().map(Vec::as_slice),
+                request: &request,
+                client_data_hash: hash,
+            }
+            .perform(
+                |accounts| {
+                    let mut env = env.borrow_mut();
+                    let accounts = env.new_string(accounts.to_string()).ok()?;
+                    let index = env
+                        .call_method(
+                            &activity,
+                            jni_str!("selectAccount"),
+                            jni_sig!((JString) -> int),
+                            &[JValue::Object(accounts.as_ref())],
+                        )
+                        .ok()?
+                        .i()
+                        .ok()?;
+                    usize::try_from(index).ok()
+                },
+                || {
+                    env.borrow_mut()
+                        .call_method(
+                            &activity,
+                            jni_str!("requestIsActive"),
+                            jni_sig!(() -> boolean),
+                            &[],
+                        )
+                        .and_then(jni::JValueOwned::z)
+                        .unwrap_or(false)
+                },
+            )
+        };
+        provider_result(env, result)
+    })
+    .resolve::<LogErrorAndDefault>()
+}
+
+fn provider_result(
+    env: &mut jni::Env<'_>,
+    result: Result<serde_json::Value, &'static str>,
+) -> Result<jni::sys::jstring, Error> {
+    let response = match result {
+        Ok(value) => serde_json::json!({"value": value}),
+        Err(error) => serde_json::json!({"error": error}),
+    };
+    Ok(env.new_string(response.to_string())?.into_raw())
+}

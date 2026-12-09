@@ -117,3 +117,19 @@ Browser IPC tab) and `mykeepass-slint-mobile-view` (single-window mobile navigat
   Android (`AutofillService` / `CredentialProviderService`) and iOS
   (`ASCredentialProviderViewController`) require platform-native extension UIs
   and dedicated memory/lifecycle qualification.
+
+## Android passkey provider
+
+The Android v2 passkey integration registers a public-key provider with
+Credential Manager on Android 14 and newer. The system picker opens a private
+Kotlin activity that can start without the Slint activity or an unlocked
+session. The provider returns generic picker entries and shows accounts only
+after vault unlock. Native requests require a verified Digital Asset Links
+statement. Browser requests require a release signing certificate on the
+provider's allowlist and an origin that matches the requested RP scope.
+
+The activity runs each request on a worker using the existing Rust KDBX and
+WebAuthn implementations. The provider and the main app share an exclusive
+managed-vault lease. Registration saves the encrypted private copy before
+returning success. The normal foreground sync cycle publishes that edit when
+the vault is next opened.

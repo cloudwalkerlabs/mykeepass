@@ -26,10 +26,14 @@ zeroize.workspace = true
 
 [target.'cfg(target_os = "android")'.dependencies]
 async-trait.workspace = true
+base64.workspace = true
 hex.workspace = true
 jni = "0.22.4"
 mykeepass-kdbx.workspace = true
+mykeepass-passkey.workspace = true
 mykeepass-sync.workspace = true
+reqwest.workspace = true
+serde_json.workspace = true
 sha2.workspace = true
 slint = { workspace = true, features = ["backend-android-activity-06"] }
 
