@@ -17,7 +17,7 @@ use mykeepass_browser::{
     BrowserIpcServer, BrowserKind, BrowserLoginEntry, BrowserManifestStatus,
     BrowserProtocolHandler, BrowserVaultPort, ChannelApprovalGate, ManifestInstaller,
     ManifestState, PendingApprovalEnvelope, SetLoginRequest, VaultWorkerBrowserPort,
-    default_socket_path,
+    default_socket_path, display_site_for_url,
 };
 use mykeepass_core::{VaultService, VaultWorker};
 use mykeepass_desktop_config::AppPaths;
@@ -295,7 +295,11 @@ impl BrowserBridge {
 
         let (gate, rx) = ChannelApprovalGate::channel(16);
         let vault_port = Arc::new(ControllerBrowserVaultPort::new(Arc::clone(controller)));
-        let handler = Arc::new(BrowserProtocolHandler::new(vault_port, Arc::new(gate)));
+        let mut handler = BrowserProtocolHandler::new(vault_port, Arc::new(gate));
+        if let Some(biometrics) = controller.biometric_gate() {
+            handler = handler.with_biometric_gate(biometrics);
+        }
+        let handler = Arc::new(handler);
 
         let socket_path = self.socket_path.clone();
         let weak_bridge = Rc::downgrade(self);
@@ -715,23 +719,22 @@ fn show_and_focus_approval_dialog(dialog: &BrowserApprovalDialog) {
 }
 
 /// Populates the native [`BrowserApprovalDialog`] for `request`.
+#[allow(clippy::too_many_lines)]
 pub fn present_approval_dialog(dialog: &BrowserApprovalDialog, request: &ApprovalRequest) {
     dialog.set_approval_selected(0);
     match request {
-        ApprovalRequest::Associate {
-            client_id,
-            suggested_name,
-        } => {
-            dialog.set_approval_title("Browser Pairing Request".into());
+        ApprovalRequest::Associate { suggested_name, .. } => {
+            dialog.set_approval_title("Connect Browser Extension".into());
             dialog.set_approval_detail(
-                format!(
-                    "A browser extension (client {client_id}) wants to pair with this vault. \
-                     Approve to store the association in this vault."
-                )
-                .into(),
+                "A browser extension wants to connect to this vault. Choose a name for this \
+                 connection to approve."
+                    .into(),
             );
             dialog.set_approval_show_name(true);
             dialog.set_approval_name(suggested_name.clone().into());
+            dialog.set_approval_options_selectable(false);
+            dialog.set_approval_approve_label("Approve".into());
+            dialog.set_approval_deny_label("Ignore".into());
             dialog
                 .set_approval_options(Rc::new(VecModel::<BrowserApprovalOption>::default()).into());
         }
@@ -739,22 +742,50 @@ pub fn present_approval_dialog(dialog: &BrowserApprovalDialog, request: &Approva
             url,
             submit_url,
             match_count,
+            entries,
         } => {
-            dialog.set_approval_title("Browser Credential Access".into());
-            let detail = match submit_url {
-                Some(dest) => format!(
-                    "Allow the paired browser extension to access {match_count} matching login(s) \
-                     for {url} (including matches for form destination {dest})?"
-                ),
-                None => format!(
-                    "Allow the paired browser extension to access {match_count} matching login(s) for {url}?"
-                ),
+            dialog.set_approval_title("Browser Login Request".into());
+            let site = display_site_for_url(url);
+            let submit_site = submit_url
+                .as_deref()
+                .map(display_site_for_url)
+                .filter(|dest| !dest.eq_ignore_ascii_case(&site));
+            let noun = if *match_count == 1 {
+                "1 login".to_owned()
+            } else {
+                format!("{match_count} logins")
+            };
+            let detail = match submit_site {
+                Some(dest) => format!("Share {noun} with {site} (submitting to {dest})?"),
+                None => format!("Share {noun} with {site}?"),
             };
             dialog.set_approval_detail(detail.into());
             dialog.set_approval_show_name(false);
             dialog.set_approval_name("".into());
-            dialog
-                .set_approval_options(Rc::new(VecModel::<BrowserApprovalOption>::default()).into());
+            dialog.set_approval_options_selectable(false);
+            dialog.set_approval_approve_label("Share".into());
+            dialog.set_approval_deny_label("Deny".into());
+            let opts: Vec<BrowserApprovalOption> = entries
+                .iter()
+                .map(|entry| {
+                    let title = entry.title.trim();
+                    let username = entry.username.trim();
+                    let (label, sublabel) = match (title.is_empty(), username.is_empty()) {
+                        (false, false) if !title.eq_ignore_ascii_case(username) => {
+                            (title.to_owned(), username.to_owned())
+                        }
+                        (false, _) => (title.to_owned(), String::new()),
+                        (true, false) => (username.to_owned(), String::new()),
+                        (true, true) => ("Untitled login".to_owned(), String::new()),
+                    };
+                    BrowserApprovalOption {
+                        id: "".into(),
+                        label: label.into(),
+                        sublabel: sublabel.into(),
+                    }
+                })
+                .collect();
+            dialog.set_approval_options(Rc::new(VecModel::from(opts)).into());
         }
         ApprovalRequest::SetLogin {
             url,
@@ -762,12 +793,19 @@ pub fn present_approval_dialog(dialog: &BrowserApprovalDialog, request: &Approva
             is_update,
         } => {
             let verb = if *is_update { "Update" } else { "Save" };
-            dialog.set_approval_title(format!("{verb} Login from Browser").into());
-            dialog.set_approval_detail(
-                format!("{verb} credentials for '{username}' on {url} in this vault?").into(),
-            );
+            let site = display_site_for_url(url);
+            dialog.set_approval_title(format!("{verb} Login").into());
+            let detail = if username.trim().is_empty() {
+                format!("{verb} login for {site}?")
+            } else {
+                format!("{verb} login for '{username}' on {site}?")
+            };
+            dialog.set_approval_detail(detail.into());
             dialog.set_approval_show_name(false);
             dialog.set_approval_name("".into());
+            dialog.set_approval_options_selectable(false);
+            dialog.set_approval_approve_label(verb.into());
+            dialog.set_approval_deny_label("Ignore".into());
             dialog
                 .set_approval_options(Rc::new(VecModel::<BrowserApprovalOption>::default()).into());
         }
@@ -776,15 +814,21 @@ pub fn present_approval_dialog(dialog: &BrowserApprovalDialog, request: &Approva
             rp_id,
             username,
         } => {
-            dialog.set_approval_title("Create New Passkey".into());
-            dialog.set_approval_detail(
+            dialog.set_approval_title("Create Passkey".into());
+            let origin_site = display_site_for_url(origin);
+            let detail = if origin_site.eq_ignore_ascii_case(rp_id) {
+                format!("Create and save a passkey for '{username}' on {rp_id}?")
+            } else {
                 format!(
-                    "Create and save a WebAuthn passkey for '{username}' on {rp_id} (origin: {origin})?"
+                    "Create and save a passkey for '{username}' on {rp_id} (via {origin_site})?"
                 )
-                .into(),
-            );
+            };
+            dialog.set_approval_detail(detail.into());
             dialog.set_approval_show_name(false);
             dialog.set_approval_name("".into());
+            dialog.set_approval_options_selectable(false);
+            dialog.set_approval_approve_label("Create Passkey".into());
+            dialog.set_approval_deny_label("Cancel".into());
             dialog
                 .set_approval_options(Rc::new(VecModel::<BrowserApprovalOption>::default()).into());
         }
@@ -794,17 +838,35 @@ pub fn present_approval_dialog(dialog: &BrowserApprovalDialog, request: &Approva
             candidates,
         } => {
             dialog.set_approval_title("Sign In with Passkey".into());
-            dialog.set_approval_detail(
-                format!("Select a passkey to sign in to {rp_id} (origin: {origin}):").into(),
-            );
+            let origin_site = display_site_for_url(origin);
+            let detail = if origin_site.eq_ignore_ascii_case(rp_id) {
+                format!("Choose a passkey to sign in to {rp_id}:")
+            } else {
+                format!("Choose a passkey to sign in to {rp_id} (via {origin_site}):")
+            };
+            dialog.set_approval_detail(detail.into());
             dialog.set_approval_show_name(false);
             dialog.set_approval_name("".into());
+            dialog.set_approval_options_selectable(true);
+            dialog.set_approval_approve_label("Sign In".into());
+            dialog.set_approval_deny_label("Cancel".into());
             let opts: Vec<BrowserApprovalOption> = candidates
                 .iter()
-                .map(|c| BrowserApprovalOption {
-                    id: c.entry_uuid.to_string().into(),
-                    label: format!("{} · {}", c.username, c.title).into(),
-                    sublabel: format!("RP: {}", c.relying_party).into(),
+                .map(|c| {
+                    let username = c.username.trim();
+                    let title = c.title.trim();
+                    let (label, sublabel) = if username.is_empty() {
+                        (title.to_owned(), c.relying_party.clone())
+                    } else if title.is_empty() || title.eq_ignore_ascii_case(username) {
+                        (username.to_owned(), c.relying_party.clone())
+                    } else {
+                        (username.to_owned(), title.to_owned())
+                    };
+                    BrowserApprovalOption {
+                        id: c.entry_uuid.to_string().into(),
+                        label: label.into(),
+                        sublabel: sublabel.into(),
+                    }
                 })
                 .collect();
             dialog.set_approval_options(Rc::new(VecModel::from(opts)).into());
@@ -818,6 +880,9 @@ pub fn clear_approval_dialog(dialog: &BrowserApprovalDialog) {
     dialog.set_approval_detail("".into());
     dialog.set_approval_show_name(false);
     dialog.set_approval_name("".into());
+    dialog.set_approval_options_selectable(true);
+    dialog.set_approval_approve_label("Approve".into());
+    dialog.set_approval_deny_label("Cancel".into());
     dialog.set_approval_selected(0);
     dialog.set_approval_options(Rc::new(VecModel::<BrowserApprovalOption>::default()).into());
 }

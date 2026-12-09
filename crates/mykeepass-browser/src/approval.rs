@@ -2,7 +2,49 @@
 
 use async_trait::async_trait;
 use tokio::sync::{mpsc, oneshot};
+use url::Url;
 use uuid::Uuid;
+
+/// Non-secret summary of a matching login entry shown during `get-logins` approval.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoginApprovalSummary {
+    /// Entry title.
+    pub title: String,
+    /// Account username.
+    pub username: String,
+}
+
+fn host_and_port(url: &Url) -> Option<String> {
+    let host = url.host_str().filter(|h| !h.is_empty())?;
+    Some(match url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_owned(),
+    })
+}
+
+/// Formats a browser URL into a concise, human-readable site label (host and optional
+/// non-default port) without leaking query strings, paths, fragments, or credentials.
+///
+/// Returns a fixed neutral label (`"this site"`) whenever no host can be parsed.
+#[must_use]
+pub fn display_site_for_url(raw_url: &str) -> String {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return "this site".to_owned();
+    }
+    if let Some(site) = Url::parse(trimmed).ok().and_then(|u| host_and_port(&u)) {
+        return site;
+    }
+    if !trimmed.contains("://")
+        && let Some(site) = Url::parse(&format!("https://{trimmed}"))
+            .ok()
+            .filter(|u| u.username().is_empty() && u.password().is_none())
+            .and_then(|u| host_and_port(&u))
+    {
+        return site;
+    }
+    "this site".to_owned()
+}
 
 /// A candidate passkey offered to the user during `passkeys-get` approval.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,6 +77,8 @@ pub enum ApprovalRequest {
         submit_url: Option<String>,
         /// Number of matching entries found.
         match_count: usize,
+        /// Non-secret summaries of the matching login entries.
+        entries: Vec<LoginApprovalSummary>,
     },
     /// Browser extension requests saving or updating a login entry.
     SetLogin {
