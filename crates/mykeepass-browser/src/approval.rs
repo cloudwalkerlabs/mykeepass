@@ -2,7 +2,47 @@
 
 use async_trait::async_trait;
 use tokio::sync::{mpsc, oneshot};
+use url::Url;
 use uuid::Uuid;
+
+/// Non-secret summary of a matching login entry shown during `get-logins` approval.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoginApprovalSummary {
+    /// Entry title.
+    pub title: String,
+    /// Account username.
+    pub username: String,
+}
+
+/// Formats a browser URL into a concise, human-readable site label (host and optional
+/// non-default port) without leaking query strings, paths, fragments, or credentials.
+#[must_use]
+pub fn display_site_for_url(raw_url: &str) -> String {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return "this site".to_owned();
+    }
+    let parsed = Url::parse(trimmed).or_else(|_| Url::parse(&format!("https://{trimmed}")));
+    if let Ok(url) = parsed
+        && let Some(host) = url.host_str()
+    {
+        return match url.port() {
+            Some(port) => format!("{host}:{port}"),
+            None => host.to_owned(),
+        };
+    }
+    let stripped = trimmed
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(trimmed)
+        .trim_end_matches('/');
+    if stripped.chars().count() > 64 {
+        let short: String = stripped.chars().take(61).collect();
+        format!("{short}…")
+    } else {
+        stripped.to_owned()
+    }
+}
 
 /// A candidate passkey offered to the user during `passkeys-get` approval.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,6 +75,8 @@ pub enum ApprovalRequest {
         submit_url: Option<String>,
         /// Number of matching entries found.
         match_count: usize,
+        /// Non-secret summaries of the matching login entries.
+        entries: Vec<LoginApprovalSummary>,
     },
     /// Browser extension requests saving or updating a login entry.
     SetLogin {

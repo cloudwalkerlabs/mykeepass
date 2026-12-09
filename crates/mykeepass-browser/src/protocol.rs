@@ -21,7 +21,9 @@ use uuid::Uuid;
 use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::BrowserError;
-use crate::approval::{ApprovalDecision, ApprovalGate, ApprovalRequest, PasskeyCandidate};
+use crate::approval::{
+    ApprovalDecision, ApprovalGate, ApprovalRequest, LoginApprovalSummary, PasskeyCandidate,
+};
 use crate::associations::{
     BrowserAssociation, compute_database_hash, load_associations, upsert_association,
     verify_association,
@@ -65,8 +67,31 @@ pub const ERR_INCORRECT_ACTION: u32 = 7;
 pub const ERR_ASSOCIATION_FAILED: u32 = 8;
 /// No matching logins found.
 pub const ERR_NO_LOGINS_FOUND: u32 = 15;
-/// Passkey operation error.
+/// Passkey operation error (generic top-level error).
 pub const ERR_PASSKEY_FAILED: u32 = 17;
+
+/// Passkey response error: credential already exists in `excludeCredentials`.
+pub const PASSKEYS_CREDENTIAL_IS_EXCLUDED: u32 = 21;
+/// Passkey response error: user canceled the passkey prompt.
+pub const PASSKEYS_REQUEST_CANCELED: u32 = 22;
+/// Passkey response error: invalid `userVerification` option.
+pub const PASSKEYS_INVALID_USER_VERIFICATION: u32 = 23;
+/// Passkey response error: missing or empty `publicKey` payload.
+pub const PASSKEYS_EMPTY_PUBLIC_KEY: u32 = 24;
+/// Passkey response error: invalid origin URL.
+pub const PASSKEYS_INVALID_URL_PROVIDED: u32 = 25;
+/// Passkey response error: origin not allowed (e.g. cross-origin).
+pub const PASSKEYS_ORIGIN_NOT_ALLOWED: u32 = 26;
+/// Passkey response error: origin and RP ID do not match.
+pub const PASSKEYS_DOMAIN_RPID_MISMATCH: u32 = 28;
+/// Passkey response error: no supported COSE signature algorithms offered.
+pub const PASSKEYS_NO_SUPPORTED_ALGORITHMS: u32 = 29;
+/// Passkey response error: unknown passkey error.
+pub const PASSKEYS_UNKNOWN_ERROR: u32 = 31;
+/// Passkey response error: missing or invalid WebAuthn challenge.
+pub const PASSKEYS_INVALID_CHALLENGE: u32 = 32;
+/// Passkey response error: invalid `user.id`.
+pub const PASSKEYS_INVALID_USER_ID: u32 = 33;
 
 /// Credential entry returned by `get-logins`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -894,12 +919,21 @@ impl BrowserProtocolHandler {
             return Err((ERR_NO_LOGINS_FOUND, "No logins found".to_owned()));
         }
 
+        let approval_entries = entries
+            .iter()
+            .map(|entry| LoginApprovalSummary {
+                title: entry.name.clone(),
+                username: entry.login.clone(),
+            })
+            .collect();
+
         let decision = self
             .approval
             .request_approval(ApprovalRequest::GetLogins {
                 url: url.to_owned(),
                 submit_url: matched_submit_url,
                 match_count: entries.len(),
+                entries: approval_entries,
             })
             .await;
         if !matches!(decision, ApprovalDecision::Approved { .. }) {
@@ -1057,40 +1091,61 @@ impl BrowserProtocolHandler {
     #[allow(clippy::too_many_lines)]
     async fn cmd_passkeys_register(&self, payload: &Value) -> Result<Value, (u32, String)> {
         self.verify_payload_keys(payload).await?;
-        let (pk, origin, rp_id) = passkey_context(
+        let (pk, origin, rp_id) = match passkey_context(
             payload,
             "/rp/id",
             "/authenticatorSelection/userVerification",
-        )?;
+        ) {
+            Ok(ctx) => ctx,
+            Err(code) => return Ok(passkey_error_response("passkeys-register", code)),
+        };
 
         let rp_name = pk
             .get("rp")
             .and_then(|rp| rp.get("name"))
             .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let user_display_name = pk
+            .get("user")
+            .and_then(|u| u.get("displayName"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(str::to_owned);
         let user_name = pk
             .get("user")
             .and_then(|u| u.get("name"))
             .and_then(Value::as_str)
-            .unwrap_or("passkey-user")
-            .to_owned();
-        let user_display_name = pk
-            .get("user")
-            .and_then(|u| u.get("displayName"))
-            .and_then(Value::as_str)
-            .map(str::to_owned);
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| user_display_name.clone())
+            .unwrap_or_else(|| "passkey-user".to_owned());
         let user_id_b64 = pk
             .get("user")
             .and_then(|u| u.get("id"))
             .and_then(Value::as_str)
             .unwrap_or_default();
-        let user_id = decode_b64url_any(user_id_b64)
-            .map_err(|e| (ERR_PASSKEY_FAILED, format!("invalid user.id: {e}")))?;
-        let challenge_b64url = pk
+        let Ok(user_id) = decode_b64url_any(user_id_b64) else {
+            return Ok(passkey_error_response(
+                "passkeys-register",
+                PASSKEYS_INVALID_USER_ID,
+            ));
+        };
+        let Some(challenge_b64url) = pk
             .get("challenge")
             .and_then(Value::as_str)
-            .ok_or_else(|| (ERR_PASSKEY_FAILED, "Missing challenge".to_owned()))?
-            .to_owned();
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+        else {
+            return Ok(passkey_error_response(
+                "passkeys-register",
+                PASSKEYS_INVALID_CHALLENGE,
+            ));
+        };
         let pub_key_cred_params: Vec<i64> = pk
             .get("pubKeyCredParams")
             .and_then(Value::as_array)
@@ -1099,6 +1154,24 @@ impl BrowserProtocolHandler {
                     .filter_map(|item| item.get("alg").and_then(Value::as_i64))
                     .collect()
             });
+
+        let exclude_ids = match parse_credential_id_list(pk.get("excludeCredentials")) {
+            Ok(ids) => ids,
+            Err(code) => return Ok(passkey_error_response("passkeys-register", code)),
+        };
+        if !exclude_ids.is_empty() {
+            let existing = self
+                .vault
+                .find_passkeys(&rp_id, &exclude_ids)
+                .await
+                .map_err(|e| (ERR_DATABASE_NOT_OPENED, e.to_string()))?;
+            if !existing.is_empty() {
+                return Ok(passkey_error_response(
+                    "passkeys-register",
+                    PASSKEYS_CREDENTIAL_IS_EXCLUDED,
+                ));
+            }
+        }
 
         // Mandatory explicit user consent before generating & storing a passkey.
         let decision = self
@@ -1110,13 +1183,13 @@ impl BrowserProtocolHandler {
             })
             .await;
         if !matches!(decision, ApprovalDecision::Approved { .. }) {
-            return Err((
-                ERR_ACTION_DENIED_OR_FAILED,
-                "Passkey registration rejected by user".to_owned(),
+            return Ok(passkey_error_response(
+                "passkeys-register",
+                PASSKEYS_REQUEST_CANCELED,
             ));
         }
 
-        let (record, reg_resp) = create_passkey(&RegistrationRequest {
+        let (record, reg_resp) = match create_passkey(&RegistrationRequest {
             origin: origin.clone(),
             rp_id: rp_id.clone(),
             rp_name: rp_name.clone(),
@@ -1126,8 +1199,27 @@ impl BrowserProtocolHandler {
             challenge_b64url,
             pub_key_cred_params,
             cross_origin: false,
-        })
-        .map_err(|e| (ERR_PASSKEY_FAILED, e.to_string()))?;
+        }) {
+            Ok(created) => created,
+            Err(mykeepass_passkey::PasskeyError::UnsupportedAlgorithm(_)) => {
+                return Ok(passkey_error_response(
+                    "passkeys-register",
+                    PASSKEYS_NO_SUPPORTED_ALGORITHMS,
+                ));
+            }
+            Err(mykeepass_passkey::PasskeyError::RpIdMismatch { .. }) => {
+                return Ok(passkey_error_response(
+                    "passkeys-register",
+                    PASSKEYS_DOMAIN_RPID_MISMATCH,
+                ));
+            }
+            Err(_) => {
+                return Ok(passkey_error_response(
+                    "passkeys-register",
+                    PASSKEYS_UNKNOWN_ERROR,
+                ));
+            }
+        };
 
         let group_name = payload
             .get("groupName")
@@ -1141,6 +1233,13 @@ impl BrowserProtocolHandler {
             .await
             .map_err(|e| (ERR_PASSKEY_FAILED, e.to_string()))?;
 
+        let client_extension_results =
+            if pk.pointer("/extensions/credProps").and_then(Value::as_bool) == Some(true) {
+                json!({ "credProps": { "rk": true } })
+            } else {
+                json!({})
+            };
+
         Ok(json!({
             "action": "passkeys-register",
             "response": {
@@ -1152,6 +1251,7 @@ impl BrowserProtocolHandler {
                     "attestationObject": reg_resp.attestation_object_b64url,
                     "authenticatorData": reg_resp.authenticator_data_b64url,
                     "clientDataJSON": reg_resp.client_data_json_b64url,
+                    "clientExtensionResults": client_extension_results,
                     "publicKey": reg_resp.public_key_spki_b64url,
                     "publicKeyAlgorithm": reg_resp.public_key_algorithm,
                     "transports": reg_resp.transports
@@ -1162,40 +1262,39 @@ impl BrowserProtocolHandler {
         }))
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn cmd_passkeys_get(&self, payload: &Value) -> Result<Value, (u32, String)> {
         self.verify_payload_keys(payload).await?;
-        let (pk, origin, rp_id) = passkey_context(payload, "/rpId", "/userVerification")?;
+        let (pk, origin, rp_id) = match passkey_context(payload, "/rpId", "/userVerification") {
+            Ok(ctx) => ctx,
+            Err(code) => return Ok(passkey_error_response("passkeys-get", code)),
+        };
 
-        let challenge_b64url = pk
+        let Some(challenge_b64url) = pk
             .get("challenge")
             .and_then(Value::as_str)
-            .ok_or_else(|| (ERR_PASSKEY_FAILED, "Missing challenge".to_owned()))?
-            .to_owned();
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+        else {
+            return Ok(passkey_error_response(
+                "passkeys-get",
+                PASSKEYS_INVALID_CHALLENGE,
+            ));
+        };
 
-        let allow_ids = match pk.get("allowCredentials") {
-            None => Vec::new(),
-            Some(credentials) => credentials
-                .as_array()
-                .ok_or_else(|| (ERR_PASSKEY_FAILED, "Invalid allowCredentials".into()))?
-                .iter()
-                .map(|item| {
-                    let id = item
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| (ERR_PASSKEY_FAILED, "Missing credential ID".into()))?;
-                    decode_b64url_any(id)
-                        .map_err(|_| (ERR_PASSKEY_FAILED, "Invalid credential ID".into()))
-                })
-                .collect::<Result<Vec<_>, (u32, String)>>()?,
+        let allow_ids = match parse_credential_id_list(pk.get("allowCredentials")) {
+            Ok(ids) => ids,
+            Err(code) => return Ok(passkey_error_response("passkeys-get", code)),
         };
 
         let matches = self
             .vault
             .find_passkeys(&rp_id, &allow_ids)
             .await
-            .map_err(|e| (ERR_PASSKEY_FAILED, e.to_string()))?;
+            .map_err(|e| (ERR_DATABASE_NOT_OPENED, e.to_string()))?;
         if matches.is_empty() {
-            return Err((ERR_NO_LOGINS_FOUND, "No matching passkeys found".to_owned()));
+            return Ok(passkey_error_response("passkeys-get", ERR_NO_LOGINS_FOUND));
         }
 
         let candidates: Vec<PasskeyCandidate> = matches
@@ -1224,23 +1323,25 @@ impl BrowserProtocolHandler {
             ApprovalDecision::ApprovedPasskey { entry_uuid } => entry_uuid,
             ApprovalDecision::Approved { .. } => first_match,
             ApprovalDecision::Denied => {
-                return Err((
-                    ERR_ACTION_DENIED_OR_FAILED,
-                    "Passkey sign-in rejected by user".to_owned(),
+                return Ok(passkey_error_response(
+                    "passkeys-get",
+                    PASSKEYS_REQUEST_CANCELED,
                 ));
             }
         };
 
-        let (_, _, record) = self
+        let Some((_, _, record)) = self
             .vault
             .find_passkeys(&rp_id, &allow_ids)
             .await
-            .map_err(|e| (ERR_PASSKEY_FAILED, e.to_string()))?
+            .map_err(|e| (ERR_DATABASE_NOT_OPENED, e.to_string()))?
             .into_iter()
             .find(|(uuid, _, _)| *uuid == selected_uuid)
-            .ok_or_else(|| (ERR_PASSKEY_FAILED, "Selected passkey not found".to_owned()))?;
+        else {
+            return Ok(passkey_error_response("passkeys-get", ERR_NO_LOGINS_FOUND));
+        };
 
-        let assertion = sign_assertion(
+        let Ok(assertion) = sign_assertion(
             &record,
             &AssertionRequest {
                 origin,
@@ -1248,8 +1349,12 @@ impl BrowserProtocolHandler {
                 challenge_b64url,
                 cross_origin: false,
             },
-        )
-        .map_err(|e| (ERR_PASSKEY_FAILED, e.to_string()))?;
+        ) else {
+            return Ok(passkey_error_response(
+                "passkeys-get",
+                PASSKEYS_UNKNOWN_ERROR,
+            ));
+        };
 
         Ok(json!({
             "action": "passkeys-get",
@@ -1261,6 +1366,7 @@ impl BrowserProtocolHandler {
                 "response": {
                     "authenticatorData": assertion.authenticator_data_b64url,
                     "clientDataJSON": assertion.client_data_json_b64url,
+                    "clientExtensionResults": {},
                     "signature": assertion.signature_b64url,
                     "userHandle": assertion.user_handle_b64url
                 }
@@ -1386,44 +1492,70 @@ fn collect_matching_logins(
     }
 }
 
+fn passkey_error_response(action: &str, code: u32) -> Value {
+    json!({
+        "action": action,
+        "response": {
+            "errorCode": code
+        },
+        "version": PROTOCOL_VERSION,
+        "success": "true"
+    })
+}
+
+fn parse_credential_id_list(raw: Option<&Value>) -> Result<Vec<Vec<u8>>, u32> {
+    match raw {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(credentials) => credentials
+            .as_array()
+            .ok_or(PASSKEYS_UNKNOWN_ERROR)?
+            .iter()
+            .map(|item| {
+                let id = item
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .ok_or(PASSKEYS_UNKNOWN_ERROR)?;
+                decode_b64url_any(id).map_err(|_| PASSKEYS_UNKNOWN_ERROR)
+            })
+            .collect(),
+    }
+}
+
 fn passkey_context<'a>(
     payload: &'a Value,
     rp_field: &str,
     uv_field: &str,
-) -> Result<(&'a Value, String, String), (u32, String)> {
+) -> Result<(&'a Value, String, String), u32> {
     let origin = payload
         .get("origin")
         .and_then(Value::as_str)
-        .ok_or_else(|| (ERR_PASSKEY_FAILED, "Missing origin".into()))?;
+        .ok_or(PASSKEYS_INVALID_URL_PROVIDED)?;
     let options = payload
         .get("publicKey")
         .filter(|value| value.is_object())
-        .ok_or_else(|| (ERR_PASSKEY_FAILED, "Missing publicKey".into()))?;
-    if options.pointer(uv_field).and_then(Value::as_str) == Some("required") {
-        return Err((
-            ERR_PASSKEY_FAILED,
-            "User verification is unavailable".into(),
-        ));
+        .ok_or(PASSKEYS_EMPTY_PUBLIC_KEY)?;
+    match options.pointer(uv_field) {
+        None | Some(Value::Null) => {}
+        Some(Value::String(uv))
+            if uv.is_empty() || matches!(uv.as_str(), "required" | "preferred" | "discouraged") => {
+        }
+        Some(_) => return Err(PASSKEYS_INVALID_USER_VERIFICATION),
     }
     if payload.get("crossOrigin").and_then(Value::as_bool) == Some(true) {
-        return Err((
-            ERR_PASSKEY_FAILED,
-            "Cross-origin passkey requests are unavailable".into(),
-        ));
+        return Err(PASSKEYS_ORIGIN_NOT_ALLOWED);
     }
-    let parsed_origin =
-        Url::parse(origin).map_err(|_| (ERR_PASSKEY_FAILED, "Invalid passkey origin".into()))?;
+    let parsed_origin = Url::parse(origin).map_err(|_| PASSKEYS_INVALID_URL_PROVIDED)?;
     let rp_id = match options.pointer(rp_field) {
-        Some(value) => value.as_str(),
-        None => parsed_origin.host_str(),
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim()),
+        None | Some(Value::Null | Value::String(_)) => parsed_origin.host_str(),
+        Some(_) => None,
     }
-    .ok_or_else(|| (ERR_PASSKEY_FAILED, "Invalid relying party".into()))?;
-    let rp_id = mykeepass_passkey::validate_rp_id_for_origin(origin, rp_id).map_err(|_| {
-        (
-            ERR_PASSKEY_FAILED,
-            "Invalid passkey origin or relying party".into(),
-        )
-    })?;
+    .ok_or(PASSKEYS_DOMAIN_RPID_MISMATCH)?;
+    let rp_id =
+        mykeepass_passkey::validate_rp_id_for_origin(origin, rp_id).map_err(|err| match err {
+            mykeepass_passkey::PasskeyError::InvalidOrigin(_) => PASSKEYS_INVALID_URL_PROVIDED,
+            _ => PASSKEYS_DOMAIN_RPID_MISMATCH,
+        })?;
     Ok((options, parsed_origin.origin().ascii_serialization(), rp_id))
 }
 

@@ -15,6 +15,8 @@ use crate::crypto::{PasskeyAlgorithm, PasskeyKeyPair};
 
 /// Authenticator data flag: User Present (UP).
 const FLAG_UP: u8 = 0x01;
+/// Authenticator data flag: User Verified (UV).
+const FLAG_UV: u8 = 0x04;
 /// Authenticator data flag: Backup Eligible (BE).
 const FLAG_BE: u8 = 0x08;
 /// Authenticator data flag: Backup State (BS).
@@ -222,7 +224,7 @@ pub fn create_passkey(
     let spki_der = keypair.public_key_spki_der()?;
 
     let backup_eligible = true;
-    let flags = FLAG_UP | FLAG_BE | FLAG_BS | FLAG_AT;
+    let flags = FLAG_UP | FLAG_UV | FLAG_BE | FLAG_BS | FLAG_AT;
     let auth_data = build_registration_auth_data(&rp_id, flags, &credential_id, &cose_pub)?;
 
     // Build attestationObject = { "fmt": "none", "attStmt": {}, "authData": bstr(auth_data) }
@@ -296,7 +298,7 @@ pub fn sign_assertion(
 
     let keypair = PasskeyKeyPair::from_pkcs8_pem(&record.private_key_pem)?;
 
-    let mut flags = FLAG_UP;
+    let mut flags = FLAG_UP | FLAG_UV;
     if record.backup_eligible {
         flags |= FLAG_BE | FLAG_BS;
     }

@@ -593,6 +593,62 @@ fn software_layouts_about_and_s1_workspace() -> Result<(), Box<dyn std::error::E
     {
         let approval_dlg = BrowserApprovalDialog::new()?;
         let approval_win = take_last_window()?;
+
+        // Pairing dialog (Associate): concise copy, no raw client ID, unstretched buttons
+        let assoc_req = mykeepass_browser::ApprovalRequest::Associate {
+            client_id: "very-long-random-client-id-should-not-appear".to_owned(),
+            suggested_name: "Firefox".to_owned(),
+        };
+        mykeepass_app::browser_ui::present_approval_dialog(&approval_dlg, &assoc_req);
+        assert!(approval_dlg.get_approval_show_name());
+        assert!(
+            !approval_dlg
+                .get_approval_detail()
+                .contains("very-long-random-client-id"),
+            "Pairing dialog should not display raw client IDs"
+        );
+        approval_dlg.show()?;
+        let pairing_dialog = render(&approval_win, 500, 320);
+        capture("p4-pairing-approval", &pairing_dialog)?;
+        approval_dlg.hide()?;
+
+        // Secret request dialog (GetLogins): shows domain only (never full URL/query) + login summaries
+        let login_req = mykeepass_browser::ApprovalRequest::GetLogins {
+            url: "https://accounts.example.com/v3/signin/identifier?continue=https%3A%2F%2Fmail.example.com&token=secret123".to_owned(),
+            submit_url: None,
+            match_count: 2,
+            entries: vec![
+                mykeepass_browser::LoginApprovalSummary {
+                    title: "Example Mail".to_owned(),
+                    username: "alice@example.com".to_owned(),
+                },
+                mykeepass_browser::LoginApprovalSummary {
+                    title: "Work Account".to_owned(),
+                    username: "alice.work@example.com".to_owned(),
+                },
+            ],
+        };
+        mykeepass_app::browser_ui::present_approval_dialog(&approval_dlg, &login_req);
+        let login_detail = approval_dlg.get_approval_detail().to_string();
+        assert!(
+            login_detail.contains("accounts.example.com"),
+            "Login approval should show target site host: {login_detail}"
+        );
+        assert!(
+            !login_detail.contains("identifier") && !login_detail.contains("token=secret123"),
+            "Login approval must not dump full URL path or query parameters: {login_detail}"
+        );
+        assert!(!approval_dlg.get_approval_options_selectable());
+        assert_eq!(
+            slint::Model::row_count(&approval_dlg.get_approval_options()),
+            2
+        );
+        approval_dlg.show()?;
+        let login_dialog = render(&approval_win, 500, 320);
+        capture("p4-login-approval", &login_dialog)?;
+        approval_dlg.hide()?;
+
+        // Passkey selection dialog (PasskeyGet)
         let cand_uuid = uuid::Uuid::from_bytes([0x22; 16]);
         let req = mykeepass_browser::ApprovalRequest::PasskeyGet {
             origin: "https://github.com".to_owned(),
@@ -605,8 +661,9 @@ fn software_layouts_about_and_s1_workspace() -> Result<(), Box<dyn std::error::E
             }],
         };
         mykeepass_app::browser_ui::present_approval_dialog(&approval_dlg, &req);
+        assert!(approval_dlg.get_approval_options_selectable());
         approval_dlg.show()?;
-        let passkey_dialog = render(&approval_win, 560, 380);
+        let passkey_dialog = render(&approval_win, 500, 320);
         capture("p4-passkey-approval", &passkey_dialog)?;
         approval_dlg.hide()?;
 

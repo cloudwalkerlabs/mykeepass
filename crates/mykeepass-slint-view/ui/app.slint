@@ -400,6 +400,7 @@ export component GeneratorDialog inherits Dialog {
     property <color> accent: #405A84;
 
     VerticalLayout {
+        vertical-stretch: 1;
         padding: 20px;
         GeneratorPanel {
             dark: root.dark;
@@ -408,6 +409,7 @@ export component GeneratorDialog inherits Dialog {
             generator-entropy: root.generator-entropy;
             regenerate-secret(passphrase) => { root.regenerate-secret(passphrase); }
         }
+        Rectangle { vertical-stretch: 1; background: transparent; }
     }
 
     StandardButton {
@@ -423,10 +425,10 @@ export component GeneratorDialog inherits Dialog {
 export component BrowserApprovalDialog inherits Dialog {
     title: root.approval-title != "" ? root.approval-title : @tr("Browser Request — MyKeePass");
     icon: @image-url("../../../assets/window_icon.png");
-    preferred-width: 560px;
-    preferred-height: 380px;
-    min-width: 480px;
-    min-height: 300px;
+    preferred-width: 500px;
+    preferred-height: 320px;
+    min-width: 440px;
+    min-height: 240px;
     background: Brand.background(root.dark);
     default-font-family: "sans-serif";
     default-font-size: 12px;
@@ -437,6 +439,7 @@ export component BrowserApprovalDialog inherits Dialog {
     in property <bool> approval-show-name: false;
     in-out property <string> approval-name;
     in property <[BrowserApprovalOption]> approval-options;
+    in property <bool> approval-options-selectable: true;
     in-out property <int> approval-selected: 0;
 
     callback approve();
@@ -453,6 +456,7 @@ export component BrowserApprovalDialog inherits Dialog {
     property <color> accent-soft: Brand.accent-soft(root.dark);
 
     VerticalLayout {
+        vertical-stretch: 1;
         padding: 20px;
         spacing: 14px;
 
@@ -471,7 +475,7 @@ export component BrowserApprovalDialog inherits Dialog {
             }
             Text {
                 text: root.approval-title;
-                color: root.ink; font-size: 18px; font-weight: 700;
+                color: root.ink; font-size: 17px; font-weight: 700;
                 vertical-alignment: center; horizontal-stretch: 1;
             }
         }
@@ -483,10 +487,10 @@ export component BrowserApprovalDialog inherits Dialog {
 
         if root.approval-show-name: VerticalLayout {
             spacing: 4px;
-            Text { text: @tr("Association Name"); color: root.ink; font-weight: 600; font-size: 13px; }
+            Text { text: @tr("Connection Name"); color: root.ink; font-weight: 600; font-size: 13px; }
             LineEdit {
                 text <=> root.approval-name;
-                placeholder-text: "Browser pairing name";
+                placeholder-text: "Browser connection name";
             }
         }
 
@@ -496,16 +500,21 @@ export component BrowserApprovalDialog inherits Dialog {
                 alignment: start;
                 spacing: 8px;
                 for opt[idx] in root.approval-options: Rectangle {
-                    background: idx == root.approval-selected ? root.accent-soft : root.surface;
-                    border-color: (idx == root.approval-selected || opt-keys.has-focus) ? root.accent : root.line;
-                    border-width: (idx == root.approval-selected || opt-keys.has-focus) ? 1.5px : 1px;
+                    background: (root.approval-options-selectable && idx == root.approval-selected) ? root.accent-soft : root.surface;
+                    border-color: (root.approval-options-selectable && (idx == root.approval-selected || opt-keys.has-focus)) ? root.accent : root.line;
+                    border-width: (root.approval-options-selectable && (idx == root.approval-selected || opt-keys.has-focus)) ? 1.5px : 1px;
                     border-radius: 8px;
                     accessible-role: list-item;
-                    accessible-label: opt.label + ", " + opt.sublabel;
-                    accessible-action-default => { root.approval-selected = idx; }
+                    accessible-label: opt.sublabel != "" ? opt.label + ", " + opt.sublabel : opt.label;
+                    accessible-action-default => {
+                        if (root.approval-options-selectable) {
+                            root.approval-selected = idx;
+                        }
+                    }
                     opt-keys := FocusScope {
+                        enabled: root.approval-options-selectable;
                         key-pressed(event) => {
-                            if (event.text == Key.Return || event.text == Key.Space) {
+                            if (root.approval-options-selectable && (event.text == Key.Return || event.text == Key.Space)) {
                                 root.approval-selected = idx;
                                 return accept;
                             }
@@ -513,19 +522,27 @@ export component BrowserApprovalDialog inherits Dialog {
                         }
                     }
                     TouchArea {
-                        mouse-cursor: pointer;
+                        enabled: root.approval-options-selectable;
+                        mouse-cursor: root.approval-options-selectable ? pointer : default;
                         clicked => {
-                            opt-keys.focus();
-                            root.approval-selected = idx;
+                            if (root.approval-options-selectable) {
+                                opt-keys.focus();
+                                root.approval-selected = idx;
+                            }
                         }
                     }
                     VerticalLayout {
                         padding: 10px; spacing: 2px;
                         Text { text: opt.label; color: root.ink; font-weight: 600; font-size: 13px; accessible-role: none; }
-                        Text { text: opt.sublabel; color: root.muted; font-size: 11px; accessible-role: none; }
+                        if opt.sublabel != "": Text { text: opt.sublabel; color: root.muted; font-size: 11.5px; accessible-role: none; }
                     }
                 }
             }
+        }
+
+        if root.approval-options.length == 0: Rectangle {
+            vertical-stretch: 1;
+            background: transparent;
         }
     }
 
@@ -557,8 +574,10 @@ export component AboutDialog inherits Dialog {
     changed dark => { Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
 
     VerticalLayout {
+        vertical-stretch: 1;
         padding: 22px;
         AboutPanel { dark: root.dark; }
+        Rectangle { vertical-stretch: 1; background: transparent; }
     }
 
     StandardButton {
