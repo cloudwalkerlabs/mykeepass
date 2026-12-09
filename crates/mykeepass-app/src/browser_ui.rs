@@ -521,12 +521,14 @@ pub struct BrowserApprovalQueue {
     active: Option<PendingApprovalEnvelope>,
     pending: VecDeque<PendingApprovalEnvelope>,
     dialog: Option<BrowserApprovalDialog>,
+    main_window: Option<slint::Weak<AppWindow>>,
 }
 
 impl BrowserApprovalQueue {
     /// Enqueues an incoming browser approval request and displays it in a native dialog if idle.
     pub fn enqueue(queue: &Rc<RefCell<Self>>, ui: &AppWindow, envelope: PendingApprovalEnvelope) {
         let mut this = queue.borrow_mut();
+        this.main_window = Some(ui.as_weak());
         if envelope.respond.is_closed() || this.pending.len() >= 15 {
             return;
         }
@@ -660,6 +662,7 @@ impl BrowserApprovalQueue {
             clear_approval_dialog(dialog);
             let _ = dialog.hide();
         }
+        self.hide_macos_app_if_main_hidden();
     }
 
     fn advance(&mut self) {
@@ -677,6 +680,18 @@ impl BrowserApprovalQueue {
         if let Some(dialog) = &self.dialog {
             clear_approval_dialog(dialog);
             let _ = dialog.hide();
+        }
+        self.hide_macos_app_if_main_hidden();
+    }
+
+    fn hide_macos_app_if_main_hidden(&self) {
+        if self
+            .main_window
+            .as_ref()
+            .and_then(slint::Weak::upgrade)
+            .is_some_and(|ui| !ui.window().is_visible())
+        {
+            mykeepass_platform_desktop::hide_macos_app();
         }
     }
 }
@@ -720,14 +735,22 @@ pub fn present_approval_dialog(dialog: &BrowserApprovalDialog, request: &Approva
             dialog
                 .set_approval_options(Rc::new(VecModel::<BrowserApprovalOption>::default()).into());
         }
-        ApprovalRequest::GetLogins { url, match_count } => {
+        ApprovalRequest::GetLogins {
+            url,
+            submit_url,
+            match_count,
+        } => {
             dialog.set_approval_title("Browser Credential Access".into());
-            dialog.set_approval_detail(
-                format!(
+            let detail = match submit_url {
+                Some(dest) => format!(
+                    "Allow the paired browser extension to access {match_count} matching login(s) \
+                     for {url} (including matches for form destination {dest})?"
+                ),
+                None => format!(
                     "Allow the paired browser extension to access {match_count} matching login(s) for {url}?"
-                )
-                .into(),
-            );
+                ),
+            };
+            dialog.set_approval_detail(detail.into());
             dialog.set_approval_show_name(false);
             dialog.set_approval_name("".into());
             dialog

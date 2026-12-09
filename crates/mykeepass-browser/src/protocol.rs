@@ -458,18 +458,37 @@ impl BrowserProtocolHandler {
     /// Processes a single incoming JSON frame using a shared session mutex that is
     /// only locked for fast synchronous cryptographic steps and never held across
     /// vault or user-approval awaits.
-    #[allow(clippy::too_many_lines)]
     pub async fn handle_frame_shared(
         &self,
         session: &Arc<tokio::sync::Mutex<BrowserSession>>,
         raw_json: &str,
     ) -> Value {
+        self.handle_frame_shared_with_vault(session, raw_json)
+            .await
+            .0
+    }
+
+    /// Like [`Self::handle_frame_shared`], also returning the pinned vault session
+    /// that produced an encrypted non-lock response so the IPC writer can recheck
+    /// vault validity immediately before sending.
+    #[allow(clippy::too_many_lines)]
+    pub(crate) async fn handle_frame_shared_with_vault(
+        &self,
+        session: &Arc<tokio::sync::Mutex<BrowserSession>>,
+        raw_json: &str,
+    ) -> (Value, Option<Arc<dyn BrowserVaultPort>>) {
         let Ok(envelope) = serde_json::from_str::<Value>(raw_json) else {
-            return error_response("", ERR_EMPTY_MESSAGE, "Invalid JSON payload");
+            return (
+                error_response("", ERR_EMPTY_MESSAGE, "Invalid JSON payload"),
+                None,
+            );
         };
 
         let Some(action) = envelope.get("action").and_then(Value::as_str) else {
-            return error_response("", ERR_EMPTY_MESSAGE, "Missing action field");
+            return (
+                error_response("", ERR_EMPTY_MESSAGE, "Missing action field"),
+                None,
+            );
         };
 
         match action {
@@ -478,7 +497,7 @@ impl BrowserProtocolHandler {
                 *guard = BrowserSession::new();
                 let response = Self::handle_change_public_keys(&mut guard, &envelope);
                 guard.vault = self.vault.pin_session();
-                response
+                (response, None)
             }
             "get-databasehash"
             | "associate"
@@ -501,7 +520,10 @@ impl BrowserProtocolHandler {
                 if let Some(vault) = &pinned_vault
                     && !vault.is_current()
                 {
-                    return error_response(action, ERR_DATABASE_NOT_OPENED, "Vault session ended");
+                    return (
+                        error_response(action, ERR_DATABASE_NOT_OPENED, "Vault session ended"),
+                        None,
+                    );
                 }
                 let scoped_vault = pinned_vault
                     .clone()
@@ -514,11 +536,20 @@ impl BrowserProtocolHandler {
                     && action != "lock-database"
                     && !vault.is_current()
                 {
-                    return error_response(action, ERR_DATABASE_NOT_OPENED, "Vault session ended");
+                    return (
+                        error_response(action, ERR_DATABASE_NOT_OPENED, "Vault session ended"),
+                        None,
+                    );
                 }
-                response
+                let vault_guard = (response.get("message").is_some() && action != "lock-database")
+                    .then_some(pinned_vault)
+                    .flatten();
+                (response, vault_guard)
             }
-            other => error_response(other, ERR_INCORRECT_ACTION, "Unsupported action"),
+            other => (
+                error_response(other, ERR_INCORRECT_ACTION, "Unsupported action"),
+                None,
+            ),
         }
     }
 
@@ -836,6 +867,7 @@ impl BrowserProtocolHandler {
             .find_logins(url)
             .await
             .map_err(|e| (ERR_DATABASE_NOT_OPENED, e.to_string()))?;
+        let mut matched_submit_url: Option<String> = None;
         if let Some(submit_url) = payload
             .get("submitUrl")
             .and_then(Value::as_str)
@@ -847,10 +879,14 @@ impl BrowserProtocolHandler {
                 .find_logins(submit_url)
                 .await
                 .map_err(|e| (ERR_DATABASE_NOT_OPENED, e.to_string()))?;
+            let before_len = entries.len();
             for entry in extra {
                 if !entries.iter().any(|existing| existing.uuid == entry.uuid) {
                     entries.push(entry);
                 }
+            }
+            if entries.len() > before_len {
+                matched_submit_url = Some(submit_url.to_owned());
             }
         }
 
@@ -862,6 +898,7 @@ impl BrowserProtocolHandler {
             .approval
             .request_approval(ApprovalRequest::GetLogins {
                 url: url.to_owned(),
+                submit_url: matched_submit_url,
                 match_count: entries.len(),
             })
             .await;

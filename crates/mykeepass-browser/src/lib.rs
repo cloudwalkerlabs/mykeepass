@@ -1005,4 +1005,192 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
+
+    #[allow(clippy::too_many_lines)]
+    #[tokio::test]
+    async fn ipc_preserves_split_frame_across_completion_and_orders_same_action_errors()
+    -> Result<(), BrowserError> {
+        use tokio::io::AsyncWriteExt as _;
+
+        let dir = temp_test_dir("ipc-split-order");
+        let socket_path = dir.join("ipc").join("browser.sock");
+        let worker = make_unlocked_worker(&dir);
+        let id_key = STANDARD.encode([0x77u8; 32]);
+        let assoc_id = "Firefox-Ordering".to_owned();
+        let seed_assoc = BrowserAssociation {
+            id: assoc_id.clone(),
+            key: id_key.clone(),
+        };
+        let _ = worker
+            .run(move |svc| {
+                svc.update_root_custom_data(|cd| {
+                    upsert_association(cd, &seed_assoc).map_err(|e| {
+                        mykeepass_core::VaultError::InvalidGroupOperation(e.to_string())
+                    })
+                })?;
+                svc.save()
+            })
+            .await;
+
+        let (gate, mut approval_rx) = ChannelApprovalGate::channel(16);
+        let vault_port = Arc::new(VaultWorkerBrowserPort::new(Arc::clone(&worker)));
+        let handler = Arc::new(BrowserProtocolHandler::new(vault_port, Arc::new(gate)));
+        let server = BrowserIpcServer::bind(socket_path.clone(), handler)?;
+
+        let name = socket_path
+            .as_os_str()
+            .to_fs_name::<GenericFilePath>()
+            .map_err(|e| BrowserError::Ipc(e.to_string()))?;
+        let stream = interprocess::local_socket::tokio::Stream::connect(name)
+            .await
+            .map_err(|e| BrowserError::Ipc(e.to_string()))?;
+        let mut reader = &stream;
+        let mut writer = &stream;
+
+        let mut client = BrowserClientCrypto::new();
+        let hs_req = json!({
+            "action": "change-public-keys",
+            "publicKey": client.public_key_b64(),
+            "nonce": STANDARD.encode(BrowserClientCrypto::random_nonce()),
+            "clientID": "ipc-split-client"
+        });
+        write_ipc_frame(&mut writer, &hs_req.to_string()).await?;
+        let hs_raw = read_ipc_frame(&mut reader)
+            .await?
+            .ok_or_else(|| BrowserError::Ipc("unexpected EOF".into()))?;
+        let hs_resp: Value =
+            serde_json::from_str(&hs_raw).map_err(|e| BrowserError::Protocol(e.to_string()))?;
+        client.set_server_public_key(hs_resp["publicKey"].as_str().unwrap_or_default())?;
+
+        // 1. Send get-logins #1 where submitUrl adds the match, pausing on approval.
+        let l1_nonce = BrowserClientCrypto::random_nonce();
+        let l1_payload = json!({
+            "action": "get-logins",
+            "url": "https://portal.other.test/signin",
+            "submitUrl": "https://example.com/login",
+            "keys": [{"id": assoc_id, "key": id_key}]
+        });
+        let l1_req = json!({
+            "action": "get-logins",
+            "message": client.encrypt(&l1_payload.to_string(), &l1_nonce)?,
+            "nonce": STANDARD.encode(l1_nonce),
+            "clientID": "ipc-split-client"
+        });
+        write_ipc_frame(&mut writer, &l1_req.to_string()).await?;
+
+        let approval_env =
+            tokio::time::timeout(std::time::Duration::from_secs(2), approval_rx.recv())
+                .await
+                .map_err(|_| BrowserError::Ipc("timed out waiting for approval".into()))?
+                .ok_or_else(|| BrowserError::Ipc("approval channel closed".into()))?;
+        assert_eq!(
+            approval_env.request,
+            ApprovalRequest::GetLogins {
+                url: "https://portal.other.test/signin".to_owned(),
+                submit_url: Some("https://example.com/login".to_owned()),
+                match_count: 1,
+            }
+        );
+
+        // 2. Send get-logins #2 (no matches -> errorCode 15); it must wait behind #1 so
+        //    the un-nonced error cannot mis-correlate with #1 in keepassxc-browser.
+        let l2_nonce = BrowserClientCrypto::random_nonce();
+        let l2_payload = json!({
+            "action": "get-logins",
+            "url": "https://unmatched.invalid/login",
+            "keys": [{"id": assoc_id, "key": id_key}]
+        });
+        let l2_req = json!({
+            "action": "get-logins",
+            "message": client.encrypt(&l2_payload.to_string(), &l2_nonce)?,
+            "nonce": STANDARD.encode(l2_nonce),
+            "clientID": "ipc-split-client"
+        });
+        write_ipc_frame(&mut writer, &l2_req.to_string()).await?;
+
+        // 3. Write only the first half of a get-databasehash frame, then complete #1 so
+        //    an in-flight task finishes while the reader is mid-frame.
+        let hash_nonce = BrowserClientCrypto::random_nonce();
+        let hash_req = json!({
+            "action": "get-databasehash",
+            "message": client.encrypt(&json!({"action": "get-databasehash"}).to_string(), &hash_nonce)?,
+            "nonce": STANDARD.encode(hash_nonce),
+            "clientID": "ipc-split-client"
+        })
+        .to_string();
+        let hash_bytes = hash_req.as_bytes();
+        let hash_len = u32::try_from(hash_bytes.len())
+            .map_err(|_| BrowserError::Ipc("frame len overflow".into()))?;
+        let split_at = hash_bytes.len() / 2;
+        writer
+            .write_all(&hash_len.to_ne_bytes())
+            .await
+            .map_err(|e| BrowserError::Ipc(e.to_string()))?;
+        writer
+            .write_all(&hash_bytes[..split_at])
+            .await
+            .map_err(|e| BrowserError::Ipc(e.to_string()))?;
+        writer
+            .flush()
+            .await
+            .map_err(|e| BrowserError::Ipc(e.to_string()))?;
+
+        // Give the server reader a moment to consume the length prefix + first half.
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+
+        // Approve get-logins #1; #1 (success) must arrive before #2 (errorCode 15).
+        let _ = approval_env.respond.send(ApprovalDecision::Approved {
+            association_name: None,
+        });
+
+        let first_raw = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            read_ipc_frame(&mut reader),
+        )
+        .await
+        .map_err(|_| BrowserError::Ipc("timed out waiting for get-logins #1".into()))??
+        .ok_or_else(|| BrowserError::Ipc("unexpected EOF".into()))?;
+        let first_resp: Value =
+            serde_json::from_str(&first_raw).map_err(|e| BrowserError::Protocol(e.to_string()))?;
+        assert_eq!(first_resp["action"], "get-logins");
+        assert!(first_resp.get("message").is_some());
+
+        let second_raw = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            read_ipc_frame(&mut reader),
+        )
+        .await
+        .map_err(|_| BrowserError::Ipc("timed out waiting for get-logins #2".into()))??
+        .ok_or_else(|| BrowserError::Ipc("unexpected EOF".into()))?;
+        let second_resp: Value =
+            serde_json::from_str(&second_raw).map_err(|e| BrowserError::Protocol(e.to_string()))?;
+        assert_eq!(second_resp["action"], "get-logins");
+        assert_eq!(second_resp["errorCode"], "15");
+
+        // Now send the remaining bytes of the split get-databasehash frame; it must decode cleanly.
+        writer
+            .write_all(&hash_bytes[split_at..])
+            .await
+            .map_err(|e| BrowserError::Ipc(e.to_string()))?;
+        writer
+            .flush()
+            .await
+            .map_err(|e| BrowserError::Ipc(e.to_string()))?;
+
+        let third_raw = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            read_ipc_frame(&mut reader),
+        )
+        .await
+        .map_err(|_| BrowserError::Ipc("timed out waiting for split get-databasehash".into()))??
+        .ok_or_else(|| BrowserError::Ipc("unexpected EOF".into()))?;
+        let third_resp: Value =
+            serde_json::from_str(&third_raw).map_err(|e| BrowserError::Protocol(e.to_string()))?;
+        assert_eq!(third_resp["action"], "get-databasehash");
+        assert!(third_resp.get("message").is_some());
+
+        server.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
 }
