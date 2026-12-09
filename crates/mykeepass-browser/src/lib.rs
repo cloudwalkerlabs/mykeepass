@@ -1193,4 +1193,123 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
+
+    #[allow(clippy::too_many_lines)]
+    #[tokio::test]
+    async fn ipc_full_per_action_queue_still_serves_other_actions_and_cancels_on_disconnect()
+    -> Result<(), BrowserError> {
+        let dir = temp_test_dir("ipc-full-queue");
+        let socket_path = dir.join("ipc").join("browser.sock");
+        let worker = make_unlocked_worker(&dir);
+        let id_key = STANDARD.encode([0x88u8; 32]);
+        let assoc_id = "Firefox-FullQueue".to_owned();
+        let seed_assoc = BrowserAssociation {
+            id: assoc_id.clone(),
+            key: id_key.clone(),
+        };
+        let _ = worker
+            .run(move |svc| {
+                svc.update_root_custom_data(|cd| {
+                    upsert_association(cd, &seed_assoc).map_err(|e| {
+                        mykeepass_core::VaultError::InvalidGroupOperation(e.to_string())
+                    })
+                })?;
+                svc.save()
+            })
+            .await;
+
+        let (gate, mut approval_rx) = ChannelApprovalGate::channel(16);
+        let vault_port = Arc::new(VaultWorkerBrowserPort::new(Arc::clone(&worker)));
+        let handler = Arc::new(BrowserProtocolHandler::new(vault_port, Arc::new(gate)));
+        let server = BrowserIpcServer::bind(socket_path.clone(), handler)?;
+
+        let name = socket_path
+            .as_os_str()
+            .to_fs_name::<GenericFilePath>()
+            .map_err(|e| BrowserError::Ipc(e.to_string()))?;
+        let stream = interprocess::local_socket::tokio::Stream::connect(name)
+            .await
+            .map_err(|e| BrowserError::Ipc(e.to_string()))?;
+        let mut reader = &stream;
+        let mut writer = &stream;
+
+        let mut client = BrowserClientCrypto::new();
+        let hs_req = json!({
+            "action": "change-public-keys",
+            "publicKey": client.public_key_b64(),
+            "nonce": STANDARD.encode(BrowserClientCrypto::random_nonce()),
+            "clientID": "ipc-full-queue-client"
+        });
+        write_ipc_frame(&mut writer, &hs_req.to_string()).await?;
+        let hs_raw = read_ipc_frame(&mut reader)
+            .await?
+            .ok_or_else(|| BrowserError::Ipc("unexpected EOF".into()))?;
+        let hs_resp: Value =
+            serde_json::from_str(&hs_raw).map_err(|e| BrowserError::Protocol(e.to_string()))?;
+        client.set_server_public_key(hs_resp["publicKey"].as_str().unwrap_or_default())?;
+
+        // Fill all 8 per-action slots for `get-logins`.
+        let logins_payload = json!({
+            "action": "get-logins",
+            "url": "https://example.com/login",
+            "keys": [{"id": assoc_id, "key": id_key}]
+        });
+        for _ in 0..8 {
+            let nonce = BrowserClientCrypto::random_nonce();
+            let req = json!({
+                "action": "get-logins",
+                "message": client.encrypt(&logins_payload.to_string(), &nonce)?,
+                "nonce": STANDARD.encode(nonce),
+                "clientID": "ipc-full-queue-client"
+            });
+            write_ipc_frame(&mut writer, &req.to_string()).await?;
+        }
+
+        // Wait for the first get-logins to reach the approval gate.
+        let approval_env =
+            tokio::time::timeout(std::time::Duration::from_secs(2), approval_rx.recv())
+                .await
+                .map_err(|_| BrowserError::Ipc("timed out waiting for approval".into()))?
+                .ok_or_else(|| BrowserError::Ipc("approval channel closed".into()))?;
+
+        // Even with all 8 get-logins slots full, a different action still completes immediately.
+        let hash_nonce = BrowserClientCrypto::random_nonce();
+        let hash_req = json!({
+            "action": "get-databasehash",
+            "message": client.encrypt(&json!({"action": "get-databasehash"}).to_string(), &hash_nonce)?,
+            "nonce": STANDARD.encode(hash_nonce),
+            "clientID": "ipc-full-queue-client"
+        });
+        write_ipc_frame(&mut writer, &hash_req.to_string()).await?;
+        let hash_raw = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            read_ipc_frame(&mut reader),
+        )
+        .await
+        .map_err(|_| {
+            BrowserError::Ipc("get-databasehash blocked behind full get-logins queue".into())
+        })??
+        .ok_or_else(|| BrowserError::Ipc("unexpected EOF".into()))?;
+        let hash_resp: Value =
+            serde_json::from_str(&hash_raw).map_err(|e| BrowserError::Protocol(e.to_string()))?;
+        assert_eq!(hash_resp["action"], "get-databasehash");
+        assert!(hash_resp.get("message").is_some());
+
+        // Disconnect while the per-action queue is full; the reader must notice EOF
+        // immediately and cancel the pending approval.
+        drop(stream);
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !approval_env.respond.is_closed() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .map_err(|_| {
+            BrowserError::Ipc("approval was not cancelled on disconnect with full queue".into())
+        })?;
+
+        server.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
 }

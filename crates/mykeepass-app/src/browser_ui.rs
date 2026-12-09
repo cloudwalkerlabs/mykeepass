@@ -691,7 +691,7 @@ impl BrowserApprovalQueue {
             .and_then(slint::Weak::upgrade)
             .is_some_and(|ui| !ui.window().is_visible())
         {
-            mykeepass_platform_desktop::hide_macos_app();
+            crate::hide_macos_app_for_background();
         }
     }
 }

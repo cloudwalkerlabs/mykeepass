@@ -37,6 +37,27 @@ use zeroize::Zeroizing;
 thread_local! {
     static LAST_ACTIVITY: std::cell::Cell<std::time::Instant> =
         std::cell::Cell::new(std::time::Instant::now());
+    static WAS_MACOS_ACTIVE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Hides the macOS application to the background and immediately resets the
+/// tracked activation state so a Dock click occurring before the next timer
+/// tick still registers as a fresh activation edge.
+pub fn hide_macos_app_for_background() {
+    mykeepass_platform_desktop::hide_macos_app();
+    WAS_MACOS_ACTIVE.set(false);
+}
+
+/// Polls whether the macOS application just transitioned from inactive to active.
+#[must_use]
+pub fn poll_macos_activation_edge() -> bool {
+    let is_active = mykeepass_platform_desktop::is_macos_app_active();
+    !WAS_MACOS_ACTIVE.replace(is_active) && is_active
+}
+
+/// Initializes the tracked macOS activation state from the current app state.
+pub fn sync_macos_activation_state() {
+    WAS_MACOS_ACTIVE.set(mykeepass_platform_desktop::is_macos_app_active());
 }
 
 /// Tracks keyboard and pointer activity on a native app window.

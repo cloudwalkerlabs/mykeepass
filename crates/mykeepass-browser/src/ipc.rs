@@ -19,7 +19,8 @@ use crate::protocol::{BrowserProtocolHandler, BrowserVaultPort};
 /// Maximum native messaging / IPC frame size (4 MiB).
 pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CONNECTIONS: usize = 16;
-const MAX_IN_FLIGHT_FRAMES: usize = 16;
+const MAX_IN_FLIGHT_FRAMES: usize = 32;
+const MAX_PER_ACTION_IN_FLIGHT: usize = 8;
 const FRAME_DEADLINE: Duration = Duration::from_secs(10);
 
 /// Default local IPC endpoint path for the current user.
@@ -349,22 +350,43 @@ async fn handle_connection(
 ) {
     let stream = Arc::new(stream);
     let session = Arc::new(tokio::sync::Mutex::new(BrowserSession::new()));
-    let slots = Arc::new(Semaphore::new(MAX_IN_FLIGHT_FRAMES));
-    let (frame_tx, mut frame_rx) =
-        mpsc::channel::<(String, tokio::sync::OwnedSemaphorePermit)>(MAX_IN_FLIGHT_FRAMES);
+    let total_slots = Arc::new(Semaphore::new(MAX_IN_FLIGHT_FRAMES));
+    let (frame_tx, mut frame_rx) = mpsc::channel::<(
+        String,
+        &'static str,
+        tokio::sync::OwnedSemaphorePermit,
+        tokio::sync::OwnedSemaphorePermit,
+    )>(MAX_IN_FLIGHT_FRAMES);
     let (resp_tx, mut resp_rx) = mpsc::channel::<Option<QueuedReply>>(MAX_IN_FLIGHT_FRAMES);
 
     let reader_stream = Arc::clone(&stream);
-    let reader_slots = Arc::clone(&slots);
+    let reader_total_slots = Arc::clone(&total_slots);
     let reader_fut = async move {
         let mut reader = reader_stream.as_ref();
+        let mut action_slots: HashMap<&'static str, Arc<Semaphore>> = HashMap::new();
         loop {
-            let Ok(permit) = Arc::clone(&reader_slots).acquire_owned().await else {
-                break;
-            };
             match read_ipc_frame(&mut reader).await {
                 Ok(Some(raw_json)) => {
-                    if frame_tx.send((raw_json, permit)).await.is_err() {
+                    let bucket = action_ordering_bucket(&raw_json);
+                    let per_action = action_slots
+                        .entry(bucket)
+                        .or_insert_with(|| Arc::new(Semaphore::new(MAX_PER_ACTION_IN_FLIGHT)));
+                    let Ok(action_permit) = Arc::clone(per_action).try_acquire_owned() else {
+                        warn!(
+                            action = bucket,
+                            "browser IPC per-action queue overloaded; closing connection"
+                        );
+                        break;
+                    };
+                    let Ok(total_permit) = Arc::clone(&reader_total_slots).try_acquire_owned()
+                    else {
+                        warn!("browser IPC connection overloaded; closing connection");
+                        break;
+                    };
+                    if frame_tx
+                        .try_send((raw_json, bucket, action_permit, total_permit))
+                        .is_err()
+                    {
                         break;
                     }
                 }
@@ -410,10 +432,9 @@ async fn handle_connection(
                 biased;
                 _ = in_flight.join_next(), if !in_flight.is_empty() => {}
                 received = frame_rx.recv() => {
-                    let Some((raw_json, permit)) = received else {
+                    let Some((raw_json, bucket, action_permit, total_permit)) = received else {
                         break;
                     };
-                    let bucket = action_ordering_bucket(&raw_json);
                     let prev_done = action_tails.remove(bucket);
                     let (done_tx, done_rx) = oneshot::channel::<()>();
                     action_tails.insert(bucket, done_rx);
@@ -422,7 +443,8 @@ async fn handle_connection(
                     let s = Arc::clone(&session);
                     let tx = resp_tx.clone();
                     in_flight.spawn(async move {
-                        let _permit = permit;
+                        let _action_permit = action_permit;
+                        let _total_permit = total_permit;
                         if let Some(prev) = prev_done {
                             let _ = prev.await;
                         }
