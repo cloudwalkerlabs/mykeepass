@@ -101,6 +101,8 @@ interprocess = { version = "2", features = ["tokio"] }
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
 ksni = { version = "0.3", features = ["blocking"] }
 localauthentication-rs = "0.1"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSResponder", "NSRunningApplication"] }
 futures-core = "0.3"
 mundy = { version = "0.2", default-features = false, features = ["color-scheme"] }
 rfd = "0.17"

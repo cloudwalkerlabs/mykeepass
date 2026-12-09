@@ -10,6 +10,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
+use i_slint_backend_winit::WinitWindowAccessor as _;
 use mykeepass_app_model::{AppCommand, AppController};
 use mykeepass_browser::{
     ApprovalDecision, ApprovalRequest, BrowserAssociation, BrowserError, BrowserGroupNode,
@@ -365,6 +366,17 @@ impl BrowserBridge {
         self.approval_queue.borrow_mut().deny_all();
     }
 
+    /// Dismisses any timed-out or disconnected browser approval requests.
+    pub fn prune_closed_approvals(&self) {
+        self.approval_queue.borrow_mut().prune_closed();
+    }
+
+    /// Returns `true` if a browser approval dialog is currently awaiting user input.
+    #[must_use]
+    pub fn has_active_approval(&self) -> bool {
+        self.approval_queue.borrow().has_active()
+    }
+
     /// Stops the IPC server, aborts the approval bridge task, and denies any pending prompts.
     pub fn shutdown(&self) {
         self.enabled.set(false);
@@ -518,22 +530,36 @@ impl BrowserApprovalQueue {
         if envelope.respond.is_closed() || this.pending.len() >= 15 {
             return;
         }
-        if this
-            .active
-            .as_ref()
-            .is_some_and(|active| active.respond.is_closed())
-        {
-            this.deny_all();
-        }
+        this.prune_closed();
         if this.active.is_none() {
             let dialog = this.ensure_dialog(queue, ui);
             if let Some(dialog) = dialog {
                 present_approval_dialog(&dialog, &envelope.request);
-                let _ = dialog.show();
+                show_and_focus_approval_dialog(&dialog);
             }
             this.active = Some(envelope);
         } else {
             this.pending.push_back(envelope);
+        }
+    }
+
+    /// Returns `true` if an approval request is currently active.
+    #[must_use]
+    pub const fn has_active(&self) -> bool {
+        self.active.is_some()
+    }
+
+    /// Removes any timed-out or cancelled requests and advances/hides the dialog.
+    pub fn prune_closed(&mut self) {
+        self.pending
+            .retain(|envelope| !envelope.respond.is_closed());
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.respond.is_closed())
+        {
+            self.active = None;
+            self.advance();
         }
     }
 
@@ -637,17 +663,40 @@ impl BrowserApprovalQueue {
     }
 
     fn advance(&mut self) {
-        if let Some(next) = self.pending.pop_front() {
+        while let Some(next) = self.pending.pop_front() {
+            if next.respond.is_closed() {
+                continue;
+            }
             if let Some(dialog) = &self.dialog {
                 present_approval_dialog(dialog, &next.request);
-                let _ = dialog.show();
+                show_and_focus_approval_dialog(dialog);
             }
             self.active = Some(next);
-        } else if let Some(dialog) = &self.dialog {
+            return;
+        }
+        if let Some(dialog) = &self.dialog {
             clear_approval_dialog(dialog);
             let _ = dialog.hide();
         }
     }
+}
+
+fn show_and_focus_approval_dialog(dialog: &BrowserApprovalDialog) {
+    mykeepass_platform_desktop::activate_macos_app();
+    let _ = dialog.show();
+    let _ = dialog.window().with_winit_window(|window| {
+        window.set_visible(true);
+        window.set_minimized(false);
+        window.focus_window();
+    });
+    let weak = dialog.as_weak();
+    slint::Timer::single_shot(std::time::Duration::from_millis(60), move || {
+        if let Some(dialog) = weak.upgrade() {
+            let _ = dialog.window().with_winit_window(|window| {
+                window.focus_window();
+            });
+        }
+    });
 }
 
 /// Populates the native [`BrowserApprovalDialog`] for `request`.

@@ -4026,6 +4026,8 @@ dependencies = [
  "mykeepass-core",
  "mykeepass-desktop-config",
  "mykeepass-kdbx",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
  "rand 0.8.8",
  "rfd",
  "secrecy",

@@ -165,15 +165,19 @@ fn spawn_tray_async(
     let tray_flag_for_close = tray_active_flag;
     let weak = ui.as_weak();
     ui.window().on_close_requested(move || {
-        let active = tray_active_for_close.get()
+        let keep_in_background = cfg!(target_os = "macos")
+            || tray_active_for_close.get()
             || tray_flag_for_close.load(std::sync::atomic::Ordering::Acquire);
-        if active {
-            tray_active_for_close.set(true);
+        if keep_in_background {
+            if !cfg!(target_os = "macos") {
+                tray_active_for_close.set(true);
+            }
             ACTIVE_DIALOGS.with(|slot| {
                 if let Some(dialogs) = slot.borrow().as_ref() {
                     dialogs.hide_all();
                 }
             });
+            mykeepass_platform_desktop::hide_macos_app();
             CloseRequestResponse::HideWindow
         } else {
             if let Some(ui) = weak.upgrade() {
@@ -240,8 +244,30 @@ fn run_gui(launch: mykeepass_app::cli::LaunchOptions) -> Result<(), Box<dyn std:
         let weak = ui.as_weak();
         let ctrl = Arc::clone(&controller);
         let last_status = RefCell::new(TrayStatus::default());
+        #[cfg(target_os = "macos")]
+        let was_macos_active = Cell::new(mykeepass_platform_desktop::is_macos_app_active());
         tray_timer.start(TimerMode::Repeated, Duration::from_millis(150), move || {
             let Some(ui) = weak.upgrade() else { return };
+            ACTIVE_DIALOGS.with(|slot| {
+                if let Some(dialogs) = slot.borrow().as_ref() {
+                    dialogs.prune_closed_browser_approvals();
+                }
+            });
+            #[cfg(target_os = "macos")]
+            {
+                let is_active = mykeepass_platform_desktop::is_macos_app_active();
+                let became_active = !was_macos_active.replace(is_active) && is_active;
+                if became_active && !ui.window().is_visible() {
+                    let approval_active = ACTIVE_DIALOGS.with(|slot| {
+                        slot.borrow()
+                            .as_ref()
+                            .is_some_and(|dialogs| dialogs.has_active_browser_approval())
+                    });
+                    if !approval_active {
+                        show_and_focus_window(&ui);
+                    }
+                }
+            }
             if ui.get_screen().as_str() == "workspace" {
                 if ctrl.active_vault().is_none() {
                     clear_workspace_secrets(&ui);
@@ -282,6 +308,7 @@ fn run_gui(launch: mykeepass_app::cli::LaunchOptions) -> Result<(), Box<dyn std:
                                 dialogs.hide_all();
                             }
                         });
+                        mykeepass_platform_desktop::hide_macos_app();
                     }
                 } else {
                     handle_tray_action(&ui, &ctrl, action);

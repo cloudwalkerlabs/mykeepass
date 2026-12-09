@@ -212,6 +212,22 @@ impl DialogWindows {
         }
     }
 
+    /// Dismisses any timed-out or disconnected browser approval dialogs.
+    pub fn prune_closed_browser_approvals(&self) {
+        if let Some(bridge) = self.browser_bridge.borrow().as_ref() {
+            bridge.prune_closed_approvals();
+        }
+    }
+
+    /// Returns `true` if a browser approval dialog is currently active.
+    #[must_use]
+    pub fn has_active_browser_approval(&self) -> bool {
+        self.browser_bridge
+            .borrow()
+            .as_ref()
+            .is_some_and(|bridge| bridge.has_active_approval())
+    }
+
     /// Stops the live browser IPC server and cleans up its socket file.
     pub fn shutdown_browser_bridge(&self) {
         if let Some(bridge) = self.browser_bridge.borrow_mut().take() {
@@ -1730,6 +1746,7 @@ pub fn tray_status_from_ui(ui: &AppWindow) -> TrayStatus {
 
 /// Shows, unminimizes, and focuses the main Slint window.
 pub fn show_and_focus_window(ui: &AppWindow) {
+    mykeepass_platform_desktop::activate_macos_app();
     let _ = ui.show();
     let _ = ui.window().with_winit_window(|window| {
         window.set_visible(true);
