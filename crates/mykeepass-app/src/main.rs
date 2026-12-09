@@ -18,8 +18,8 @@ use mykeepass_app_model::{
 use mykeepass_desktop_config::resolve_desktop_paths;
 use mykeepass_platform_desktop::clipboard::{ArboardClipboard, ClipboardBackend as _};
 use mykeepass_platform_desktop::{
-    TRAY_ICON_PNG, TRAY_ICON_TEMPLATE_PNG, TrayAction, TrayController, TrayStatus,
-    build_secret_store, decode_png_rgba,
+    DesktopBiometricGate, TRAY_ICON_PNG, TRAY_ICON_TEMPLATE_PNG, TrayAction, TrayController,
+    TrayStatus, build_secret_store, decode_png_rgba,
 };
 use secrecy::{ExposeSecret as _, SecretString};
 use slint::{CloseRequestResponse, ComponentHandle, Timer, TimerMode};
@@ -207,6 +207,7 @@ fn run_gui(launch: mykeepass_app::cli::LaunchOptions) -> Result<(), Box<dyn std:
     let mut config = ControllerConfig::new(paths, secrets);
     if !config.paths.is_isolated() {
         config.clipboard = Some(Arc::new(DesktopClipboard::default()));
+        config.biometrics = Some(Arc::new(DesktopBiometricGate::new()));
     }
     let controller = Arc::new(AppController::new(
         config,
