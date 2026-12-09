@@ -482,6 +482,139 @@ mod tests {
         Ok(())
     }
 
+    #[allow(clippy::too_many_lines)]
+    #[tokio::test]
+    async fn passkeys_register_honors_selected_group_name() -> Result<(), BrowserError> {
+        let dir = temp_test_dir("pk-group");
+        let worker = make_unlocked_worker(&dir);
+        let vault_port = Arc::new(VaultWorkerBrowserPort::new(Arc::clone(&worker)));
+        let handler = BrowserProtocolHandler::new(vault_port, Arc::new(AutoApproveGate));
+        let mut session = BrowserSession::new();
+        let mut client = BrowserClientCrypto::new();
+
+        // Handshake & associate
+        let handshake_req = json!({
+            "action": "change-public-keys",
+            "publicKey": client.public_key_b64(),
+            "nonce": STANDARD.encode(BrowserClientCrypto::random_nonce()),
+            "clientID": "pk-group-client"
+        });
+        let handshake_resp = handler
+            .handle_frame(&mut session, &handshake_req.to_string())
+            .await;
+        let server_pk = handshake_resp["publicKey"]
+            .as_str()
+            .ok_or_else(|| BrowserError::Protocol("missing server pk".into()))?;
+        client.set_server_public_key(server_pk)?;
+
+        let id_key = STANDARD.encode([0x55u8; 32]);
+        let assoc_resp = send_encrypted(
+            &handler,
+            &mut session,
+            &client,
+            "associate",
+            &json!({
+                "action": "associate",
+                "key": client.public_key_b64(),
+                "idKey": id_key
+            }),
+        )
+        .await?;
+        let assoc_id = assoc_resp["id"].as_str().unwrap_or_default().to_owned();
+
+        // Create an existing "Passkeys" group
+        let created = send_encrypted(
+            &handler,
+            &mut session,
+            &client,
+            "create-new-group",
+            &json!({"action": "create-new-group", "groupName": "Passkeys"}),
+        )
+        .await?;
+        assert_eq!(created["success"], "true");
+
+        // Register a passkey targeting the existing "Passkeys" group
+        let reg_existing = send_encrypted(
+            &handler,
+            &mut session,
+            &client,
+            "passkeys-register",
+            &json!({
+                "action": "passkeys-register",
+                "keys": [{"id": assoc_id, "key": id_key}],
+                "origin": "https://example.com",
+                "groupName": "Passkeys",
+                "publicKey": {
+                    "rp": {"id": "example.com", "name": "Example"},
+                    "user": {
+                        "id": URL_SAFE_NO_PAD.encode(b"alice-id"),
+                        "name": "alice",
+                        "displayName": "Alice"
+                    },
+                    "challenge": URL_SAFE_NO_PAD.encode(b"challenge-existing"),
+                    "pubKeyCredParams": [{"type": "public-key", "alg": COSE_ALG_ES256}]
+                }
+            }),
+        )
+        .await?;
+        assert_eq!(reg_existing["success"], "true");
+
+        // Register a passkey targeting a group that does not exist yet
+        let reg_new = send_encrypted(
+            &handler,
+            &mut session,
+            &client,
+            "passkeys-register",
+            &json!({
+                "action": "passkeys-register",
+                "keys": [{"id": assoc_id, "key": id_key}],
+                "origin": "https://work.example.org",
+                "groupName": "Work Passkeys",
+                "publicKey": {
+                    "rp": {"id": "work.example.org", "name": "Work"},
+                    "user": {
+                        "id": URL_SAFE_NO_PAD.encode(b"bob-id"),
+                        "name": "bob",
+                        "displayName": "Bob"
+                    },
+                    "challenge": URL_SAFE_NO_PAD.encode(b"challenge-new"),
+                    "pubKeyCredParams": [{"type": "public-key", "alg": COSE_ALG_ES256}]
+                }
+            }),
+        )
+        .await?;
+        assert_eq!(reg_new["success"], "true");
+
+        let (root_passkeys, passkeys_group_users, work_group_users) = worker
+            .run(|svc| {
+                let db = svc.database()?;
+                let root_pk = db.root.entries.iter().filter(|e| e.has_passkey()).count();
+                let in_group = |name: &str| -> Vec<String> {
+                    db.root
+                        .groups
+                        .iter()
+                        .find(|g| g.name == name)
+                        .map_or_default(|g| {
+                            g.entries
+                                .iter()
+                                .filter(|e| e.has_passkey())
+                                .filter_map(|e| e.username().map(str::to_owned))
+                                .collect()
+                        })
+                };
+                Ok((root_pk, in_group("Passkeys"), in_group("Work Passkeys")))
+            })
+            .await
+            .map_err(|e| BrowserError::Protocol(e.to_string()))?;
+
+        assert_eq!(root_passkeys, 0);
+        assert_eq!(passkeys_group_users, vec!["alice"]);
+        assert_eq!(work_group_users, vec!["bob"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn ipc_server_round_trip_on_isolated_socket() -> Result<(), BrowserError> {
         let dir = temp_test_dir("ipc");

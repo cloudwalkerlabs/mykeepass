@@ -168,6 +168,7 @@ pub trait BrowserVaultPort: Send + Sync {
         record: PasskeyRecord,
         title: String,
         url: String,
+        group_name: Option<String>,
     ) -> Result<Uuid, BrowserError>;
 }
 
@@ -295,10 +296,14 @@ impl BrowserVaultPort for VaultWorkerBrowserPort {
                 existing_uuid
             } else {
                 let db = svc.database()?;
+                let recycle_uuid = db
+                    .meta
+                    .recycle_bin_enabled
+                    .then_some(db.meta.recycle_bin_uuid);
                 let target_group = req
                     .group_name
                     .as_deref()
-                    .and_then(|name| find_group_by_name(&db.root, name))
+                    .and_then(|name| find_group_by_name(&db.root, recycle_uuid, name))
                     .unwrap_or(db.root.uuid);
 
                 let title = extract_match_host(&req.url).unwrap_or_else(|| req.url.clone());
@@ -386,9 +391,25 @@ impl BrowserVaultPort for VaultWorkerBrowserPort {
         record: PasskeyRecord,
         title: String,
         url: String,
+        group_name: Option<String>,
     ) -> Result<Uuid, BrowserError> {
         self.run(move |svc| {
-            let root_uuid = svc.database()?.root.uuid;
+            let (root_uuid, target_group) = {
+                let db = svc.database()?;
+                let recycle_uuid = db
+                    .meta
+                    .recycle_bin_enabled
+                    .then_some(db.meta.recycle_bin_uuid);
+                let existing = group_name
+                    .as_deref()
+                    .and_then(|name| find_group_by_name(&db.root, recycle_uuid, name));
+                (db.root.uuid, existing)
+            };
+            let target_group = match (target_group, group_name) {
+                (Some(uuid), _) => uuid,
+                (None, Some(name)) => svc.create_group(root_uuid, name)?,
+                (None, None) => root_uuid,
+            };
             let attrs = record.to_attributes();
             let mut entry = Entry::new();
             entry.set_plain_field(FIELD_TITLE, title);
@@ -401,7 +422,7 @@ impl BrowserVaultPort for VaultWorkerBrowserPort {
                 attrs.protected_private_key.0,
                 SecretString::from(attrs.protected_private_key.1.to_string()),
             );
-            let uuid = svc.add_entry(root_uuid, entry)?;
+            let uuid = svc.add_entry(target_group, entry)?;
             svc.save()?;
             Ok(uuid)
         })
@@ -982,9 +1003,15 @@ impl BrowserProtocolHandler {
         })
         .map_err(|e| (ERR_PASSKEY_FAILED, e.to_string()))?;
 
+        let group_name = payload
+            .get("groupName")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         let title = rp_name.unwrap_or_else(|| rp_id.clone());
         self.vault
-            .save_passkey(record, title, origin)
+            .save_passkey(record, title, origin, group_name)
             .await
             .map_err(|e| (ERR_PASSKEY_FAILED, e.to_string()))?;
 
@@ -1322,12 +1349,15 @@ fn build_group_nodes(group: &Group, recycle_uuid: Option<Uuid>) -> Vec<BrowserGr
         .collect()
 }
 
-fn find_group_by_name(group: &Group, name: &str) -> Option<Uuid> {
+fn find_group_by_name(group: &Group, recycle_uuid: Option<Uuid>, name: &str) -> Option<Uuid> {
+    if Some(group.uuid) == recycle_uuid {
+        return None;
+    }
     if group.name.eq_ignore_ascii_case(name) {
         return Some(group.uuid);
     }
     for child in &group.groups {
-        if let Some(found) = find_group_by_name(child, name) {
+        if let Some(found) = find_group_by_name(child, recycle_uuid, name) {
             return Some(found);
         }
     }

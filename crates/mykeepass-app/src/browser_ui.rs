@@ -223,8 +223,12 @@ impl BrowserVaultPort for ControllerBrowserVaultPort {
         record: PasskeyRecord,
         title: String,
         url: String,
+        group_name: Option<String>,
     ) -> Result<Uuid, BrowserError> {
-        let uuid = self.active_port()?.save_passkey(record, title, url).await?;
+        let uuid = self
+            .active_port()?
+            .save_passkey(record, title, url, group_name)
+            .await?;
         if self.is_current() {
             self.controller.notify_external_vault_change();
         }
