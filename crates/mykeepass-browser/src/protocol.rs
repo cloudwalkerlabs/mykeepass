@@ -44,8 +44,8 @@ impl Drop for SensitiveJson {
     }
 }
 
-/// Protocol version advertised to `keepassxc-browser` (matches KeePassXC 2.7.9+ passkey support).
-pub const PROTOCOL_VERSION: &str = "2.7.9";
+/// Protocol version advertised to `keepassxc-browser` (matches KeePassXC 2.7.12).
+pub const PROTOCOL_VERSION: &str = "2.7.12";
 
 /// KeePassXC-Browser error codes.
 pub const ERR_DATABASE_NOT_OPENED: u32 = 1;
@@ -573,7 +573,13 @@ impl BrowserProtocolHandler {
 
         let inner_result = match action {
             "get-databasehash" => self.cmd_get_databasehash().await,
-            "associate" => self.cmd_associate(session, payload).await,
+            "associate" => {
+                let result = self.cmd_associate(session, payload).await;
+                if result.is_ok() {
+                    session.associated = true;
+                }
+                result
+            }
             "test-associate" => {
                 let result = self.cmd_test_associate(payload).await;
                 session.associated = result.is_ok();
@@ -596,7 +602,10 @@ impl BrowserProtocolHandler {
         };
 
         match inner_result {
-            Ok(inner_json) => {
+            Ok(mut inner_json) => {
+                if let Some(obj) = inner_json.as_object_mut() {
+                    obj.insert("nonce".to_owned(), Value::String(encode_nonce(&resp_nonce)));
+                }
                 let inner_json = SensitiveJson(inner_json);
                 let Ok(serialized) = serde_json::to_string(&inner_json.0).map(Zeroizing::new)
                 else {

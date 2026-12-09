@@ -57,8 +57,12 @@ async fn send_encrypted(
     }
     let resp_msg = resp["message"].as_str().ok_or("missing message")?;
     let resp_nonce = resp["nonce"].as_str().ok_or("missing nonce")?;
+    let expected_nonce = STANDARD.encode(mykeepass_browser::increment_nonce(&nonce));
+    assert_eq!(resp_nonce, expected_nonce);
     let plaintext = client.decrypt(resp_msg, resp_nonce)?;
-    Ok(serde_json::from_str(&plaintext)?)
+    let parsed: Value = serde_json::from_str(&plaintext)?;
+    assert_eq!(parsed["nonce"].as_str(), Some(expected_nonce.as_str()));
+    Ok(parsed)
 }
 
 #[tokio::test]

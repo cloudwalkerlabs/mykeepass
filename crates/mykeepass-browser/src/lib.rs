@@ -152,7 +152,17 @@ mod tests {
             .and_then(Value::as_str)
             .ok_or_else(|| BrowserError::Protocol("missing response nonce".into()))?;
         let decrypted = client.decrypt(resp_msg, resp_nonce)?;
-        serde_json::from_str(&decrypted).map_err(|e| BrowserError::Protocol(e.to_string()))
+        let parsed: Value =
+            serde_json::from_str(&decrypted).map_err(|e| BrowserError::Protocol(e.to_string()))?;
+        let expected_nonce = STANDARD.encode(increment_nonce(&nonce));
+        if resp_nonce != expected_nonce
+            || parsed.get("nonce").and_then(Value::as_str) != Some(expected_nonce.as_str())
+        {
+            return Err(BrowserError::Protocol(
+                "response nonce mismatch in envelope or decrypted payload".into(),
+            ));
+        }
+        Ok(parsed)
     }
 
     #[test]
@@ -232,8 +242,20 @@ mod tests {
         )
         .await?;
         assert_eq!(assoc_resp["success"], "true");
+        assert_eq!(assoc_resp["version"], PROTOCOL_VERSION);
         let assoc_id = assoc_resp["id"].as_str().unwrap_or_default().to_owned();
         assert_ne!(assoc_id, "");
+
+        // 3b. Session is already associated immediately after `associate` (before `test-associate`)
+        let groups_after_assoc = send_encrypted(
+            &handler,
+            &mut session,
+            &client,
+            "get-database-groups",
+            &json!({"action": "get-database-groups"}),
+        )
+        .await?;
+        assert_eq!(groups_after_assoc["success"], "true");
 
         // 4. test-associate
         let test_assoc = send_encrypted(
