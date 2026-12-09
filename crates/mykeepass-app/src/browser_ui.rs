@@ -295,7 +295,11 @@ impl BrowserBridge {
 
         let (gate, rx) = ChannelApprovalGate::channel(16);
         let vault_port = Arc::new(ControllerBrowserVaultPort::new(Arc::clone(controller)));
-        let handler = Arc::new(BrowserProtocolHandler::new(vault_port, Arc::new(gate)));
+        let mut handler = BrowserProtocolHandler::new(vault_port, Arc::new(gate));
+        if let Some(biometrics) = controller.biometric_gate() {
+            handler = handler.with_biometric_gate(biometrics);
+        }
+        let handler = Arc::new(handler);
 
         let socket_path = self.socket_path.clone();
         let weak_bridge = Rc::downgrade(self);
@@ -723,12 +727,14 @@ pub fn present_approval_dialog(dialog: &BrowserApprovalDialog, request: &Approva
             dialog.set_approval_title("Connect Browser Extension".into());
             dialog.set_approval_detail(
                 "A browser extension wants to connect to this vault. Choose a name for this \
-                 connection and click OK to approve."
+                 connection to approve."
                     .into(),
             );
             dialog.set_approval_show_name(true);
             dialog.set_approval_name(suggested_name.clone().into());
             dialog.set_approval_options_selectable(false);
+            dialog.set_approval_approve_label("Approve".into());
+            dialog.set_approval_deny_label("Ignore".into());
             dialog
                 .set_approval_options(Rc::new(VecModel::<BrowserApprovalOption>::default()).into());
         }
@@ -757,6 +763,8 @@ pub fn present_approval_dialog(dialog: &BrowserApprovalDialog, request: &Approva
             dialog.set_approval_show_name(false);
             dialog.set_approval_name("".into());
             dialog.set_approval_options_selectable(false);
+            dialog.set_approval_approve_label("Share".into());
+            dialog.set_approval_deny_label("Deny".into());
             let opts: Vec<BrowserApprovalOption> = entries
                 .iter()
                 .map(|entry| {
@@ -796,6 +804,8 @@ pub fn present_approval_dialog(dialog: &BrowserApprovalDialog, request: &Approva
             dialog.set_approval_show_name(false);
             dialog.set_approval_name("".into());
             dialog.set_approval_options_selectable(false);
+            dialog.set_approval_approve_label(verb.into());
+            dialog.set_approval_deny_label("Ignore".into());
             dialog
                 .set_approval_options(Rc::new(VecModel::<BrowserApprovalOption>::default()).into());
         }
@@ -817,6 +827,8 @@ pub fn present_approval_dialog(dialog: &BrowserApprovalDialog, request: &Approva
             dialog.set_approval_show_name(false);
             dialog.set_approval_name("".into());
             dialog.set_approval_options_selectable(false);
+            dialog.set_approval_approve_label("Create Passkey".into());
+            dialog.set_approval_deny_label("Cancel".into());
             dialog
                 .set_approval_options(Rc::new(VecModel::<BrowserApprovalOption>::default()).into());
         }
@@ -836,6 +848,8 @@ pub fn present_approval_dialog(dialog: &BrowserApprovalDialog, request: &Approva
             dialog.set_approval_show_name(false);
             dialog.set_approval_name("".into());
             dialog.set_approval_options_selectable(true);
+            dialog.set_approval_approve_label("Sign In".into());
+            dialog.set_approval_deny_label("Cancel".into());
             let opts: Vec<BrowserApprovalOption> = candidates
                 .iter()
                 .map(|c| {
@@ -867,6 +881,8 @@ pub fn clear_approval_dialog(dialog: &BrowserApprovalDialog) {
     dialog.set_approval_show_name(false);
     dialog.set_approval_name("".into());
     dialog.set_approval_options_selectable(true);
+    dialog.set_approval_approve_label("Approve".into());
+    dialog.set_approval_deny_label("Cancel".into());
     dialog.set_approval_selected(0);
     dialog.set_approval_options(Rc::new(VecModel::<BrowserApprovalOption>::default()).into());
 }

@@ -14,34 +14,36 @@ pub struct LoginApprovalSummary {
     pub username: String,
 }
 
+fn host_and_port(url: &Url) -> Option<String> {
+    let host = url.host_str().filter(|h| !h.is_empty())?;
+    Some(match url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_owned(),
+    })
+}
+
 /// Formats a browser URL into a concise, human-readable site label (host and optional
 /// non-default port) without leaking query strings, paths, fragments, or credentials.
+///
+/// Returns a fixed neutral label (`"this site"`) whenever no host can be parsed.
 #[must_use]
 pub fn display_site_for_url(raw_url: &str) -> String {
     let trimmed = raw_url.trim();
     if trimmed.is_empty() {
         return "this site".to_owned();
     }
-    let parsed = Url::parse(trimmed).or_else(|_| Url::parse(&format!("https://{trimmed}")));
-    if let Ok(url) = parsed
-        && let Some(host) = url.host_str()
+    if let Some(site) = Url::parse(trimmed).ok().and_then(|u| host_and_port(&u)) {
+        return site;
+    }
+    if !trimmed.contains("://")
+        && let Some(site) = Url::parse(&format!("https://{trimmed}"))
+            .ok()
+            .filter(|u| u.username().is_empty() && u.password().is_none())
+            .and_then(|u| host_and_port(&u))
     {
-        return match url.port() {
-            Some(port) => format!("{host}:{port}"),
-            None => host.to_owned(),
-        };
+        return site;
     }
-    let stripped = trimmed
-        .split(['?', '#'])
-        .next()
-        .unwrap_or(trimmed)
-        .trim_end_matches('/');
-    if stripped.chars().count() > 64 {
-        let short: String = stripped.chars().take(61).collect();
-        format!("{short}…")
-    } else {
-        stripped.to_owned()
-    }
+    "this site".to_owned()
 }
 
 /// A candidate passkey offered to the user during `passkeys-get` approval.

@@ -601,6 +601,8 @@ fn software_layouts_about_and_s1_workspace() -> Result<(), Box<dyn std::error::E
         };
         mykeepass_app::browser_ui::present_approval_dialog(&approval_dlg, &assoc_req);
         assert!(approval_dlg.get_approval_show_name());
+        assert_eq!(approval_dlg.get_approval_approve_label(), "Approve");
+        assert_eq!(approval_dlg.get_approval_deny_label(), "Ignore");
         assert!(
             !approval_dlg
                 .get_approval_detail()
@@ -639,6 +641,8 @@ fn software_layouts_about_and_s1_workspace() -> Result<(), Box<dyn std::error::E
             "Login approval must not dump full URL path or query parameters: {login_detail}"
         );
         assert!(!approval_dlg.get_approval_options_selectable());
+        assert_eq!(approval_dlg.get_approval_approve_label(), "Share");
+        assert_eq!(approval_dlg.get_approval_deny_label(), "Deny");
         assert_eq!(
             slint::Model::row_count(&approval_dlg.get_approval_options()),
             2
@@ -662,6 +666,8 @@ fn software_layouts_about_and_s1_workspace() -> Result<(), Box<dyn std::error::E
         };
         mykeepass_app::browser_ui::present_approval_dialog(&approval_dlg, &req);
         assert!(approval_dlg.get_approval_options_selectable());
+        assert_eq!(approval_dlg.get_approval_approve_label(), "Sign In");
+        assert_eq!(approval_dlg.get_approval_deny_label(), "Cancel");
         approval_dlg.show()?;
         let passkey_dialog = render(&approval_win, 500, 320);
         capture("p4-passkey-approval", &passkey_dialog)?;

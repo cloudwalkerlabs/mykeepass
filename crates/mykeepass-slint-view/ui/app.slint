@@ -422,7 +422,7 @@ export component GeneratorDialog inherits Dialog {
     }
 }
 
-export component BrowserApprovalDialog inherits Dialog {
+export component BrowserApprovalDialog inherits Window {
     title: root.approval-title != "" ? root.approval-title : @tr("Browser Request — MyKeePass");
     icon: @image-url("../../../assets/window_icon.png");
     preferred-width: 500px;
@@ -441,6 +441,8 @@ export component BrowserApprovalDialog inherits Dialog {
     in property <[BrowserApprovalOption]> approval-options;
     in property <bool> approval-options-selectable: true;
     in-out property <int> approval-selected: 0;
+    in property <string> approval-approve-label: @tr("Approve");
+    in property <string> approval-deny-label: @tr("Cancel");
 
     callback approve();
     callback deny();
@@ -544,15 +546,20 @@ export component BrowserApprovalDialog inherits Dialog {
             vertical-stretch: 1;
             background: transparent;
         }
-    }
 
-    StandardButton {
-        kind: cancel;
-        clicked => { root.deny(); }
-    }
-    StandardButton {
-        kind: ok;
-        clicked => { root.approve(); }
+        HorizontalLayout {
+            spacing: 10px;
+            Rectangle { horizontal-stretch: 1; background: transparent; }
+            Button {
+                text: root.approval-deny-label;
+                clicked => { root.deny(); }
+            }
+            Button {
+                text: root.approval-approve-label;
+                primary: true;
+                clicked => { root.approve(); }
+            }
+        }
     }
 }
 

@@ -859,6 +859,12 @@ impl AppController {
         self.session_epoch.load(Ordering::Acquire)
     }
 
+    /// Returns the configured OS biometric gate, if any.
+    #[must_use]
+    pub fn biometric_gate(&self) -> Option<Arc<dyn BiometricGate>> {
+        self.biometrics.clone()
+    }
+
     /// Returns a handle to the controller's Tokio runtime, if still active.
     #[must_use]
     pub fn runtime_handle(&self) -> Option<tokio::runtime::Handle> {

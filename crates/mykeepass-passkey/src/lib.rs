@@ -109,6 +109,7 @@ mod tests {
             challenge_b64url: "dGVzdC1jaGFsbGVuZ2UtMTIz".to_owned(),
             pub_key_cred_params: vec![COSE_ALG_ES256, COSE_ALG_EDDSA],
             cross_origin: false,
+            user_verified: true,
         };
 
         let (record, reg_resp) = create_passkey(&reg_req)?;
@@ -139,6 +140,7 @@ mod tests {
             rp_id: "github.com".to_owned(),
             challenge_b64url: "YXNzZXJ0aW9uLWNoYWxsZW5nZQ".to_owned(),
             cross_origin: false,
+            user_verified: true,
         };
         let assertion = sign_assertion(&decoded, &assert_req)?;
         verify_assertion(&decoded, &assertion)?;
@@ -163,6 +165,7 @@ mod tests {
             challenge_b64url: "bG9jYWwtY2hhbGxlbmdl".to_owned(),
             pub_key_cred_params: vec![COSE_ALG_EDDSA],
             cross_origin: false,
+            user_verified: false,
         };
 
         let (record, reg_resp) = create_passkey(&reg_req)?;
@@ -174,6 +177,7 @@ mod tests {
             rp_id: "localhost".to_owned(),
             challenge_b64url: "bG9jYWwtYXNzZXJ0".to_owned(),
             cross_origin: false,
+            user_verified: false,
         };
         let assertion = sign_assertion(&record, &assert_req)?;
         verify_assertion(&record, &assertion)?;
@@ -218,6 +222,7 @@ mod tests {
             challenge_b64url: "Y2hhbGxlbmdl".to_owned(),
             pub_key_cred_params: vec![COSE_ALG_ES256],
             cross_origin: false,
+            user_verified: false,
         })?;
         let dbg = format!("{record:?}");
         assert!(dbg.contains("[REDACTED]"));

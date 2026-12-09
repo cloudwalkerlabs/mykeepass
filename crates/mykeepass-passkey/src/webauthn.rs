@@ -59,6 +59,8 @@ pub struct RegistrationRequest {
     pub pub_key_cred_params: Vec<i64>,
     /// Whether the request originated from a cross-origin iframe.
     pub cross_origin: bool,
+    /// Whether user verification (`UV`) was performed for this request.
+    pub user_verified: bool,
 }
 
 /// Output of a WebAuthn passkey registration, ready to return to `keepassxc-browser`.
@@ -92,6 +94,8 @@ pub struct AssertionRequest {
     pub challenge_b64url: String,
     /// Whether the request originated from a cross-origin iframe.
     pub cross_origin: bool,
+    /// Whether user verification (`UV`) was performed for this request.
+    pub user_verified: bool,
 }
 
 /// Output of a WebAuthn passkey assertion, ready to return to `keepassxc-browser`.
@@ -224,7 +228,10 @@ pub fn create_passkey(
     let spki_der = keypair.public_key_spki_der()?;
 
     let backup_eligible = true;
-    let flags = FLAG_UP | FLAG_UV | FLAG_BE | FLAG_BS | FLAG_AT;
+    let mut flags = FLAG_UP | FLAG_BE | FLAG_BS | FLAG_AT;
+    if req.user_verified {
+        flags |= FLAG_UV;
+    }
     let auth_data = build_registration_auth_data(&rp_id, flags, &credential_id, &cose_pub)?;
 
     // Build attestationObject = { "fmt": "none", "attStmt": {}, "authData": bstr(auth_data) }
@@ -298,7 +305,10 @@ pub fn sign_assertion(
 
     let keypair = PasskeyKeyPair::from_pkcs8_pem(&record.private_key_pem)?;
 
-    let mut flags = FLAG_UP | FLAG_UV;
+    let mut flags = FLAG_UP;
+    if req.user_verified {
+        flags |= FLAG_UV;
+    }
     if record.backup_eligible {
         flags |= FLAG_BE | FLAG_BS;
     }

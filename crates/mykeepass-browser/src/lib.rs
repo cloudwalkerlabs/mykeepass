@@ -414,7 +414,7 @@ mod tests {
                     .ok_or_else(|| BrowserError::Protocol("missing authenticator data".into()))?,
             )
             .map_err(|error| BrowserError::Protocol(error.to_string()))?;
-        assert_eq!(auth_data.get(32).map(|flags| flags & 0x05), Some(0x05));
+        assert_eq!(auth_data.get(32).map(|flags| flags & 0x05), Some(0x01));
 
         // Verify the WebAuthn signature cryptographically against the stored entry!
         let stored_passkeys = worker
@@ -1324,6 +1324,30 @@ mod tests {
         Ok(())
     }
 
+    struct TestBiometricGate {
+        available: bool,
+        approve: bool,
+    }
+
+    impl mykeepass_core::BiometricGate for TestBiometricGate {
+        fn is_available(&self) -> bool {
+            self.available
+        }
+
+        fn verify(&self, _reason: &str) -> Result<(), mykeepass_core::PlatformError> {
+            if !self.available {
+                return Err(mykeepass_core::PlatformError::Unavailable(
+                    "unavailable".into(),
+                ));
+            }
+            if self.approve {
+                Ok(())
+            } else {
+                Err(mykeepass_core::PlatformError::Cancelled)
+            }
+        }
+    }
+
     #[test]
     fn display_site_for_url_strips_paths_queries_and_preserves_custom_ports() {
         assert_eq!(
@@ -1337,11 +1361,35 @@ mod tests {
             "localhost:8080"
         );
         assert_eq!(
+            display_site_for_url("localhost:8080/oauth/authorize?client_id=abc"),
+            "localhost:8080"
+        );
+        assert_eq!(
             display_site_for_url("https://github.com:443/login?return_to=%2Fsettings"),
             "github.com"
         );
+        assert_eq!(
+            display_site_for_url("https://user:secret@example.com/private/path"),
+            "example.com"
+        );
         assert_eq!(display_site_for_url("example.com/login"), "example.com");
         assert_eq!(display_site_for_url("   "), "this site");
+        assert_eq!(
+            display_site_for_url("file:///Users/alice/secret.html"),
+            "this site"
+        );
+        assert_eq!(
+            display_site_for_url("mailto:alice@example.com"),
+            "this site"
+        );
+        assert_eq!(
+            display_site_for_url("data:text/html,<script>secret</script>"),
+            "this site"
+        );
+        assert_eq!(
+            display_site_for_url("not a valid url /secret/path"),
+            "this site"
+        );
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1352,8 +1400,13 @@ mod tests {
         let worker = make_unlocked_worker(&dir);
         let vault_port: Arc<dyn BrowserVaultPort> =
             Arc::new(VaultWorkerBrowserPort::new(Arc::clone(&worker)));
+        let verified_gate: Arc<dyn mykeepass_core::BiometricGate> = Arc::new(TestBiometricGate {
+            available: true,
+            approve: true,
+        });
         let handler =
-            BrowserProtocolHandler::new(Arc::clone(&vault_port), Arc::new(AutoApproveGate));
+            BrowserProtocolHandler::new(Arc::clone(&vault_port), Arc::new(AutoApproveGate))
+                .with_biometric_gate(verified_gate);
 
         let mut session = BrowserSession::new();
         let mut client = BrowserClientCrypto::new();
@@ -1379,8 +1432,37 @@ mod tests {
         .await?;
         let assoc_id = assoc_resp["id"].as_str().unwrap_or_default().to_owned();
 
-        // 1. passkeys-register with userVerification="required", rp.id=null (fallback to origin host),
-        //    and extensions.credProps=true must succeed and set UP+UV flags.
+        // 0. Without a biometric gate, userVerification="required" must be rejected with 23
+        //    instead of falsely asserting UV.
+        let no_uv_handler =
+            BrowserProtocolHandler::new(Arc::clone(&vault_port), Arc::new(AutoApproveGate));
+        let no_uv_reg = send_encrypted(
+            &no_uv_handler,
+            &mut session,
+            &client,
+            "passkeys-register",
+            &json!({
+                "action": "passkeys-register",
+                "keys": [{"id": assoc_id, "key": id_key}],
+                "origin": "https://webauthn.io",
+                "publicKey": {
+                    "rp": {"id": "webauthn.io", "name": "WebAuthn.io"},
+                    "user": {
+                        "id": URL_SAFE_NO_PAD.encode(b"user-handle-no-uv"),
+                        "name": "alice@webauthn.io"
+                    },
+                    "challenge": URL_SAFE_NO_PAD.encode(b"challenge-no-uv"),
+                    "pubKeyCredParams": [{"type": "public-key", "alg": COSE_ALG_ES256}],
+                    "authenticatorSelection": { "userVerification": "required" }
+                }
+            }),
+        )
+        .await?;
+        assert_eq!(no_uv_reg["success"], "true");
+        assert_eq!(no_uv_reg["response"]["errorCode"], json!(23));
+
+        // 1. With a verified biometric gate, passkeys-register with userVerification="required",
+        //    rp.id=null (fallback to origin host), and extensions.credProps=true succeeds and sets UP+UV.
         let reg = send_encrypted(
             &handler,
             &mut session,
@@ -1427,8 +1509,37 @@ mod tests {
             .to_owned();
         assert_ne!(cred_id, "");
 
-        // 2. passkeys-register with the existing credential in excludeCredentials returns
-        //    encrypted passkey errorCode 21 (PASSKEYS_CREDENTIAL_IS_EXCLUDED).
+        // 2a. User denial on passkeys-register with an excluded credential MUST return 22 (canceled),
+        //     never disclosing the exclusion match before consent.
+        let deny_handler =
+            BrowserProtocolHandler::new(Arc::clone(&vault_port), Arc::new(AutoDenyGate));
+        let denied_excluded = send_encrypted(
+            &deny_handler,
+            &mut session,
+            &client,
+            "passkeys-register",
+            &json!({
+                "action": "passkeys-register",
+                "keys": [{"id": assoc_id, "key": id_key}],
+                "origin": "https://webauthn.io",
+                "publicKey": {
+                    "rp": {"id": "webauthn.io", "name": "WebAuthn.io"},
+                    "user": {
+                        "id": URL_SAFE_NO_PAD.encode(b"user-handle-uv"),
+                        "name": "alice@webauthn.io"
+                    },
+                    "challenge": URL_SAFE_NO_PAD.encode(b"challenge-uv-excl-deny"),
+                    "pubKeyCredParams": [{"type": "public-key", "alg": COSE_ALG_ES256}],
+                    "excludeCredentials": [{"type": "public-key", "id": cred_id}]
+                }
+            }),
+        )
+        .await?;
+        assert_eq!(denied_excluded["success"], "true");
+        assert_eq!(denied_excluded["response"]["errorCode"], json!(22));
+
+        // 2b. After approval, passkeys-register with the existing credential in excludeCredentials
+        //     returns encrypted passkey errorCode 21 (PASSKEYS_CREDENTIAL_IS_EXCLUDED).
         let excluded = send_encrypted(
             &handler,
             &mut session,
@@ -1454,8 +1565,8 @@ mod tests {
         assert_eq!(excluded["success"], "true");
         assert_eq!(excluded["response"]["errorCode"], json!(21));
 
-        // 3. passkeys-get with userVerification="required", rpId="", allowCredentials=null succeeds
-        //    and sets UP+UV flags + clientExtensionResults.
+        // 3a. passkeys-get with userVerification="required", rpId="", allowCredentials=null succeeds
+        //     when verified and sets UP+UV flags + clientExtensionResults.
         let assertion = send_encrypted(
             &handler,
             &mut session,
@@ -1489,6 +1600,34 @@ mod tests {
             .map_err(|e| BrowserError::Protocol(e.to_string()))?;
         assert_eq!(get_auth_data.get(32).map(|f| f & 0x05), Some(0x05));
 
+        // 3b. passkeys-get with userVerification="discouraged" skips biometrics and sets UP only (0x01).
+        let discouraged = send_encrypted(
+            &handler,
+            &mut session,
+            &client,
+            "passkeys-get",
+            &json!({
+                "action": "passkeys-get",
+                "keys": [{"id": assoc_id, "key": id_key}],
+                "origin": "https://webauthn.io",
+                "publicKey": {
+                    "rpId": "webauthn.io",
+                    "challenge": URL_SAFE_NO_PAD.encode(b"challenge-get-discouraged"),
+                    "userVerification": "discouraged"
+                }
+            }),
+        )
+        .await?;
+        assert_eq!(discouraged["success"], "true");
+        let disc_auth_data = URL_SAFE_NO_PAD
+            .decode(
+                discouraged["response"]["response"]["authenticatorData"]
+                    .as_str()
+                    .unwrap_or_default(),
+            )
+            .map_err(|e| BrowserError::Protocol(e.to_string()))?;
+        assert_eq!(disc_auth_data.get(32).map(|f| f & 0x05), Some(0x01));
+
         // 4. passkeys-get for a site with no passkeys returns encrypted errorCode 15.
         let missing = send_encrypted(
             &handler,
@@ -1511,7 +1650,6 @@ mod tests {
         assert_eq!(missing["response"]["errorCode"], json!(15));
 
         // 5. User denial on passkeys-get returns encrypted errorCode 22 (PASSKEYS_REQUEST_CANCELED).
-        let deny_handler = BrowserProtocolHandler::new(vault_port, Arc::new(AutoDenyGate));
         let denied = send_encrypted(
             &deny_handler,
             &mut session,

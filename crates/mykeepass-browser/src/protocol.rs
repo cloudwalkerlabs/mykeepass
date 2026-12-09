@@ -5,7 +5,9 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use mykeepass_core::{PasswordConfig, VaultWorker, generate_password};
+use mykeepass_core::{
+    BiometricGate, PasswordConfig, PlatformError, VaultWorker, generate_password,
+};
 use mykeepass_kdbx::{
     Entry, EntryValue, FIELD_PASSWORD, FIELD_TITLE, FIELD_URL, FIELD_USERNAME, Group,
 };
@@ -460,13 +462,25 @@ impl BrowserVaultPort for VaultWorkerBrowserPort {
 pub struct BrowserProtocolHandler {
     vault: Arc<dyn BrowserVaultPort>,
     approval: Arc<dyn ApprovalGate>,
+    biometrics: Option<Arc<dyn BiometricGate>>,
 }
 
 impl BrowserProtocolHandler {
     /// Creates a new protocol handler wired to `vault` and `approval`.
     #[must_use]
     pub fn new(vault: Arc<dyn BrowserVaultPort>, approval: Arc<dyn ApprovalGate>) -> Self {
-        Self { vault, approval }
+        Self {
+            vault,
+            approval,
+            biometrics: None,
+        }
+    }
+
+    /// Attaches an OS [`BiometricGate`] used for per-request WebAuthn user verification (`UV`).
+    #[must_use]
+    pub fn with_biometric_gate(mut self, biometrics: Arc<dyn BiometricGate>) -> Self {
+        self.biometrics = Some(biometrics);
+        self
     }
 
     /// Processes a single incoming JSON frame from `keepassxc-browser` and returns the JSON response.
@@ -553,7 +567,8 @@ impl BrowserProtocolHandler {
                 let scoped_vault = pinned_vault
                     .clone()
                     .unwrap_or_else(|| Arc::clone(&self.vault));
-                let scoped = Self::new(Arc::clone(&scoped_vault), Arc::clone(&self.approval));
+                let mut scoped = Self::new(Arc::clone(&scoped_vault), Arc::clone(&self.approval));
+                scoped.biometrics = self.biometrics.clone();
                 let response = scoped
                     .handle_encrypted_action_shared(session, action, &envelope)
                     .await;
@@ -1091,7 +1106,7 @@ impl BrowserProtocolHandler {
     #[allow(clippy::too_many_lines)]
     async fn cmd_passkeys_register(&self, payload: &Value) -> Result<Value, (u32, String)> {
         self.verify_payload_keys(payload).await?;
-        let (pk, origin, rp_id) = match passkey_context(
+        let (pk, origin, rp_id, uv_mode) = match passkey_context(
             payload,
             "/rp/id",
             "/authenticatorSelection/userVerification",
@@ -1159,21 +1174,8 @@ impl BrowserProtocolHandler {
             Ok(ids) => ids,
             Err(code) => return Ok(passkey_error_response("passkeys-register", code)),
         };
-        if !exclude_ids.is_empty() {
-            let existing = self
-                .vault
-                .find_passkeys(&rp_id, &exclude_ids)
-                .await
-                .map_err(|e| (ERR_DATABASE_NOT_OPENED, e.to_string()))?;
-            if !existing.is_empty() {
-                return Ok(passkey_error_response(
-                    "passkeys-register",
-                    PASSKEYS_CREDENTIAL_IS_EXCLUDED,
-                ));
-            }
-        }
 
-        // Mandatory explicit user consent before generating & storing a passkey.
+        // Mandatory explicit user consent before disclosing exclusion matches or creating a passkey.
         let decision = self
             .approval
             .request_approval(ApprovalRequest::PasskeyRegister {
@@ -1189,6 +1191,31 @@ impl BrowserProtocolHandler {
             ));
         }
 
+        let user_verified = match self
+            .verify_passkey_user(
+                uv_mode,
+                format!("Create passkey for {user_name} on {rp_id}"),
+            )
+            .await
+        {
+            Ok(verified) => verified,
+            Err(code) => return Ok(passkey_error_response("passkeys-register", code)),
+        };
+
+        if !exclude_ids.is_empty() {
+            let existing = self
+                .vault
+                .find_passkeys(&rp_id, &exclude_ids)
+                .await
+                .map_err(|e| (ERR_DATABASE_NOT_OPENED, e.to_string()))?;
+            if !existing.is_empty() {
+                return Ok(passkey_error_response(
+                    "passkeys-register",
+                    PASSKEYS_CREDENTIAL_IS_EXCLUDED,
+                ));
+            }
+        }
+
         let (record, reg_resp) = match create_passkey(&RegistrationRequest {
             origin: origin.clone(),
             rp_id: rp_id.clone(),
@@ -1199,6 +1226,7 @@ impl BrowserProtocolHandler {
             challenge_b64url,
             pub_key_cred_params,
             cross_origin: false,
+            user_verified,
         }) {
             Ok(created) => created,
             Err(mykeepass_passkey::PasskeyError::UnsupportedAlgorithm(_)) => {
@@ -1265,10 +1293,11 @@ impl BrowserProtocolHandler {
     #[allow(clippy::too_many_lines)]
     async fn cmd_passkeys_get(&self, payload: &Value) -> Result<Value, (u32, String)> {
         self.verify_payload_keys(payload).await?;
-        let (pk, origin, rp_id) = match passkey_context(payload, "/rpId", "/userVerification") {
-            Ok(ctx) => ctx,
-            Err(code) => return Ok(passkey_error_response("passkeys-get", code)),
-        };
+        let (pk, origin, rp_id, uv_mode) =
+            match passkey_context(payload, "/rpId", "/userVerification") {
+                Ok(ctx) => ctx,
+                Err(code) => return Ok(passkey_error_response("passkeys-get", code)),
+            };
 
         let Some(challenge_b64url) = pk
             .get("challenge")
@@ -1330,6 +1359,14 @@ impl BrowserProtocolHandler {
             }
         };
 
+        let user_verified = match self
+            .verify_passkey_user(uv_mode, format!("Sign in with passkey on {rp_id}"))
+            .await
+        {
+            Ok(verified) => verified,
+            Err(code) => return Ok(passkey_error_response("passkeys-get", code)),
+        };
+
         let Some((_, _, record)) = self
             .vault
             .find_passkeys(&rp_id, &allow_ids)
@@ -1348,6 +1385,7 @@ impl BrowserProtocolHandler {
                 rp_id,
                 challenge_b64url,
                 cross_origin: false,
+                user_verified,
             },
         ) else {
             return Ok(passkey_error_response(
@@ -1374,6 +1412,54 @@ impl BrowserProtocolHandler {
             "version": PROTOCOL_VERSION,
             "success": "true"
         }))
+    }
+
+    async fn verify_passkey_user(
+        &self,
+        mode: UserVerificationMode,
+        reason: String,
+    ) -> Result<bool, u32> {
+        match mode {
+            UserVerificationMode::Discouraged => Ok(false),
+            UserVerificationMode::Required => {
+                let Some(gate) = self.biometrics.clone() else {
+                    return Err(PASSKEYS_INVALID_USER_VERIFICATION);
+                };
+                match tokio::task::spawn_blocking(move || {
+                    if !gate.is_available() {
+                        return Err(PlatformError::Unavailable(
+                            "biometric verification unavailable".into(),
+                        ));
+                    }
+                    gate.verify(&reason)
+                })
+                .await
+                {
+                    Ok(Ok(())) => Ok(true),
+                    Ok(Err(PlatformError::Cancelled)) => Err(PASSKEYS_REQUEST_CANCELED),
+                    Ok(Err(_)) | Err(_) => Err(PASSKEYS_INVALID_USER_VERIFICATION),
+                }
+            }
+            UserVerificationMode::Preferred => {
+                let Some(gate) = self.biometrics.clone() else {
+                    return Ok(false);
+                };
+                match tokio::task::spawn_blocking(move || {
+                    if !gate.is_available() {
+                        return Err(PlatformError::Unavailable(
+                            "biometric verification unavailable".into(),
+                        ));
+                    }
+                    gate.verify(&reason)
+                })
+                .await
+                {
+                    Ok(Ok(())) => Ok(true),
+                    Ok(Err(PlatformError::Cancelled)) => Err(PASSKEYS_REQUEST_CANCELED),
+                    Ok(Err(_)) | Err(_) => Ok(false),
+                }
+            }
+        }
     }
 
     async fn verify_payload_keys(&self, payload: &Value) -> Result<String, (u32, String)> {
@@ -1521,11 +1607,18 @@ fn parse_credential_id_list(raw: Option<&Value>) -> Result<Vec<Vec<u8>>, u32> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UserVerificationMode {
+    Required,
+    Preferred,
+    Discouraged,
+}
+
 fn passkey_context<'a>(
     payload: &'a Value,
     rp_field: &str,
     uv_field: &str,
-) -> Result<(&'a Value, String, String), u32> {
+) -> Result<(&'a Value, String, String, UserVerificationMode), u32> {
     let origin = payload
         .get("origin")
         .and_then(Value::as_str)
@@ -1534,13 +1627,15 @@ fn passkey_context<'a>(
         .get("publicKey")
         .filter(|value| value.is_object())
         .ok_or(PASSKEYS_EMPTY_PUBLIC_KEY)?;
-    match options.pointer(uv_field) {
-        None | Some(Value::Null) => {}
-        Some(Value::String(uv))
-            if uv.is_empty() || matches!(uv.as_str(), "required" | "preferred" | "discouraged") => {
+    let uv_mode = match options.pointer(uv_field) {
+        None | Some(Value::Null) => UserVerificationMode::Preferred,
+        Some(Value::String(uv)) if uv.is_empty() || uv == "preferred" => {
+            UserVerificationMode::Preferred
         }
+        Some(Value::String(uv)) if uv == "required" => UserVerificationMode::Required,
+        Some(Value::String(uv)) if uv == "discouraged" => UserVerificationMode::Discouraged,
         Some(_) => return Err(PASSKEYS_INVALID_USER_VERIFICATION),
-    }
+    };
     if payload.get("crossOrigin").and_then(Value::as_bool) == Some(true) {
         return Err(PASSKEYS_ORIGIN_NOT_ALLOWED);
     }
@@ -1556,7 +1651,12 @@ fn passkey_context<'a>(
             mykeepass_passkey::PasskeyError::InvalidOrigin(_) => PASSKEYS_INVALID_URL_PROVIDED,
             _ => PASSKEYS_DOMAIN_RPID_MISMATCH,
         })?;
-    Ok((options, parsed_origin.origin().ascii_serialization(), rp_id))
+    Ok((
+        options,
+        parsed_origin.origin().ascii_serialization(),
+        rp_id,
+        uv_mode,
+    ))
 }
 
 fn collect_matching_passkeys(
