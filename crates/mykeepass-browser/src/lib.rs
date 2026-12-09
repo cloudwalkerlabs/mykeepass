@@ -1673,4 +1673,140 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
+
+    #[allow(clippy::too_many_lines)]
+    #[tokio::test]
+    async fn get_logins_matches_additional_kp2a_url_attributes() -> Result<(), BrowserError> {
+        let dir = temp_test_dir("kp2a-url");
+        let worker = make_unlocked_worker(&dir);
+        let _ = worker
+            .run(|svc| {
+                let root_uuid = svc.database()?.root.uuid;
+                let mut entry = Entry::new();
+                entry.set_plain_field(FIELD_TITLE, "Cloudwalker SSO");
+                entry.set_plain_field(FIELD_USERNAME, "sso-user@cloudwalker.test");
+                entry.set_protected_field(FIELD_PASSWORD, SecretString::from("sso-pass-123"));
+                entry.set_plain_field(FIELD_URL, "https://primary.cloudwalker.test/login");
+                entry.set_plain_field("KP2A_URL_1", "https://billing.alt-portal.test/signin");
+                entry.set_plain_field("KP2A_URL", "https://console.extra-domain.test");
+                entry.set_protected_field(
+                    "KP2A_URL_2",
+                    SecretString::from("https://protected-secret.test"),
+                );
+                entry.set_plain_field("NotesURL", "https://unrelated-custom-field.test");
+                let _ = svc.add_entry(root_uuid, entry)?;
+                svc.save()
+            })
+            .await;
+
+        let vault_port = Arc::new(VaultWorkerBrowserPort::new(Arc::clone(&worker)));
+        let handler = BrowserProtocolHandler::new(vault_port, Arc::new(AutoApproveGate));
+        let mut session = BrowserSession::new();
+        let mut client = BrowserClientCrypto::new();
+
+        // Key exchange + associate
+        let cp_req = json!({
+            "action": "change-public-keys",
+            "publicKey": client.public_key_b64(),
+            "nonce": STANDARD.encode(BrowserClientCrypto::random_nonce()),
+            "clientID": "kp2a-client"
+        });
+        let cp_resp = handler
+            .handle_frame(&mut session, &cp_req.to_string())
+            .await;
+        let host_pk = cp_resp["publicKey"]
+            .as_str()
+            .ok_or_else(|| BrowserError::Protocol("missing publicKey".into()))?;
+        client.set_server_public_key(host_pk)?;
+
+        let id_key = BrowserClientCrypto::new();
+        let assoc_resp = send_encrypted(
+            &handler,
+            &mut session,
+            &client,
+            "associate",
+            &json!({
+                "action": "associate",
+                "key": client.public_key_b64(),
+                "idKey": id_key.public_key_b64()
+            }),
+        )
+        .await?;
+        let assoc_id = assoc_resp["id"]
+            .as_str()
+            .ok_or_else(|| BrowserError::Protocol("missing assoc id".into()))?
+            .to_owned();
+        let keys = json!([{"id": assoc_id, "key": id_key.public_key_b64()}]);
+
+        // Matches KP2A_URL_1
+        let resp_1 = send_encrypted(
+            &handler,
+            &mut session,
+            &client,
+            "get-logins",
+            &json!({
+                "action": "get-logins",
+                "url": "https://billing.alt-portal.test/account",
+                "keys": keys
+            }),
+        )
+        .await?;
+        assert_eq!(resp_1["count"], 1);
+        assert_eq!(resp_1["entries"][0]["login"], "sso-user@cloudwalker.test");
+
+        // Matches KP2A_URL
+        let resp_2 = send_encrypted(
+            &handler,
+            &mut session,
+            &client,
+            "get-logins",
+            &json!({
+                "action": "get-logins",
+                "url": "https://console.extra-domain.test/dashboard",
+                "keys": keys
+            }),
+        )
+        .await?;
+        assert_eq!(resp_2["count"], 1);
+        assert_eq!(resp_2["entries"][0]["login"], "sso-user@cloudwalker.test");
+
+        // Does NOT match protected KP2A_URL_2
+        let resp_protected = send_encrypted(
+            &handler,
+            &mut session,
+            &client,
+            "get-logins",
+            &json!({
+                "action": "get-logins",
+                "url": "https://protected-secret.test",
+                "keys": keys
+            }),
+        )
+        .await;
+        assert!(
+            resp_protected.is_err(),
+            "protected KP2A_URL_2 must not match get-logins"
+        );
+
+        // Does NOT match unrelated custom field name
+        let resp_other = send_encrypted(
+            &handler,
+            &mut session,
+            &client,
+            "get-logins",
+            &json!({
+                "action": "get-logins",
+                "url": "https://unrelated-custom-field.test",
+                "keys": keys
+            }),
+        )
+        .await;
+        assert!(
+            resp_other.is_err(),
+            "unrelated custom attribute must not match get-logins"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
 }

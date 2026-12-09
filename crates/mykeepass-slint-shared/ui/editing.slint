@@ -39,13 +39,13 @@ export component EntryEditor inherits VerticalLayout {
     VerticalLayout {
         spacing: 5px;
         Text { text: @tr("Title"); color: Brand.muted(root.dark); font-size: 1rem; font-weight: 600; }
-        LineEdit { text <=> root.title; accessible-label: @tr("Title"); min-height: root.touch-target; enabled: !root.busy; edited => { root.edited(); } placeholder-text: "Entry title"; }
+        LineEdit { text <=> root.title; accessible-label: @tr("Title"); min-height: max(32px, root.touch-target); enabled: !root.busy; edited => { root.edited(); } placeholder-text: "Entry title"; }
     }
 
     VerticalLayout {
         spacing: 5px;
         Text { text: @tr("Username"); color: Brand.muted(root.dark); font-size: 1rem; font-weight: 600; }
-        LineEdit { text <=> root.username; accessible-label: @tr("Username"); min-height: root.touch-target; enabled: !root.busy; edited => { root.edited(); } placeholder-text: "username or email"; }
+        LineEdit { text <=> root.username; accessible-label: @tr("Username"); min-height: max(32px, root.touch-target); enabled: !root.busy; edited => { root.edited(); } placeholder-text: "username or email"; }
     }
 
     VerticalLayout {
@@ -55,7 +55,7 @@ export component EntryEditor inherits VerticalLayout {
             spacing: 6px;
             LineEdit {
                 horizontal-stretch: 1;
-                text <=> root.password; accessible-label: @tr("Password"); min-height: root.touch-target; enabled: !root.busy; edited => { root.edited(); }
+                text <=> root.password; accessible-label: @tr("Password"); min-height: max(32px, root.touch-target); enabled: !root.busy; edited => { root.edited(); }
                 input-type: root.show-password ? InputType.text : InputType.password;
                 placeholder-text: "Password";
             }
@@ -77,51 +77,87 @@ export component EntryEditor inherits VerticalLayout {
     VerticalLayout {
         spacing: 5px;
         Text { text: @tr("URL"); color: Brand.muted(root.dark); font-size: 1rem; font-weight: 600; }
-        LineEdit { text <=> root.url; accessible-label: @tr("URL"); min-height: root.touch-target; enabled: !root.busy; edited => { root.edited(); } placeholder-text: "https://example.com"; }
+        LineEdit { text <=> root.url; accessible-label: @tr("URL"); min-height: max(32px, root.touch-target); enabled: !root.busy; edited => { root.edited(); } placeholder-text: "https://example.com"; }
     }
 
     VerticalLayout {
         spacing: 5px;
         Text { text: @tr("Tags"); color: Brand.muted(root.dark); font-size: 1rem; font-weight: 600; }
-        LineEdit { text <=> root.tags; accessible-label: @tr("Tags"); min-height: root.touch-target; enabled: !root.busy; edited => { root.edited(); } placeholder-text: "work; finance"; }
+        LineEdit { text <=> root.tags; accessible-label: @tr("Tags"); min-height: max(32px, root.touch-target); enabled: !root.busy; edited => { root.edited(); } placeholder-text: "work; finance"; }
     }
 
     VerticalLayout {
         spacing: 5px;
         Text { text: @tr("Notes"); color: Brand.muted(root.dark); font-size: 1rem; font-weight: 600; }
-        TextEdit { wrap: word-wrap; text <=> root.notes; accessible-label: @tr("Notes"); min-height: root.touch-target; enabled: !root.busy; edited => { root.edited(); } placeholder-text: "Additional notes…"; }
+        TextEdit { wrap: word-wrap; text <=> root.notes; accessible-label: @tr("Notes"); min-height: max(84px, root.touch-target * 2); enabled: !root.busy; edited => { root.edited(); } placeholder-text: "Additional notes…"; }
     }
 
     if root.custom-fields-enabled: VerticalLayout {
         spacing: 8px;
-        for field[index] in root.custom-fields: VerticalLayout {
-            spacing: 5px;
-            key := LineEdit {
-                text: field.key; placeholder-text: @tr("Field name");
-                accessible-label: @tr("Field name"); min-height: root.touch-target; enabled: !root.busy;
-                edited => { root.change-field(index, self.text, value.text, protected.checked); }
-            }
-            value := LineEdit {
-                text: field.value; placeholder-text: @tr("Field value");
-                accessible-label: @tr("Field value"); min-height: root.touch-target; enabled: !root.busy;
-                input-type: protected.checked ? InputType.password : InputType.text;
-                edited => { root.change-field(index, key.text, self.text, protected.checked); }
-            }
-            HorizontalLayout {
-                spacing: 8px;
-                protected := CheckBox {
-                    text: @tr("Protected"); checked: field.is-protected; min-height: root.touch-target; enabled: !root.busy;
-                    toggled => { root.change-field(index, key.text, value.text, self.checked); }
+        Text { text: @tr("Custom Attributes"); color: Brand.muted(root.dark); font-size: 1rem; font-weight: 600; }
+        for field[index] in root.custom-fields: Rectangle {
+            background: Brand.surface-alt(root.dark);
+            border-color: Brand.line(root.dark);
+            border-width: 1px;
+            border-radius: 7px;
+            property <bool> show-value: false;
+
+            VerticalLayout {
+                padding: 10px;
+                spacing: 6px;
+                key := LineEdit {
+                    text: field.key; placeholder-text: @tr("Attribute name (e.g. KP2A_URL_1)");
+                    accessible-label: @tr("Field name"); min-height: max(32px, root.touch-target); enabled: !root.busy;
+                    edited => { root.change-field(index, self.text, value.text, protected.checked); }
                 }
-                VaultButton {
-                    dark: root.dark; touch-target: root.touch-target; text: @tr("Remove field"); enabled: !root.busy;
-                    clicked => { root.remove-field(index); }
+                HorizontalLayout {
+                    spacing: 6px;
+                    value := LineEdit {
+                        horizontal-stretch: 1;
+                        text: field.value; placeholder-text: @tr("Attribute value");
+                        accessible-label: @tr("Field value"); min-height: max(32px, root.touch-target); enabled: !root.busy;
+                        input-type: protected.checked && !show-value ? InputType.password : InputType.text;
+                        edited => { root.change-field(index, key.text, self.text, protected.checked); }
+                    }
+                    if protected.checked: VaultButton {
+                        dark: root.dark; touch-target: root.touch-target;
+                        text: show-value ? @tr("Hide") : @tr("Show");
+                        icon: show-value ? @image-url("icons/eye-off.svg") : @image-url("icons/eye.svg");
+                        icon-size: 15px;
+                        clicked => { show-value = !show-value; }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    protected := CheckBox {
+                        text: @tr("Protected"); checked: field.is-protected; min-height: root.touch-target; enabled: !root.busy;
+                        toggled => {
+                            if (!self.checked) { show-value = false; }
+                            root.change-field(index, key.text, value.text, self.checked);
+                        }
+                    }
+                    Rectangle { horizontal-stretch: 1; background: transparent; }
+                    VaultButton {
+                        dark: root.dark; touch-target: root.touch-target;
+                        text: @tr("Remove");
+                        icon: @image-url("icons/trash.svg");
+                        icon-size: 15px;
+                        enabled: !root.busy;
+                        clicked => { root.remove-field(index); }
+                    }
                 }
             }
         }
-        VaultButton {
-            dark: root.dark; touch-target: root.touch-target; text: @tr("Add custom field"); enabled: !root.busy;
-            clicked => { root.add-field(); }
+        HorizontalLayout {
+            VaultButton {
+                dark: root.dark; touch-target: root.touch-target;
+                text: @tr("Add custom attribute");
+                icon: @image-url("icons/plus.svg");
+                icon-size: 15px;
+                enabled: !root.busy;
+                clicked => { root.add-field(); }
+            }
+            Rectangle { horizontal-stretch: 1; background: transparent; }
         }
     }
 }

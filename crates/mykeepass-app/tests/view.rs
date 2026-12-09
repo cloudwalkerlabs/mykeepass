@@ -15,12 +15,13 @@ use mykeepass_kdbx::{
     FIELD_USERNAME,
 };
 use mykeepass_slint_view::{
-    AboutDialog, AppWindow, BrowserApprovalDialog, GeneratorDialog, SettingsDialog, VaultRow,
+    AboutDialog, AppWindow, BrowserApprovalDialog, CustomFieldRow, GeneratorDialog, SettingsDialog,
+    VaultRow,
 };
 use secrecy::SecretString;
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
 use slint::platform::{Key, Platform, WindowAdapter, WindowEvent};
-use slint::{ComponentHandle, PhysicalSize, Rgb8Pixel, SharedPixelBuffer};
+use slint::{ComponentHandle, Model, PhysicalSize, Rgb8Pixel, SharedPixelBuffer, VecModel};
 use zeroize::Zeroizing;
 
 thread_local! {
@@ -491,9 +492,29 @@ fn software_layouts_about_and_s1_workspace() -> Result<(), Box<dyn std::error::E
     ui.set_editor_url("https://github.com/organizations/cloudwalkerlabs".into());
     ui.set_editor_tags("work; passkey; git".into());
     ui.set_editor_notes("Primary developer account with WebAuthn passkey.".into());
-    let editor_shot = render(&window, 1160, 760);
+    ui.set_editor_custom_fields(
+        Rc::new(VecModel::from(vec![
+            CustomFieldRow {
+                key: "KP2A_URL_1".into(),
+                value: "https://sso.cloudwalkerlabs.example/login".into(),
+                is_protected: false,
+            },
+            CustomFieldRow {
+                key: "RecoveryCode".into(),
+                value: "CW-9482-7710".into(),
+                is_protected: true,
+            },
+        ]))
+        .into(),
+    );
+    let editor_shot = render(&window, 1160, 1060);
     assert_ne!(hist_shot.as_bytes(), editor_shot.as_bytes());
     capture("s2-entry-editor", &editor_shot)?;
+    ui.set_dark(true);
+    let editor_dark_shot = render(&window, 1160, 1060);
+    assert_ne!(editor_shot.as_bytes(), editor_dark_shot.as_bytes());
+    capture("s2-entry-editor-dark", &editor_dark_shot)?;
+    ui.set_dark(false);
     ui.set_editing_entry(false);
 
     // 5c. Native GeneratorDialog window
@@ -848,6 +869,7 @@ fn software_layouts_about_and_s1_workspace() -> Result<(), Box<dyn std::error::E
     assert!(ui.get_detail_entry_uuid().is_empty());
     assert!(!ui.get_editing_entry());
     assert!(ui.get_editor_password().is_empty());
+    assert_eq!(ui.get_editor_custom_fields().row_count(), 0);
     assert!(ui.get_detail_password().is_empty());
     assert!(!ui.get_detail_password_revealed());
     assert!(!ui.get_sidebar_drawer_open());

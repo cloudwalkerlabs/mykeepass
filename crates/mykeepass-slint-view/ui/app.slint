@@ -1236,6 +1236,7 @@ export component AppWindow inherits Window {
     in-out property <string> editor-url;
     in-out property <string> editor-tags;
     in-out property <string> editor-notes;
+    in property <[CustomFieldRow]> editor-custom-fields;
     in-out property <string> new-group-name;
     in-out property <bool> show-new-group-input: false;
     in-out property <length> entry-list-width: 300px;
@@ -1277,6 +1278,9 @@ export component AppWindow inherits Window {
     callback start-edit-entry();
     callback cancel-edit-entry();
     callback save-entry-draft();
+    callback add-editor-custom-field();
+    callback remove-editor-custom-field(int);
+    callback change-editor-custom-field(int, string, string, bool);
     callback delete-selected-entry();
     callback upgrade-vault-v4();
     callback remove-attachment(string);
@@ -2399,7 +2403,14 @@ export component AppWindow inherits Window {
                             url <=> root.editor-url;
                             tags <=> root.editor-tags;
                             notes <=> root.editor-notes;
+                            custom-fields-enabled: true;
+                            custom-fields: root.editor-custom-fields;
                             open-generator => { root.open-generator(); }
+                            add-field => { root.add-editor-custom-field(); }
+                            remove-field(index) => { root.remove-editor-custom-field(index); }
+                            change-field(index, key, value, is-protected) => {
+                                root.change-editor-custom-field(index, key, value, is-protected);
+                            }
                         }
                     }
                 }
