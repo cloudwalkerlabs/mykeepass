@@ -10,6 +10,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
+use i_slint_backend_winit::WinitWindowAccessor as _;
 use mykeepass_app_model::{AppCommand, AppController};
 use mykeepass_browser::{
     ApprovalDecision, ApprovalRequest, BrowserAssociation, BrowserError, BrowserGroupNode,
@@ -223,8 +224,12 @@ impl BrowserVaultPort for ControllerBrowserVaultPort {
         record: PasskeyRecord,
         title: String,
         url: String,
+        group_name: Option<String>,
     ) -> Result<Uuid, BrowserError> {
-        let uuid = self.active_port()?.save_passkey(record, title, url).await?;
+        let uuid = self
+            .active_port()?
+            .save_passkey(record, title, url, group_name)
+            .await?;
         if self.is_current() {
             self.controller.notify_external_vault_change();
         }
@@ -359,6 +364,17 @@ impl BrowserBridge {
     /// Denies all active and queued browser approval requests (e.g. when the vault locks).
     pub fn deny_pending_approvals(&self) {
         self.approval_queue.borrow_mut().deny_all();
+    }
+
+    /// Dismisses any timed-out or disconnected browser approval requests.
+    pub fn prune_closed_approvals(&self) {
+        self.approval_queue.borrow_mut().prune_closed();
+    }
+
+    /// Returns `true` if a browser approval dialog is currently awaiting user input.
+    #[must_use]
+    pub fn has_active_approval(&self) -> bool {
+        self.approval_queue.borrow().has_active()
     }
 
     /// Stops the IPC server, aborts the approval bridge task, and denies any pending prompts.
@@ -505,31 +521,47 @@ pub struct BrowserApprovalQueue {
     active: Option<PendingApprovalEnvelope>,
     pending: VecDeque<PendingApprovalEnvelope>,
     dialog: Option<BrowserApprovalDialog>,
+    main_window: Option<slint::Weak<AppWindow>>,
 }
 
 impl BrowserApprovalQueue {
     /// Enqueues an incoming browser approval request and displays it in a native dialog if idle.
     pub fn enqueue(queue: &Rc<RefCell<Self>>, ui: &AppWindow, envelope: PendingApprovalEnvelope) {
         let mut this = queue.borrow_mut();
+        this.main_window = Some(ui.as_weak());
         if envelope.respond.is_closed() || this.pending.len() >= 15 {
             return;
         }
-        if this
-            .active
-            .as_ref()
-            .is_some_and(|active| active.respond.is_closed())
-        {
-            this.deny_all();
-        }
+        this.prune_closed();
         if this.active.is_none() {
             let dialog = this.ensure_dialog(queue, ui);
             if let Some(dialog) = dialog {
                 present_approval_dialog(&dialog, &envelope.request);
-                let _ = dialog.show();
+                show_and_focus_approval_dialog(&dialog);
             }
             this.active = Some(envelope);
         } else {
             this.pending.push_back(envelope);
+        }
+    }
+
+    /// Returns `true` if an approval request is currently active.
+    #[must_use]
+    pub const fn has_active(&self) -> bool {
+        self.active.is_some()
+    }
+
+    /// Removes any timed-out or cancelled requests and advances/hides the dialog.
+    pub fn prune_closed(&mut self) {
+        self.pending
+            .retain(|envelope| !envelope.respond.is_closed());
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.respond.is_closed())
+        {
+            self.active = None;
+            self.advance();
         }
     }
 
@@ -630,20 +662,56 @@ impl BrowserApprovalQueue {
             clear_approval_dialog(dialog);
             let _ = dialog.hide();
         }
+        self.hide_macos_app_if_main_hidden();
     }
 
     fn advance(&mut self) {
-        if let Some(next) = self.pending.pop_front() {
+        while let Some(next) = self.pending.pop_front() {
+            if next.respond.is_closed() {
+                continue;
+            }
             if let Some(dialog) = &self.dialog {
                 present_approval_dialog(dialog, &next.request);
-                let _ = dialog.show();
+                show_and_focus_approval_dialog(dialog);
             }
             self.active = Some(next);
-        } else if let Some(dialog) = &self.dialog {
+            return;
+        }
+        if let Some(dialog) = &self.dialog {
             clear_approval_dialog(dialog);
             let _ = dialog.hide();
         }
+        self.hide_macos_app_if_main_hidden();
     }
+
+    fn hide_macos_app_if_main_hidden(&self) {
+        if self
+            .main_window
+            .as_ref()
+            .and_then(slint::Weak::upgrade)
+            .is_some_and(|ui| !ui.window().is_visible())
+        {
+            crate::hide_macos_app_for_background();
+        }
+    }
+}
+
+fn show_and_focus_approval_dialog(dialog: &BrowserApprovalDialog) {
+    mykeepass_platform_desktop::activate_macos_app();
+    let _ = dialog.show();
+    let _ = dialog.window().with_winit_window(|window| {
+        window.set_visible(true);
+        window.set_minimized(false);
+        window.focus_window();
+    });
+    let weak = dialog.as_weak();
+    slint::Timer::single_shot(std::time::Duration::from_millis(60), move || {
+        if let Some(dialog) = weak.upgrade() {
+            let _ = dialog.window().with_winit_window(|window| {
+                window.focus_window();
+            });
+        }
+    });
 }
 
 /// Populates the native [`BrowserApprovalDialog`] for `request`.
@@ -667,14 +735,22 @@ pub fn present_approval_dialog(dialog: &BrowserApprovalDialog, request: &Approva
             dialog
                 .set_approval_options(Rc::new(VecModel::<BrowserApprovalOption>::default()).into());
         }
-        ApprovalRequest::GetLogins { url, match_count } => {
+        ApprovalRequest::GetLogins {
+            url,
+            submit_url,
+            match_count,
+        } => {
             dialog.set_approval_title("Browser Credential Access".into());
-            dialog.set_approval_detail(
-                format!(
+            let detail = match submit_url {
+                Some(dest) => format!(
+                    "Allow the paired browser extension to access {match_count} matching login(s) \
+                     for {url} (including matches for form destination {dest})?"
+                ),
+                None => format!(
                     "Allow the paired browser extension to access {match_count} matching login(s) for {url}?"
-                )
-                .into(),
-            );
+                ),
+            };
+            dialog.set_approval_detail(detail.into());
             dialog.set_approval_show_name(false);
             dialog.set_approval_name("".into());
             dialog

@@ -44,8 +44,8 @@ impl Drop for SensitiveJson {
     }
 }
 
-/// Protocol version advertised to `keepassxc-browser` (matches KeePassXC 2.7.12).
-pub const PROTOCOL_VERSION: &str = "2.7.12";
+/// Protocol version advertised to `keepassxc-browser` (matches KeePassXC 2.8.0).
+pub const PROTOCOL_VERSION: &str = "2.8.0";
 
 /// KeePassXC-Browser error codes.
 pub const ERR_DATABASE_NOT_OPENED: u32 = 1;
@@ -168,6 +168,7 @@ pub trait BrowserVaultPort: Send + Sync {
         record: PasskeyRecord,
         title: String,
         url: String,
+        group_name: Option<String>,
     ) -> Result<Uuid, BrowserError>;
 }
 
@@ -295,10 +296,14 @@ impl BrowserVaultPort for VaultWorkerBrowserPort {
                 existing_uuid
             } else {
                 let db = svc.database()?;
+                let recycle_uuid = db
+                    .meta
+                    .recycle_bin_enabled
+                    .then_some(db.meta.recycle_bin_uuid);
                 let target_group = req
                     .group_name
                     .as_deref()
-                    .and_then(|name| find_group_by_name(&db.root, name))
+                    .and_then(|name| find_group_by_name(&db.root, recycle_uuid, name))
                     .unwrap_or(db.root.uuid);
 
                 let title = extract_match_host(&req.url).unwrap_or_else(|| req.url.clone());
@@ -386,9 +391,25 @@ impl BrowserVaultPort for VaultWorkerBrowserPort {
         record: PasskeyRecord,
         title: String,
         url: String,
+        group_name: Option<String>,
     ) -> Result<Uuid, BrowserError> {
         self.run(move |svc| {
-            let root_uuid = svc.database()?.root.uuid;
+            let (root_uuid, target_group) = {
+                let db = svc.database()?;
+                let recycle_uuid = db
+                    .meta
+                    .recycle_bin_enabled
+                    .then_some(db.meta.recycle_bin_uuid);
+                let existing = group_name
+                    .as_deref()
+                    .and_then(|name| find_group_by_name(&db.root, recycle_uuid, name));
+                (db.root.uuid, existing)
+            };
+            let target_group = match (target_group, group_name) {
+                (Some(uuid), _) => uuid,
+                (None, Some(name)) => svc.create_group(root_uuid, name)?,
+                (None, None) => root_uuid,
+            };
             let attrs = record.to_attributes();
             let mut entry = Entry::new();
             entry.set_plain_field(FIELD_TITLE, title);
@@ -401,7 +422,7 @@ impl BrowserVaultPort for VaultWorkerBrowserPort {
                 attrs.protected_private_key.0,
                 SecretString::from(attrs.protected_private_key.1.to_string()),
             );
-            let uuid = svc.add_entry(root_uuid, entry)?;
+            let uuid = svc.add_entry(target_group, entry)?;
             svc.save()?;
             Ok(uuid)
         })
@@ -425,20 +446,58 @@ impl BrowserProtocolHandler {
 
     /// Processes a single incoming JSON frame from `keepassxc-browser` and returns the JSON response.
     pub async fn handle_frame(&self, session: &mut BrowserSession, raw_json: &str) -> Value {
+        let owned = std::mem::take(session);
+        let shared = Arc::new(tokio::sync::Mutex::new(owned));
+        let response = self.handle_frame_shared(&shared, raw_json).await;
+        if let Ok(locked) = Arc::try_unwrap(shared) {
+            *session = locked.into_inner();
+        }
+        response
+    }
+
+    /// Processes a single incoming JSON frame using a shared session mutex that is
+    /// only locked for fast synchronous cryptographic steps and never held across
+    /// vault or user-approval awaits.
+    pub async fn handle_frame_shared(
+        &self,
+        session: &Arc<tokio::sync::Mutex<BrowserSession>>,
+        raw_json: &str,
+    ) -> Value {
+        self.handle_frame_shared_with_vault(session, raw_json)
+            .await
+            .0
+    }
+
+    /// Like [`Self::handle_frame_shared`], also returning the pinned vault session
+    /// that produced an encrypted non-lock response so the IPC writer can recheck
+    /// vault validity immediately before sending.
+    #[allow(clippy::too_many_lines)]
+    pub(crate) async fn handle_frame_shared_with_vault(
+        &self,
+        session: &Arc<tokio::sync::Mutex<BrowserSession>>,
+        raw_json: &str,
+    ) -> (Value, Option<Arc<dyn BrowserVaultPort>>) {
         let Ok(envelope) = serde_json::from_str::<Value>(raw_json) else {
-            return error_response("", ERR_EMPTY_MESSAGE, "Invalid JSON payload");
+            return (
+                error_response("", ERR_EMPTY_MESSAGE, "Invalid JSON payload"),
+                None,
+            );
         };
 
         let Some(action) = envelope.get("action").and_then(Value::as_str) else {
-            return error_response("", ERR_EMPTY_MESSAGE, "Missing action field");
+            return (
+                error_response("", ERR_EMPTY_MESSAGE, "Missing action field"),
+                None,
+            );
         };
 
         match action {
             "change-public-keys" => {
-                *session = BrowserSession::new();
-                let response = Self::handle_change_public_keys(session, &envelope);
-                session.vault = self.vault.pin_session();
-                response
+                let mut guard = session.lock().await;
+                *guard = BrowserSession::new();
+                let response = Self::handle_change_public_keys(&mut guard, &envelope);
+                guard.vault = self.vault.pin_session();
+                (response, None)
             }
             "get-databasehash"
             | "associate"
@@ -451,28 +510,46 @@ impl BrowserProtocolHandler {
             | "create-new-group"
             | "passkeys-register"
             | "passkeys-get" => {
-                if session.vault.is_none() {
-                    session.vault = self.vault.pin_session();
-                }
-                let Some(vault) = session.vault.clone() else {
-                    return self
-                        .handle_encrypted_action(session, action, &envelope)
-                        .await;
+                let pinned_vault = {
+                    let mut guard = session.lock().await;
+                    if guard.vault.is_none() {
+                        guard.vault = self.vault.pin_session();
+                    }
+                    guard.vault.clone()
                 };
-                if !vault.is_current() {
-                    return error_response(action, ERR_DATABASE_NOT_OPENED, "Vault session ended");
+                if let Some(vault) = &pinned_vault
+                    && !vault.is_current()
+                {
+                    return (
+                        error_response(action, ERR_DATABASE_NOT_OPENED, "Vault session ended"),
+                        None,
+                    );
                 }
-                let scoped = Self::new(Arc::clone(&vault), Arc::clone(&self.approval));
+                let scoped_vault = pinned_vault
+                    .clone()
+                    .unwrap_or_else(|| Arc::clone(&self.vault));
+                let scoped = Self::new(Arc::clone(&scoped_vault), Arc::clone(&self.approval));
                 let response = scoped
-                    .handle_encrypted_action(session, action, &envelope)
+                    .handle_encrypted_action_shared(session, action, &envelope)
                     .await;
-                if action == "lock-database" || vault.is_current() {
-                    response
-                } else {
-                    error_response(action, ERR_DATABASE_NOT_OPENED, "Vault session ended")
+                if let Some(vault) = &pinned_vault
+                    && action != "lock-database"
+                    && !vault.is_current()
+                {
+                    return (
+                        error_response(action, ERR_DATABASE_NOT_OPENED, "Vault session ended"),
+                        None,
+                    );
                 }
+                let vault_guard = (response.get("message").is_some() && action != "lock-database")
+                    .then_some(pinned_vault)
+                    .flatten();
+                (response, vault_guard)
             }
-            other => error_response(other, ERR_INCORRECT_ACTION, "Unsupported action"),
+            other => (
+                error_response(other, ERR_INCORRECT_ACTION, "Unsupported action"),
+                None,
+            ),
         }
     }
 
@@ -518,9 +595,10 @@ impl BrowserProtocolHandler {
         })
     }
 
-    async fn handle_encrypted_action(
+    #[allow(clippy::too_many_lines)]
+    async fn handle_encrypted_action_shared(
         &self,
-        session: &mut BrowserSession,
+        session: &Arc<tokio::sync::Mutex<BrowserSession>>,
         action: &str,
         envelope: &Value,
     ) -> Value {
@@ -535,16 +613,32 @@ impl BrowserProtocolHandler {
             return error_response(action, ERR_EMPTY_MESSAGE, "Missing nonce");
         };
 
-        let Ok((plaintext, req_nonce)) = session.decrypt_message(ciphertext_b64, nonce_b64) else {
-            return error_response(action, ERR_CANNOT_DECRYPT_MESSAGE, "Cannot decrypt message");
+        let (plaintext, resp_nonce, was_associated, client_id, server_pk_snapshot) = {
+            let mut guard = session.lock().await;
+            let Ok((plaintext, req_nonce)) = guard.decrypt_message(ciphertext_b64, nonce_b64)
+            else {
+                return error_response(
+                    action,
+                    ERR_CANNOT_DECRYPT_MESSAGE,
+                    "Cannot decrypt message",
+                );
+            };
+            let Some(resp_nonce) = guard.reserve_nonces(req_nonce) else {
+                return error_response(
+                    action,
+                    ERR_CANNOT_DECRYPT_MESSAGE,
+                    "Nonce already used or key exchange required",
+                );
+            };
+            (
+                plaintext,
+                resp_nonce,
+                guard.associated,
+                guard.client_id().unwrap_or("browser").to_owned(),
+                guard.server_public_key_b64(),
+            )
         };
-        let Some(resp_nonce) = session.reserve_nonces(req_nonce) else {
-            return error_response(
-                action,
-                ERR_CANNOT_DECRYPT_MESSAGE,
-                "Nonce already used or key exchange required",
-            );
-        };
+
         let Ok(payload) = serde_json::from_str::<Value>(&plaintext).map(SensitiveJson) else {
             return error_response(
                 action,
@@ -561,8 +655,16 @@ impl BrowserProtocolHandler {
                 "Encrypted action does not match the request",
             );
         }
-        if !session.associated
-            && !matches!(action, "get-databasehash" | "associate" | "test-associate")
+        if !was_associated
+            && !matches!(
+                action,
+                "get-databasehash"
+                    | "associate"
+                    | "test-associate"
+                    | "get-logins"
+                    | "passkeys-register"
+                    | "passkeys-get"
+            )
         {
             return error_response(
                 action,
@@ -571,18 +673,17 @@ impl BrowserProtocolHandler {
             );
         }
 
+        let mut marks_associated = false;
         let inner_result = match action {
             "get-databasehash" => self.cmd_get_databasehash().await,
             "associate" => {
-                let result = self.cmd_associate(session, payload).await;
-                if result.is_ok() {
-                    session.associated = true;
-                }
+                let result = self.cmd_associate(&client_id, payload).await;
+                marks_associated = result.is_ok();
                 result
             }
             "test-associate" => {
                 let result = self.cmd_test_associate(payload).await;
-                session.associated = result.is_ok();
+                marks_associated = result.is_ok();
                 result
             }
             "lock-database" => self
@@ -591,13 +692,25 @@ impl BrowserProtocolHandler {
                 .await
                 .map(|()| json!({"action": action, "version": PROTOCOL_VERSION, "success": "true"}))
                 .map_err(|error| (ERR_ACTION_DENIED_OR_FAILED, error.to_string())),
-            "get-logins" => self.cmd_get_logins(payload).await,
+            "get-logins" => {
+                let result = self.cmd_get_logins(payload).await;
+                marks_associated = result.is_ok();
+                result
+            }
             "set-login" => self.cmd_set_login(payload).await,
             "generate-password" => self.cmd_generate_password().await,
             "get-database-groups" => self.cmd_get_database_groups().await,
             "create-new-group" => self.cmd_create_new_group(payload).await,
-            "passkeys-register" => self.cmd_passkeys_register(payload).await,
-            "passkeys-get" => self.cmd_passkeys_get(payload).await,
+            "passkeys-register" => {
+                let result = self.cmd_passkeys_register(payload).await;
+                marks_associated = result.is_ok();
+                result
+            }
+            "passkeys-get" => {
+                let result = self.cmd_passkeys_get(payload).await;
+                marks_associated = result.is_ok();
+                result
+            }
             _ => Err((ERR_INCORRECT_ACTION, "Unsupported action".to_owned())),
         };
 
@@ -615,7 +728,18 @@ impl BrowserProtocolHandler {
                         "Failed to serialize response",
                     );
                 };
-                match session.encrypt_message(&serialized, &resp_nonce) {
+                let mut guard = session.lock().await;
+                if guard.server_public_key_b64() != server_pk_snapshot {
+                    return error_response(
+                        action,
+                        ERR_CANNOT_DECRYPT_MESSAGE,
+                        "Session key changed before response",
+                    );
+                }
+                if marks_associated {
+                    guard.associated = true;
+                }
+                match guard.encrypt_message(&serialized, &resp_nonce) {
                     Ok((encrypted_b64, nonce_out)) => json!({
                         "action": action,
                         "message": encrypted_b64,
@@ -644,7 +768,7 @@ impl BrowserProtocolHandler {
 
     async fn cmd_associate(
         &self,
-        session: &BrowserSession,
+        client_id: &str,
         payload: &Value,
     ) -> Result<Value, (u32, String)> {
         let id_key = payload
@@ -652,7 +776,7 @@ impl BrowserProtocolHandler {
             .and_then(Value::as_str)
             .or_else(|| payload.get("key").and_then(Value::as_str))
             .ok_or_else(|| (ERR_EMPTY_MESSAGE, "Missing idKey".to_owned()))?;
-        let client_id = session.client_id().unwrap_or("browser").to_owned();
+        let client_id = client_id.to_owned();
         let suggested_name = format!("Browser-{}", &client_id[..client_id.len().min(8)]);
 
         let decision = self
@@ -732,17 +856,39 @@ impl BrowserProtocolHandler {
     }
 
     async fn cmd_get_logins(&self, payload: &Value) -> Result<Value, (u32, String)> {
-        self.verify_payload_keys(payload).await?;
+        let matched_id = self.verify_payload_keys(payload).await?;
 
         let url = payload
             .get("url")
             .and_then(Value::as_str)
             .ok_or_else(|| (ERR_EMPTY_MESSAGE, "Missing url".to_owned()))?;
-        let entries = self
+        let mut entries = self
             .vault
             .find_logins(url)
             .await
             .map_err(|e| (ERR_DATABASE_NOT_OPENED, e.to_string()))?;
+        let mut matched_submit_url: Option<String> = None;
+        if let Some(submit_url) = payload
+            .get("submitUrl")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(url.trim()))
+        {
+            let extra = self
+                .vault
+                .find_logins(submit_url)
+                .await
+                .map_err(|e| (ERR_DATABASE_NOT_OPENED, e.to_string()))?;
+            let before_len = entries.len();
+            for entry in extra {
+                if !entries.iter().any(|existing| existing.uuid == entry.uuid) {
+                    entries.push(entry);
+                }
+            }
+            if entries.len() > before_len {
+                matched_submit_url = Some(submit_url.to_owned());
+            }
+        }
 
         if entries.is_empty() {
             return Err((ERR_NO_LOGINS_FOUND, "No logins found".to_owned()));
@@ -752,6 +898,7 @@ impl BrowserProtocolHandler {
             .approval
             .request_approval(ApprovalRequest::GetLogins {
                 url: url.to_owned(),
+                submit_url: matched_submit_url,
                 match_count: entries.len(),
             })
             .await;
@@ -772,7 +919,7 @@ impl BrowserProtocolHandler {
             "count": entries.len(),
             "entries": entries,
             "hash": hash,
-            "id": first_key_id(payload),
+            "id": matched_id,
             "version": PROTOCOL_VERSION,
             "success": "true"
         }))
@@ -982,9 +1129,15 @@ impl BrowserProtocolHandler {
         })
         .map_err(|e| (ERR_PASSKEY_FAILED, e.to_string()))?;
 
+        let group_name = payload
+            .get("groupName")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         let title = rp_name.unwrap_or_else(|| rp_id.clone());
         self.vault
-            .save_passkey(record, title, origin)
+            .save_passkey(record, title, origin, group_name)
             .await
             .map_err(|e| (ERR_PASSKEY_FAILED, e.to_string()))?;
 
@@ -1117,7 +1270,7 @@ impl BrowserProtocolHandler {
         }))
     }
 
-    async fn verify_payload_keys(&self, payload: &Value) -> Result<(), (u32, String)> {
+    async fn verify_payload_keys(&self, payload: &Value) -> Result<String, (u32, String)> {
         let Some(keys) = payload.get("keys").and_then(Value::as_array) else {
             return Err((
                 ERR_ASSOCIATION_FAILED,
@@ -1130,20 +1283,18 @@ impl BrowserProtocolHandler {
             .await
             .map_err(|e| (ERR_DATABASE_NOT_OPENED, e.to_string()))?;
 
-        let valid = keys.iter().any(|item| {
-            let id = item.get("id").and_then(Value::as_str);
-            let key = item.get("key").and_then(Value::as_str);
-            matches!((id, key), (Some(i), Some(k)) if verify_association(&associations, i, k))
-        });
-
-        if valid {
-            Ok(())
-        } else {
-            Err((
-                ERR_ASSOCIATION_FAILED,
-                "No valid browser association in keys".to_owned(),
-            ))
-        }
+        keys.iter()
+            .find_map(|item| {
+                let id = item.get("id").and_then(Value::as_str)?;
+                let key = item.get("key").and_then(Value::as_str)?;
+                verify_association(&associations, id, key).then(|| id.to_owned())
+            })
+            .ok_or_else(|| {
+                (
+                    ERR_ASSOCIATION_FAILED,
+                    "No valid browser association in keys".to_owned(),
+                )
+            })
     }
 }
 
@@ -1154,17 +1305,6 @@ fn error_response(action: &str, code: u32, message: &str) -> Value {
         "errorCode": code.to_string(),
         "version": PROTOCOL_VERSION
     })
-}
-
-fn first_key_id(payload: &Value) -> String {
-    payload
-        .get("keys")
-        .and_then(Value::as_array)
-        .and_then(|arr| arr.first())
-        .and_then(|item| item.get("id"))
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned()
 }
 
 fn decode_b64url_any(input: &str) -> Result<Vec<u8>, String> {
@@ -1192,6 +1332,12 @@ fn extract_match_host(raw_url: &str) -> Option<String> {
         .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
 }
 
+fn strip_www(host: &str) -> &str {
+    host.strip_prefix("www.")
+        .filter(|rest| rest.contains('.'))
+        .unwrap_or(host)
+}
+
 fn urls_match(entry_url: &str, target_url: &str, target_host: Option<&str>) -> bool {
     if entry_url.trim().is_empty() {
         return false;
@@ -1205,9 +1351,11 @@ fn urls_match(entry_url: &str, target_url: &str, target_host: Option<&str>) -> b
     let Some(e_host) = extract_match_host(entry_url) else {
         return false;
     };
-    e_host == t_host
-        || e_host.ends_with(&format!(".{t_host}"))
-        || t_host.ends_with(&format!(".{e_host}"))
+    let e_norm = strip_www(&e_host);
+    let t_norm = strip_www(t_host);
+    e_norm == t_norm
+        || e_norm.ends_with(&format!(".{t_norm}"))
+        || t_norm.ends_with(&format!(".{e_norm}"))
 }
 
 fn collect_matching_logins(
@@ -1322,12 +1470,15 @@ fn build_group_nodes(group: &Group, recycle_uuid: Option<Uuid>) -> Vec<BrowserGr
         .collect()
 }
 
-fn find_group_by_name(group: &Group, name: &str) -> Option<Uuid> {
+fn find_group_by_name(group: &Group, recycle_uuid: Option<Uuid>, name: &str) -> Option<Uuid> {
+    if Some(group.uuid) == recycle_uuid {
+        return None;
+    }
     if group.name.eq_ignore_ascii_case(name) {
         return Some(group.uuid);
     }
     for child in &group.groups {
-        if let Some(found) = find_group_by_name(child, name) {
+        if let Some(found) = find_group_by_name(child, recycle_uuid, name) {
             return Some(found);
         }
     }

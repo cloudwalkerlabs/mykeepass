@@ -482,6 +482,139 @@ mod tests {
         Ok(())
     }
 
+    #[allow(clippy::too_many_lines)]
+    #[tokio::test]
+    async fn passkeys_register_honors_selected_group_name() -> Result<(), BrowserError> {
+        let dir = temp_test_dir("pk-group");
+        let worker = make_unlocked_worker(&dir);
+        let vault_port = Arc::new(VaultWorkerBrowserPort::new(Arc::clone(&worker)));
+        let handler = BrowserProtocolHandler::new(vault_port, Arc::new(AutoApproveGate));
+        let mut session = BrowserSession::new();
+        let mut client = BrowserClientCrypto::new();
+
+        // Handshake & associate
+        let handshake_req = json!({
+            "action": "change-public-keys",
+            "publicKey": client.public_key_b64(),
+            "nonce": STANDARD.encode(BrowserClientCrypto::random_nonce()),
+            "clientID": "pk-group-client"
+        });
+        let handshake_resp = handler
+            .handle_frame(&mut session, &handshake_req.to_string())
+            .await;
+        let server_pk = handshake_resp["publicKey"]
+            .as_str()
+            .ok_or_else(|| BrowserError::Protocol("missing server pk".into()))?;
+        client.set_server_public_key(server_pk)?;
+
+        let id_key = STANDARD.encode([0x55u8; 32]);
+        let assoc_resp = send_encrypted(
+            &handler,
+            &mut session,
+            &client,
+            "associate",
+            &json!({
+                "action": "associate",
+                "key": client.public_key_b64(),
+                "idKey": id_key
+            }),
+        )
+        .await?;
+        let assoc_id = assoc_resp["id"].as_str().unwrap_or_default().to_owned();
+
+        // Create an existing "Passkeys" group
+        let created = send_encrypted(
+            &handler,
+            &mut session,
+            &client,
+            "create-new-group",
+            &json!({"action": "create-new-group", "groupName": "Passkeys"}),
+        )
+        .await?;
+        assert_eq!(created["success"], "true");
+
+        // Register a passkey targeting the existing "Passkeys" group
+        let reg_existing = send_encrypted(
+            &handler,
+            &mut session,
+            &client,
+            "passkeys-register",
+            &json!({
+                "action": "passkeys-register",
+                "keys": [{"id": assoc_id, "key": id_key}],
+                "origin": "https://example.com",
+                "groupName": "Passkeys",
+                "publicKey": {
+                    "rp": {"id": "example.com", "name": "Example"},
+                    "user": {
+                        "id": URL_SAFE_NO_PAD.encode(b"alice-id"),
+                        "name": "alice",
+                        "displayName": "Alice"
+                    },
+                    "challenge": URL_SAFE_NO_PAD.encode(b"challenge-existing"),
+                    "pubKeyCredParams": [{"type": "public-key", "alg": COSE_ALG_ES256}]
+                }
+            }),
+        )
+        .await?;
+        assert_eq!(reg_existing["success"], "true");
+
+        // Register a passkey targeting a group that does not exist yet
+        let reg_new = send_encrypted(
+            &handler,
+            &mut session,
+            &client,
+            "passkeys-register",
+            &json!({
+                "action": "passkeys-register",
+                "keys": [{"id": assoc_id, "key": id_key}],
+                "origin": "https://work.example.org",
+                "groupName": "Work Passkeys",
+                "publicKey": {
+                    "rp": {"id": "work.example.org", "name": "Work"},
+                    "user": {
+                        "id": URL_SAFE_NO_PAD.encode(b"bob-id"),
+                        "name": "bob",
+                        "displayName": "Bob"
+                    },
+                    "challenge": URL_SAFE_NO_PAD.encode(b"challenge-new"),
+                    "pubKeyCredParams": [{"type": "public-key", "alg": COSE_ALG_ES256}]
+                }
+            }),
+        )
+        .await?;
+        assert_eq!(reg_new["success"], "true");
+
+        let (root_passkeys, passkeys_group_users, work_group_users) = worker
+            .run(|svc| {
+                let db = svc.database()?;
+                let root_pk = db.root.entries.iter().filter(|e| e.has_passkey()).count();
+                let in_group = |name: &str| -> Vec<String> {
+                    db.root
+                        .groups
+                        .iter()
+                        .find(|g| g.name == name)
+                        .map_or_default(|g| {
+                            g.entries
+                                .iter()
+                                .filter(|e| e.has_passkey())
+                                .filter_map(|e| e.username().map(str::to_owned))
+                                .collect()
+                        })
+                };
+                Ok((root_pk, in_group("Passkeys"), in_group("Work Passkeys")))
+            })
+            .await
+            .map_err(|e| BrowserError::Protocol(e.to_string()))?;
+
+        assert_eq!(root_passkeys, 0);
+        assert_eq!(passkeys_group_users, vec!["alice"]);
+        assert_eq!(work_group_users, vec!["bob"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn ipc_server_round_trip_on_isolated_socket() -> Result<(), BrowserError> {
         let dir = temp_test_dir("ipc");
@@ -612,6 +745,570 @@ mod tests {
         ));
         assert!(!installer.backup_path(BrowserKind::Firefox).exists());
 
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn protocol_version_matches_latest_keepassxc() {
+        assert_eq!(PROTOCOL_VERSION, "2.8.0");
+    }
+
+    #[allow(clippy::too_many_lines)]
+    #[tokio::test]
+    async fn failed_test_associate_preserves_session_and_get_logins_authenticates_via_keys()
+    -> Result<(), BrowserError> {
+        let dir = temp_test_dir("assoc-keys");
+        let worker = make_unlocked_worker(&dir);
+        // Add a www-prefixed entry to verify subdomain & www matching.
+        let _ = worker
+            .run(|svc| {
+                let root_uuid = svc.database()?.root.uuid;
+                let mut entry = Entry::new();
+                entry.set_plain_field(FIELD_TITLE, "Acme Portal");
+                entry.set_plain_field(FIELD_USERNAME, "bob@acme.test");
+                entry.set_protected_field(FIELD_PASSWORD, SecretString::from("acme-pw"));
+                entry.set_plain_field(FIELD_URL, "https://www.acme.test");
+                let _ = svc.add_entry(root_uuid, entry)?;
+                svc.save()
+            })
+            .await;
+
+        let vault_port = Arc::new(VaultWorkerBrowserPort::new(Arc::clone(&worker)));
+        let handler = BrowserProtocolHandler::new(vault_port, Arc::new(AutoApproveGate));
+
+        // First session: pair and verify a failed test-associate for another DB doesn't clear session.associated.
+        let mut session = BrowserSession::new();
+        let mut client = BrowserClientCrypto::new();
+        let hs_req = json!({
+            "action": "change-public-keys",
+            "publicKey": client.public_key_b64(),
+            "nonce": STANDARD.encode(BrowserClientCrypto::random_nonce()),
+            "clientID": "firefox-multi-db"
+        });
+        let hs_resp = handler
+            .handle_frame(&mut session, &hs_req.to_string())
+            .await;
+        client.set_server_public_key(hs_resp["publicKey"].as_str().unwrap_or_default())?;
+
+        let id_key = STANDARD.encode([0x55u8; 32]);
+        let assoc_resp = send_encrypted(
+            &handler,
+            &mut session,
+            &client,
+            "associate",
+            &json!({"action": "associate", "key": client.public_key_b64(), "idKey": id_key}),
+        )
+        .await?;
+        let assoc_id = assoc_resp["id"].as_str().unwrap_or_default().to_owned();
+
+        // Testing an unknown/old database association must NOT clear session.associated.
+        let stale_err = send_encrypted(
+            &handler,
+            &mut session,
+            &client,
+            "test-associate",
+            &json!({"action": "test-associate", "id": "OldDB", "key": STANDARD.encode([0x11u8; 32])}),
+        )
+        .await;
+        assert!(stale_err.is_err());
+
+        let groups = send_encrypted(
+            &handler,
+            &mut session,
+            &client,
+            "get-database-groups",
+            &json!({"action": "get-database-groups"}),
+        )
+        .await?;
+        assert_eq!(groups["success"], "true");
+
+        // Fresh session: send get-logins directly after change-public-keys (no prior test-associate),
+        // with the valid key second in `keys`, and query a subdomain of a `www.` entry.
+        let mut fresh_session = BrowserSession::new();
+        let mut fresh_client = BrowserClientCrypto::new();
+        let fresh_handshake_req = json!({
+            "action": "change-public-keys",
+            "publicKey": fresh_client.public_key_b64(),
+            "nonce": STANDARD.encode(BrowserClientCrypto::random_nonce()),
+            "clientID": "firefox-direct-logins"
+        });
+        let fresh_handshake_resp = handler
+            .handle_frame(&mut fresh_session, &fresh_handshake_req.to_string())
+            .await;
+        fresh_client.set_server_public_key(
+            fresh_handshake_resp["publicKey"]
+                .as_str()
+                .unwrap_or_default(),
+        )?;
+
+        let logins = send_encrypted(
+            &handler,
+            &mut fresh_session,
+            &fresh_client,
+            "get-logins",
+            &json!({
+                "action": "get-logins",
+                "url": "https://login.acme.test/auth",
+                "submitUrl": "https://example.com/submit",
+                "keys": [
+                    {"id": "StaleDB", "key": STANDARD.encode([0x22u8; 32])},
+                    {"id": assoc_id, "key": id_key}
+                ]
+            }),
+        )
+        .await?;
+        assert_eq!(logins["id"].as_str(), Some(assoc_id.as_str()));
+        assert_eq!(logins["count"], 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_lines)]
+    #[tokio::test]
+    async fn ipc_connection_serves_fast_requests_while_approval_is_pending()
+    -> Result<(), BrowserError> {
+        let dir = temp_test_dir("ipc-concurrent");
+        let socket_path = dir.join("ipc").join("browser.sock");
+        let worker = make_unlocked_worker(&dir);
+        let id_key = STANDARD.encode([0x66u8; 32]);
+        let assoc_id = "Firefox-Concurrent".to_owned();
+        let seed_assoc = BrowserAssociation {
+            id: assoc_id.clone(),
+            key: id_key.clone(),
+        };
+        let _ = worker
+            .run(move |svc| {
+                svc.update_root_custom_data(|cd| {
+                    upsert_association(cd, &seed_assoc).map_err(|e| {
+                        mykeepass_core::VaultError::InvalidGroupOperation(e.to_string())
+                    })
+                })?;
+                svc.save()
+            })
+            .await;
+
+        let (gate, mut approval_rx) = ChannelApprovalGate::channel(16);
+        let vault_port = Arc::new(VaultWorkerBrowserPort::new(Arc::clone(&worker)));
+        let handler = Arc::new(BrowserProtocolHandler::new(vault_port, Arc::new(gate)));
+        let server = BrowserIpcServer::bind(socket_path.clone(), handler)?;
+
+        let name = socket_path
+            .as_os_str()
+            .to_fs_name::<GenericFilePath>()
+            .map_err(|e| BrowserError::Ipc(e.to_string()))?;
+        let stream = interprocess::local_socket::tokio::Stream::connect(name)
+            .await
+            .map_err(|e| BrowserError::Ipc(e.to_string()))?;
+        let mut reader = &stream;
+        let mut writer = &stream;
+
+        let mut client = BrowserClientCrypto::new();
+        let hs_req = json!({
+            "action": "change-public-keys",
+            "publicKey": client.public_key_b64(),
+            "nonce": STANDARD.encode(BrowserClientCrypto::random_nonce()),
+            "clientID": "ipc-concurrent-client"
+        });
+        write_ipc_frame(&mut writer, &hs_req.to_string()).await?;
+        let hs_raw = read_ipc_frame(&mut reader)
+            .await?
+            .ok_or_else(|| BrowserError::Ipc("unexpected EOF".into()))?;
+        let hs_resp: Value =
+            serde_json::from_str(&hs_raw).map_err(|e| BrowserError::Protocol(e.to_string()))?;
+        client.set_server_public_key(hs_resp["publicKey"].as_str().unwrap_or_default())?;
+
+        // 1. Send get-logins which pauses on approval_rx.
+        let logins_nonce = BrowserClientCrypto::random_nonce();
+        let logins_payload = json!({
+            "action": "get-logins",
+            "url": "https://example.com/login",
+            "keys": [{"id": assoc_id, "key": id_key}]
+        });
+        let logins_req = json!({
+            "action": "get-logins",
+            "message": client.encrypt(&logins_payload.to_string(), &logins_nonce)?,
+            "nonce": STANDARD.encode(logins_nonce),
+            "clientID": "ipc-concurrent-client"
+        });
+        write_ipc_frame(&mut writer, &logins_req.to_string()).await?;
+
+        let approval_env =
+            tokio::time::timeout(std::time::Duration::from_secs(2), approval_rx.recv())
+                .await
+                .map_err(|_| BrowserError::Ipc("timed out waiting for approval request".into()))?
+                .ok_or_else(|| BrowserError::Ipc("approval channel closed".into()))?;
+
+        // 2. While get-logins is STILL awaiting approval, send get-databasehash on the SAME socket.
+        let hash_nonce = BrowserClientCrypto::random_nonce();
+        let hash_req = json!({
+            "action": "get-databasehash",
+            "message": client.encrypt(&json!({"action": "get-databasehash"}).to_string(), &hash_nonce)?,
+            "nonce": STANDARD.encode(hash_nonce),
+            "clientID": "ipc-concurrent-client"
+        });
+        write_ipc_frame(&mut writer, &hash_req.to_string()).await?;
+
+        let hash_raw = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            read_ipc_frame(&mut reader),
+        )
+        .await
+        .map_err(|_| BrowserError::Ipc("get-databasehash blocked behind pending approval".into()))??
+        .ok_or_else(|| BrowserError::Ipc("unexpected EOF".into()))?;
+        let hash_resp: Value =
+            serde_json::from_str(&hash_raw).map_err(|e| BrowserError::Protocol(e.to_string()))?;
+        assert_eq!(hash_resp["action"], "get-databasehash");
+
+        // 3. Approve get-logins and confirm its response arrives.
+        let _ = approval_env.respond.send(ApprovalDecision::Approved {
+            association_name: None,
+        });
+        let logins_raw = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            read_ipc_frame(&mut reader),
+        )
+        .await
+        .map_err(|_| BrowserError::Ipc("timed out waiting for get-logins response".into()))??
+        .ok_or_else(|| BrowserError::Ipc("unexpected EOF".into()))?;
+        let logins_resp: Value =
+            serde_json::from_str(&logins_raw).map_err(|e| BrowserError::Protocol(e.to_string()))?;
+        assert_eq!(logins_resp["action"], "get-logins");
+
+        // 4. Send another get-logins and disconnect; the pending approval must be cancelled promptly.
+        let logins_nonce2 = BrowserClientCrypto::random_nonce();
+        let logins_req2 = json!({
+            "action": "get-logins",
+            "message": client.encrypt(&logins_payload.to_string(), &logins_nonce2)?,
+            "nonce": STANDARD.encode(logins_nonce2),
+            "clientID": "ipc-concurrent-client"
+        });
+        write_ipc_frame(&mut writer, &logins_req2.to_string()).await?;
+        let approval_env2 =
+            tokio::time::timeout(std::time::Duration::from_secs(2), approval_rx.recv())
+                .await
+                .map_err(|_| BrowserError::Ipc("timed out waiting for second approval".into()))?
+                .ok_or_else(|| BrowserError::Ipc("approval channel closed".into()))?;
+        drop(stream);
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !approval_env2.respond.is_closed() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .map_err(|_| {
+            BrowserError::Ipc("pending approval was not cancelled on disconnect".into())
+        })?;
+
+        server.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_lines)]
+    #[tokio::test]
+    async fn ipc_preserves_split_frame_across_completion_and_orders_same_action_errors()
+    -> Result<(), BrowserError> {
+        use tokio::io::AsyncWriteExt as _;
+
+        let dir = temp_test_dir("ipc-split-order");
+        let socket_path = dir.join("ipc").join("browser.sock");
+        let worker = make_unlocked_worker(&dir);
+        let id_key = STANDARD.encode([0x77u8; 32]);
+        let assoc_id = "Firefox-Ordering".to_owned();
+        let seed_assoc = BrowserAssociation {
+            id: assoc_id.clone(),
+            key: id_key.clone(),
+        };
+        let _ = worker
+            .run(move |svc| {
+                svc.update_root_custom_data(|cd| {
+                    upsert_association(cd, &seed_assoc).map_err(|e| {
+                        mykeepass_core::VaultError::InvalidGroupOperation(e.to_string())
+                    })
+                })?;
+                svc.save()
+            })
+            .await;
+
+        let (gate, mut approval_rx) = ChannelApprovalGate::channel(16);
+        let vault_port = Arc::new(VaultWorkerBrowserPort::new(Arc::clone(&worker)));
+        let handler = Arc::new(BrowserProtocolHandler::new(vault_port, Arc::new(gate)));
+        let server = BrowserIpcServer::bind(socket_path.clone(), handler)?;
+
+        let name = socket_path
+            .as_os_str()
+            .to_fs_name::<GenericFilePath>()
+            .map_err(|e| BrowserError::Ipc(e.to_string()))?;
+        let stream = interprocess::local_socket::tokio::Stream::connect(name)
+            .await
+            .map_err(|e| BrowserError::Ipc(e.to_string()))?;
+        let mut reader = &stream;
+        let mut writer = &stream;
+
+        let mut client = BrowserClientCrypto::new();
+        let hs_req = json!({
+            "action": "change-public-keys",
+            "publicKey": client.public_key_b64(),
+            "nonce": STANDARD.encode(BrowserClientCrypto::random_nonce()),
+            "clientID": "ipc-split-client"
+        });
+        write_ipc_frame(&mut writer, &hs_req.to_string()).await?;
+        let hs_raw = read_ipc_frame(&mut reader)
+            .await?
+            .ok_or_else(|| BrowserError::Ipc("unexpected EOF".into()))?;
+        let hs_resp: Value =
+            serde_json::from_str(&hs_raw).map_err(|e| BrowserError::Protocol(e.to_string()))?;
+        client.set_server_public_key(hs_resp["publicKey"].as_str().unwrap_or_default())?;
+
+        // 1. Send get-logins #1 where submitUrl adds the match, pausing on approval.
+        let l1_nonce = BrowserClientCrypto::random_nonce();
+        let l1_payload = json!({
+            "action": "get-logins",
+            "url": "https://portal.other.test/signin",
+            "submitUrl": "https://example.com/login",
+            "keys": [{"id": assoc_id, "key": id_key}]
+        });
+        let l1_req = json!({
+            "action": "get-logins",
+            "message": client.encrypt(&l1_payload.to_string(), &l1_nonce)?,
+            "nonce": STANDARD.encode(l1_nonce),
+            "clientID": "ipc-split-client"
+        });
+        write_ipc_frame(&mut writer, &l1_req.to_string()).await?;
+
+        let approval_env =
+            tokio::time::timeout(std::time::Duration::from_secs(2), approval_rx.recv())
+                .await
+                .map_err(|_| BrowserError::Ipc("timed out waiting for approval".into()))?
+                .ok_or_else(|| BrowserError::Ipc("approval channel closed".into()))?;
+        assert_eq!(
+            approval_env.request,
+            ApprovalRequest::GetLogins {
+                url: "https://portal.other.test/signin".to_owned(),
+                submit_url: Some("https://example.com/login".to_owned()),
+                match_count: 1,
+            }
+        );
+
+        // 2. Send get-logins #2 (no matches -> errorCode 15); it must wait behind #1 so
+        //    the un-nonced error cannot mis-correlate with #1 in keepassxc-browser.
+        let l2_nonce = BrowserClientCrypto::random_nonce();
+        let l2_payload = json!({
+            "action": "get-logins",
+            "url": "https://unmatched.invalid/login",
+            "keys": [{"id": assoc_id, "key": id_key}]
+        });
+        let l2_req = json!({
+            "action": "get-logins",
+            "message": client.encrypt(&l2_payload.to_string(), &l2_nonce)?,
+            "nonce": STANDARD.encode(l2_nonce),
+            "clientID": "ipc-split-client"
+        });
+        write_ipc_frame(&mut writer, &l2_req.to_string()).await?;
+
+        // 3. Write only the first half of a get-databasehash frame, then complete #1 so
+        //    an in-flight task finishes while the reader is mid-frame.
+        let hash_nonce = BrowserClientCrypto::random_nonce();
+        let hash_req = json!({
+            "action": "get-databasehash",
+            "message": client.encrypt(&json!({"action": "get-databasehash"}).to_string(), &hash_nonce)?,
+            "nonce": STANDARD.encode(hash_nonce),
+            "clientID": "ipc-split-client"
+        })
+        .to_string();
+        let hash_bytes = hash_req.as_bytes();
+        let hash_len = u32::try_from(hash_bytes.len())
+            .map_err(|_| BrowserError::Ipc("frame len overflow".into()))?;
+        let split_at = hash_bytes.len() / 2;
+        writer
+            .write_all(&hash_len.to_ne_bytes())
+            .await
+            .map_err(|e| BrowserError::Ipc(e.to_string()))?;
+        writer
+            .write_all(&hash_bytes[..split_at])
+            .await
+            .map_err(|e| BrowserError::Ipc(e.to_string()))?;
+        writer
+            .flush()
+            .await
+            .map_err(|e| BrowserError::Ipc(e.to_string()))?;
+
+        // Give the server reader a moment to consume the length prefix + first half.
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+
+        // Approve get-logins #1; #1 (success) must arrive before #2 (errorCode 15).
+        let _ = approval_env.respond.send(ApprovalDecision::Approved {
+            association_name: None,
+        });
+
+        let first_raw = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            read_ipc_frame(&mut reader),
+        )
+        .await
+        .map_err(|_| BrowserError::Ipc("timed out waiting for get-logins #1".into()))??
+        .ok_or_else(|| BrowserError::Ipc("unexpected EOF".into()))?;
+        let first_resp: Value =
+            serde_json::from_str(&first_raw).map_err(|e| BrowserError::Protocol(e.to_string()))?;
+        assert_eq!(first_resp["action"], "get-logins");
+        assert!(first_resp.get("message").is_some());
+
+        let second_raw = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            read_ipc_frame(&mut reader),
+        )
+        .await
+        .map_err(|_| BrowserError::Ipc("timed out waiting for get-logins #2".into()))??
+        .ok_or_else(|| BrowserError::Ipc("unexpected EOF".into()))?;
+        let second_resp: Value =
+            serde_json::from_str(&second_raw).map_err(|e| BrowserError::Protocol(e.to_string()))?;
+        assert_eq!(second_resp["action"], "get-logins");
+        assert_eq!(second_resp["errorCode"], "15");
+
+        // Now send the remaining bytes of the split get-databasehash frame; it must decode cleanly.
+        writer
+            .write_all(&hash_bytes[split_at..])
+            .await
+            .map_err(|e| BrowserError::Ipc(e.to_string()))?;
+        writer
+            .flush()
+            .await
+            .map_err(|e| BrowserError::Ipc(e.to_string()))?;
+
+        let third_raw = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            read_ipc_frame(&mut reader),
+        )
+        .await
+        .map_err(|_| BrowserError::Ipc("timed out waiting for split get-databasehash".into()))??
+        .ok_or_else(|| BrowserError::Ipc("unexpected EOF".into()))?;
+        let third_resp: Value =
+            serde_json::from_str(&third_raw).map_err(|e| BrowserError::Protocol(e.to_string()))?;
+        assert_eq!(third_resp["action"], "get-databasehash");
+        assert!(third_resp.get("message").is_some());
+
+        server.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_lines)]
+    #[tokio::test]
+    async fn ipc_full_per_action_queue_still_serves_other_actions_and_cancels_on_disconnect()
+    -> Result<(), BrowserError> {
+        let dir = temp_test_dir("ipc-full-queue");
+        let socket_path = dir.join("ipc").join("browser.sock");
+        let worker = make_unlocked_worker(&dir);
+        let id_key = STANDARD.encode([0x88u8; 32]);
+        let assoc_id = "Firefox-FullQueue".to_owned();
+        let seed_assoc = BrowserAssociation {
+            id: assoc_id.clone(),
+            key: id_key.clone(),
+        };
+        let _ = worker
+            .run(move |svc| {
+                svc.update_root_custom_data(|cd| {
+                    upsert_association(cd, &seed_assoc).map_err(|e| {
+                        mykeepass_core::VaultError::InvalidGroupOperation(e.to_string())
+                    })
+                })?;
+                svc.save()
+            })
+            .await;
+
+        let (gate, mut approval_rx) = ChannelApprovalGate::channel(16);
+        let vault_port = Arc::new(VaultWorkerBrowserPort::new(Arc::clone(&worker)));
+        let handler = Arc::new(BrowserProtocolHandler::new(vault_port, Arc::new(gate)));
+        let server = BrowserIpcServer::bind(socket_path.clone(), handler)?;
+
+        let name = socket_path
+            .as_os_str()
+            .to_fs_name::<GenericFilePath>()
+            .map_err(|e| BrowserError::Ipc(e.to_string()))?;
+        let stream = interprocess::local_socket::tokio::Stream::connect(name)
+            .await
+            .map_err(|e| BrowserError::Ipc(e.to_string()))?;
+        let mut reader = &stream;
+        let mut writer = &stream;
+
+        let mut client = BrowserClientCrypto::new();
+        let hs_req = json!({
+            "action": "change-public-keys",
+            "publicKey": client.public_key_b64(),
+            "nonce": STANDARD.encode(BrowserClientCrypto::random_nonce()),
+            "clientID": "ipc-full-queue-client"
+        });
+        write_ipc_frame(&mut writer, &hs_req.to_string()).await?;
+        let hs_raw = read_ipc_frame(&mut reader)
+            .await?
+            .ok_or_else(|| BrowserError::Ipc("unexpected EOF".into()))?;
+        let hs_resp: Value =
+            serde_json::from_str(&hs_raw).map_err(|e| BrowserError::Protocol(e.to_string()))?;
+        client.set_server_public_key(hs_resp["publicKey"].as_str().unwrap_or_default())?;
+
+        // Fill all 8 per-action slots for `get-logins`.
+        let logins_payload = json!({
+            "action": "get-logins",
+            "url": "https://example.com/login",
+            "keys": [{"id": assoc_id, "key": id_key}]
+        });
+        for _ in 0..8 {
+            let nonce = BrowserClientCrypto::random_nonce();
+            let req = json!({
+                "action": "get-logins",
+                "message": client.encrypt(&logins_payload.to_string(), &nonce)?,
+                "nonce": STANDARD.encode(nonce),
+                "clientID": "ipc-full-queue-client"
+            });
+            write_ipc_frame(&mut writer, &req.to_string()).await?;
+        }
+
+        // Wait for the first get-logins to reach the approval gate.
+        let approval_env =
+            tokio::time::timeout(std::time::Duration::from_secs(2), approval_rx.recv())
+                .await
+                .map_err(|_| BrowserError::Ipc("timed out waiting for approval".into()))?
+                .ok_or_else(|| BrowserError::Ipc("approval channel closed".into()))?;
+
+        // Even with all 8 get-logins slots full, a different action still completes immediately.
+        let hash_nonce = BrowserClientCrypto::random_nonce();
+        let hash_req = json!({
+            "action": "get-databasehash",
+            "message": client.encrypt(&json!({"action": "get-databasehash"}).to_string(), &hash_nonce)?,
+            "nonce": STANDARD.encode(hash_nonce),
+            "clientID": "ipc-full-queue-client"
+        });
+        write_ipc_frame(&mut writer, &hash_req.to_string()).await?;
+        let hash_raw = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            read_ipc_frame(&mut reader),
+        )
+        .await
+        .map_err(|_| {
+            BrowserError::Ipc("get-databasehash blocked behind full get-logins queue".into())
+        })??
+        .ok_or_else(|| BrowserError::Ipc("unexpected EOF".into()))?;
+        let hash_resp: Value =
+            serde_json::from_str(&hash_raw).map_err(|e| BrowserError::Protocol(e.to_string()))?;
+        assert_eq!(hash_resp["action"], "get-databasehash");
+        assert!(hash_resp.get("message").is_some());
+
+        // Disconnect while the per-action queue is full; the reader must notice EOF
+        // immediately and cancel the pending approval.
+        drop(stream);
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !approval_env.respond.is_closed() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .map_err(|_| {
+            BrowserError::Ipc("approval was not cancelled on disconnect with full queue".into())
+        })?;
+
+        server.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }

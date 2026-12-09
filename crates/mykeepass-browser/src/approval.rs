@@ -31,6 +31,8 @@ pub enum ApprovalRequest {
     GetLogins {
         /// Target page URL.
         url: String,
+        /// Form submission destination URL when it contributed additional matches.
+        submit_url: Option<String>,
         /// Number of matching entries found.
         match_count: usize,
     },

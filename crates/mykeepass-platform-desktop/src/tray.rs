@@ -75,6 +75,53 @@ impl Default for TrayStatus {
     }
 }
 
+/// Unhides and activates the macOS application so its window or approval dialog
+/// comes to the foreground even when another app (such as Firefox) is focused.
+///
+/// Must be called on the main thread; no-op on non-macOS platforms.
+pub fn activate_macos_app() {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(mtm) = objc2::MainThreadMarker::new() {
+            let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+            app.unhide(None);
+            #[allow(deprecated)]
+            app.activateIgnoringOtherApps(true);
+        }
+    }
+}
+
+/// Hides the macOS application after its main window is closed to the background,
+/// returning focus to the previously active app so a subsequent Dock icon click
+/// triggers reactivation.
+///
+/// Must be called on the main thread; no-op on non-macOS platforms.
+pub fn hide_macos_app() {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(mtm) = objc2::MainThreadMarker::new() {
+            let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+            app.hide(None);
+        }
+    }
+}
+
+/// Returns whether the macOS application is currently the active foreground app.
+///
+/// Always returns `false` on non-macOS platforms.
+#[must_use]
+pub fn is_macos_app_active() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        objc2::MainThreadMarker::new()
+            .is_some_and(|mtm| objc2_app_kit::NSApplication::sharedApplication(mtm).isActive())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
 /// Detects the OS dark-mode preference on macOS/Windows via `mundy` (returns
 /// `None` on Linux where Iced's `linux-theme-detection` handles it natively).
 #[must_use]

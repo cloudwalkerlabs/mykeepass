@@ -37,6 +37,27 @@ use zeroize::Zeroizing;
 thread_local! {
     static LAST_ACTIVITY: std::cell::Cell<std::time::Instant> =
         std::cell::Cell::new(std::time::Instant::now());
+    static WAS_MACOS_ACTIVE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Hides the macOS application to the background and immediately resets the
+/// tracked activation state so a Dock click occurring before the next timer
+/// tick still registers as a fresh activation edge.
+pub fn hide_macos_app_for_background() {
+    mykeepass_platform_desktop::hide_macos_app();
+    WAS_MACOS_ACTIVE.set(false);
+}
+
+/// Polls whether the macOS application just transitioned from inactive to active.
+#[must_use]
+pub fn poll_macos_activation_edge() -> bool {
+    let is_active = mykeepass_platform_desktop::is_macos_app_active();
+    !WAS_MACOS_ACTIVE.replace(is_active) && is_active
+}
+
+/// Initializes the tracked macOS activation state from the current app state.
+pub fn sync_macos_activation_state() {
+    WAS_MACOS_ACTIVE.set(mykeepass_platform_desktop::is_macos_app_active());
 }
 
 /// Tracks keyboard and pointer activity on a native app window.
@@ -210,6 +231,22 @@ impl DialogWindows {
         if let Some(bridge) = self.browser_bridge.borrow().as_ref() {
             bridge.deny_pending_approvals();
         }
+    }
+
+    /// Dismisses any timed-out or disconnected browser approval dialogs.
+    pub fn prune_closed_browser_approvals(&self) {
+        if let Some(bridge) = self.browser_bridge.borrow().as_ref() {
+            bridge.prune_closed_approvals();
+        }
+    }
+
+    /// Returns `true` if a browser approval dialog is currently active.
+    #[must_use]
+    pub fn has_active_browser_approval(&self) -> bool {
+        self.browser_bridge
+            .borrow()
+            .as_ref()
+            .is_some_and(|bridge| bridge.has_active_approval())
     }
 
     /// Stops the live browser IPC server and cleans up its socket file.
@@ -1730,6 +1767,7 @@ pub fn tray_status_from_ui(ui: &AppWindow) -> TrayStatus {
 
 /// Shows, unminimizes, and focuses the main Slint window.
 pub fn show_and_focus_window(ui: &AppWindow) {
+    mykeepass_platform_desktop::activate_macos_app();
     let _ = ui.show();
     let _ = ui.window().with_winit_window(|window| {
         window.set_visible(true);

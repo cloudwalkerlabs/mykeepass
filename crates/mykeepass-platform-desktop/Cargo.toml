@@ -35,6 +35,8 @@ zbus.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 localauthentication-rs.workspace = true
+objc2.workspace = true
+objc2-app-kit.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows.workspace = true

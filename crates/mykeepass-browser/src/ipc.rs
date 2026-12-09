@@ -1,5 +1,6 @@
 //! Cross-platform user-private local IPC listener (`interprocess`) for `mykeepass-proxy`.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -7,17 +8,19 @@ use std::time::Duration;
 use interprocess::local_socket::tokio::prelude::*;
 use interprocess::local_socket::{GenericFilePath, ListenerOptions};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tracing::{debug, warn};
 
 use crate::BrowserError;
 use crate::crypto::BrowserSession;
-use crate::protocol::BrowserProtocolHandler;
+use crate::protocol::{BrowserProtocolHandler, BrowserVaultPort};
 
 /// Maximum native messaging / IPC frame size (4 MiB).
 pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CONNECTIONS: usize = 16;
+const MAX_IN_FLIGHT_FRAMES: usize = 32;
+const MAX_PER_ACTION_IN_FLIGHT: usize = 8;
 const FRAME_DEADLINE: Duration = Duration::from_secs(10);
 
 /// Default local IPC endpoint path for the current user.
@@ -310,44 +313,169 @@ impl Drop for BrowserIpcServer {
     }
 }
 
+struct QueuedReply {
+    payload: String,
+    vault_guard: Option<Arc<dyn BrowserVaultPort>>,
+}
+
+fn action_ordering_bucket(raw_json: &str) -> &'static str {
+    let action = serde_json::from_str::<serde_json::Value>(raw_json)
+        .ok()
+        .and_then(|v| {
+            v.get("action")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        });
+    match action.as_deref() {
+        Some("change-public-keys") => "change-public-keys",
+        Some("get-databasehash") => "get-databasehash",
+        Some("associate") => "associate",
+        Some("test-associate") => "test-associate",
+        Some("lock-database") => "lock-database",
+        Some("get-logins") => "get-logins",
+        Some("set-login") => "set-login",
+        Some("generate-password") => "generate-password",
+        Some("get-database-groups") => "get-database-groups",
+        Some("create-new-group") => "create-new-group",
+        Some("passkeys-register") => "passkeys-register",
+        Some("passkeys-get") => "passkeys-get",
+        _ => "__other__",
+    }
+}
+
+#[allow(clippy::too_many_lines)]
 async fn handle_connection(
     stream: interprocess::local_socket::tokio::Stream,
     handler: Arc<BrowserProtocolHandler>,
 ) {
-    let mut reader = &stream;
-    let mut writer = &stream;
-    let mut session = BrowserSession::new();
-    loop {
-        match read_ipc_frame(&mut reader).await {
-            Ok(Some(raw_json)) => {
-                let response = handler.handle_frame(&mut session, &raw_json).await;
-                if response.get("message").is_some()
-                    && response.get("action").and_then(serde_json::Value::as_str)
-                        != Some("lock-database")
-                    && session
-                        .vault
-                        .as_ref()
-                        .is_some_and(|vault| !vault.is_current())
-                {
-                    break;
+    let stream = Arc::new(stream);
+    let session = Arc::new(tokio::sync::Mutex::new(BrowserSession::new()));
+    let total_slots = Arc::new(Semaphore::new(MAX_IN_FLIGHT_FRAMES));
+    let (frame_tx, mut frame_rx) = mpsc::channel::<(
+        String,
+        &'static str,
+        tokio::sync::OwnedSemaphorePermit,
+        tokio::sync::OwnedSemaphorePermit,
+    )>(MAX_IN_FLIGHT_FRAMES);
+    let (resp_tx, mut resp_rx) = mpsc::channel::<Option<QueuedReply>>(MAX_IN_FLIGHT_FRAMES);
+
+    let reader_stream = Arc::clone(&stream);
+    let reader_total_slots = Arc::clone(&total_slots);
+    let reader_fut = async move {
+        let mut reader = reader_stream.as_ref();
+        let mut action_slots: HashMap<&'static str, Arc<Semaphore>> = HashMap::new();
+        loop {
+            match read_ipc_frame(&mut reader).await {
+                Ok(Some(raw_json)) => {
+                    let bucket = action_ordering_bucket(&raw_json);
+                    let per_action = action_slots
+                        .entry(bucket)
+                        .or_insert_with(|| Arc::new(Semaphore::new(MAX_PER_ACTION_IN_FLIGHT)));
+                    let Ok(action_permit) = Arc::clone(per_action).try_acquire_owned() else {
+                        warn!(
+                            action = bucket,
+                            "browser IPC per-action queue overloaded; closing connection"
+                        );
+                        break;
+                    };
+                    let Ok(total_permit) = Arc::clone(&reader_total_slots).try_acquire_owned()
+                    else {
+                        warn!("browser IPC connection overloaded; closing connection");
+                        break;
+                    };
+                    if frame_tx
+                        .try_send((raw_json, bucket, action_permit, total_permit))
+                        .is_err()
+                    {
+                        break;
+                    }
                 }
-                let Ok(resp_str) = serde_json::to_string(&response) else {
-                    break;
-                };
-                if !matches!(
-                    tokio::time::timeout(FRAME_DEADLINE, write_ipc_frame(&mut writer, &resp_str))
-                        .await,
-                    Ok(Ok(()))
-                ) {
-                    debug!("browser IPC write closed or timed out");
+                Ok(None) => break,
+                Err(e) => {
+                    debug!("browser IPC read ended: {e}");
                     break;
                 }
             }
-            Ok(None) => break,
-            Err(e) => {
-                debug!("browser IPC read ended: {e}");
+        }
+    };
+
+    let writer_stream = Arc::clone(&stream);
+    let writer_fut = async move {
+        let mut writer = writer_stream.as_ref();
+        while let Some(item) = resp_rx.recv().await {
+            let Some(reply) = item else {
+                break;
+            };
+            if reply
+                .vault_guard
+                .as_ref()
+                .is_some_and(|vault| !vault.is_current())
+            {
+                break;
+            }
+            if !matches!(
+                tokio::time::timeout(FRAME_DEADLINE, write_ipc_frame(&mut writer, &reply.payload))
+                    .await,
+                Ok(Ok(()))
+            ) {
+                debug!("browser IPC write closed or timed out");
                 break;
             }
         }
+    };
+
+    let dispatch_fut = async move {
+        let mut in_flight: JoinSet<()> = JoinSet::new();
+        let mut action_tails: HashMap<&'static str, oneshot::Receiver<()>> = HashMap::new();
+        loop {
+            tokio::select! {
+                biased;
+                _ = in_flight.join_next(), if !in_flight.is_empty() => {}
+                received = frame_rx.recv() => {
+                    let Some((raw_json, bucket, action_permit, total_permit)) = received else {
+                        break;
+                    };
+                    let prev_done = action_tails.remove(bucket);
+                    let (done_tx, done_rx) = oneshot::channel::<()>();
+                    action_tails.insert(bucket, done_rx);
+
+                    let h = Arc::clone(&handler);
+                    let s = Arc::clone(&session);
+                    let tx = resp_tx.clone();
+                    in_flight.spawn(async move {
+                        let _action_permit = action_permit;
+                        let _total_permit = total_permit;
+                        if let Some(prev) = prev_done {
+                            let _ = prev.await;
+                        }
+                        let (response, vault_guard) =
+                            h.handle_frame_shared_with_vault(&s, &raw_json).await;
+                        if vault_guard
+                            .as_ref()
+                            .is_some_and(|vault| !vault.is_current())
+                        {
+                            let _ = tx.send(None).await;
+                            let _ = done_tx.send(());
+                            return;
+                        }
+                        let Ok(payload) = serde_json::to_string(&response) else {
+                            let _ = tx.send(None).await;
+                            let _ = done_tx.send(());
+                            return;
+                        };
+                        let _ = tx.send(Some(QueuedReply { payload, vault_guard })).await;
+                        let _ = done_tx.send(());
+                    });
+                }
+            }
+        }
+        in_flight.shutdown().await;
+    };
+
+    tokio::select! {
+        biased;
+        () = writer_fut => {}
+        () = reader_fut => {}
+        () = dispatch_fut => {}
     }
 }

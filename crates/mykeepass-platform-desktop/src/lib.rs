@@ -36,7 +36,8 @@ pub use crate::keychain::{
 };
 pub use crate::tray::{
     DecodedIcon, TRAY_ICON_PNG, TRAY_ICON_TEMPLATE_PNG, ThemeQuery, TrayAction, TrayController,
-    TrayStatus, WINDOW_ICON_PNG, decode_png_rgba, detect_system_dark_mode,
+    TrayStatus, WINDOW_ICON_PNG, activate_macos_app, decode_png_rgba, detect_system_dark_mode,
+    hide_macos_app, is_macos_app_active,
 };
 
 #[cfg(test)]
