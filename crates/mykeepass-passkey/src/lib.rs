@@ -495,10 +495,28 @@ mod tests {
     #[test]
     fn undersized_rsa_key_is_rejected_on_import() -> Result<(), Box<dyn std::error::Error>> {
         use p256::pkcs8::{AlgorithmIdentifierRef, PrivateKeyInfoRef, SecretDocument};
-        use rsa::pkcs1::{RsaPrivateKey as Pkcs1RsaPrivateKey, UintRef};
+        use rand::RngCore as _;
+        use rsa::pkcs1::{EncodeRsaPrivateKey as _, RsaPrivateKey as Pkcs1RsaPrivateKey, UintRef};
+        use rsa::pkcs8::EncodePrivateKey as _;
 
-        // Valid RSA key with 12-bit modulus (n=61*53=3233, e=17, d=2753):
-        // rsa 0.10 decodes it, but it is far too small for SHA-256 PKCS#1 v1.5 signing.
+        struct TestRng;
+        impl rsa::rand_core::TryRng for TestRng {
+            type Error = std::convert::Infallible;
+            fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+                Ok(rand::rngs::OsRng.next_u32())
+            }
+            fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+                Ok(rand::rngs::OsRng.next_u64())
+            }
+            fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Self::Error> {
+                rand::rngs::OsRng.fill_bytes(dest);
+                Ok(())
+            }
+        }
+        impl rsa::rand_core::TryCryptoRng for TestRng {}
+
+        // 1. Valid RSA key with 12-bit modulus (n=61*53=3233, e=17, d=2753):
+        //    rsa 0.10 decodes it, but it is far too small for SHA-256 PKCS#1 v1.5 signing.
         let pkcs1_struct = Pkcs1RsaPrivateKey {
             modulus: UintRef::new(&[0x0c, 0xa1])?,          // 3233
             public_exponent: UintRef::new(&[0x11])?,        // 17
@@ -523,7 +541,21 @@ mod tests {
         let pkcs8_doc = SecretDocument::encode_msg(&pkcs8_info)?;
         let pkcs8_pem = pkcs8_doc.to_pem("PRIVATE KEY", p256::pkcs8::LineEnding::LF)?;
 
-        for pem in [pkcs8_pem.to_string(), pkcs1_pem.to_string()] {
+        // 2. 1024-bit RSA key: decodable and signable, but below RFC 8812 §2's 2048-bit minimum.
+        let rsa_1024 = rsa::PrivateKey::new(&mut TestRng, 1024)?;
+        let rsa_1024_pkcs8 = rsa_1024
+            .to_pkcs8_pem(p256::pkcs8::LineEnding::LF)?
+            .to_string();
+        let rsa_1024_pkcs1 = rsa_1024
+            .to_pkcs1_pem(p256::pkcs8::LineEnding::LF)?
+            .to_string();
+
+        for pem in [
+            pkcs8_pem.to_string(),
+            pkcs1_pem.to_string(),
+            rsa_1024_pkcs8,
+            rsa_1024_pkcs1,
+        ] {
             let record = PasskeyRecord {
                 credential_id: vec![1, 2, 3, 4],
                 private_key_pem: Zeroizing::new(pem),

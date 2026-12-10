@@ -2,6 +2,8 @@
 //! for ES256 (NIST P-256), `EdDSA` (Ed25519), ES384 (NIST P-384), ES512 (NIST P-521),
 //! and RS256 (RSA PKCS#1 v1.5 with SHA-256).
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use ciborium::Value as CborValue;
 use ed25519_dalek::{
     SigningKey as Ed25519SigningKey, VerifyingKey as Ed25519VerifyingKey,
@@ -12,7 +14,7 @@ use p256::ecdsa::{
     VerifyingKey as P256VerifyingKey,
     signature::{Signer as _, Verifier as _},
 };
-use p256::pkcs8::{LineEnding, PrivateKeyInfoRef, SecretDocument};
+use p256::pkcs8::{LineEnding, PrivateKeyInfoRef};
 use p384::ecdsa::{
     DerSignature as P384DerSignature, SigningKey as P384SigningKey,
     VerifyingKey as P384VerifyingKey,
@@ -53,9 +55,8 @@ pub const COSE_ALG_RS256: i64 = -257;
 /// Default RSA key size in bits when registering a new RS256 passkey.
 const RSA_KEY_BITS: usize = 2048;
 
-/// Minimum accepted RSA modulus size in bytes (1024 bits; SHA-256 PKCS#1 v1.5
-/// requires at least 62 bytes and WebAuthn/FIDO2 keys are >= 1024 bits).
-const MIN_RSA_MODULUS_BYTES: usize = 128;
+/// Minimum accepted RSA modulus bit length for RS256 (RFC 8812 §2 requires >= 2048 bits).
+const MIN_RSA_MODULUS_BITS: usize = 2048;
 
 /// Supported WebAuthn signature algorithms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -172,18 +173,11 @@ impl PasskeyKeyPair {
     /// PEM private key string.
     ///
     /// Tolerates single-line or irregularly wrapped PEM payloads (e.g. from password manager
-    /// exports that strip newlines) by normalizing into strict RFC 7468 64-char lines before
-    /// decoding into a zeroizing [`SecretDocument`].
+    /// exports that strip newlines) and decodes directly into a preallocated
+    /// [`Zeroizing<Vec<u8>>`] so DER bytes are wiped on both success and error.
     pub(crate) fn from_pkcs8_pem(pem: &str) -> Result<Self, PasskeyError> {
-        let normalized = normalize_pem(pem);
-        let pem = normalized
-            .as_deref()
-            .map_or_else(|| pem.trim(), String::as_str);
-
-        let (label, doc) = SecretDocument::from_pem(pem).map_err(|_| {
-            PasskeyError::InvalidPrivateKey("private key PEM could not be decoded".into())
-        })?;
-        let der = doc.as_bytes();
+        let (label, der_buf, der_len) = decode_pem_zeroizing(pem)?;
+        let der = &der_buf[..der_len];
 
         match label {
             "PRIVATE KEY" => {
@@ -470,13 +464,24 @@ impl rsa::rand_core::TryRng for RsaOsRng {
 impl rsa::rand_core::TryCryptoRng for RsaOsRng {}
 
 fn validate_rsa_key(key: RsaPrivateKey) -> Result<PasskeyKeyPair, PasskeyError> {
-    if key.size() < MIN_RSA_MODULUS_BYTES {
+    let modulus_bits = rsa_modulus_bits(&key);
+    if modulus_bits < MIN_RSA_MODULUS_BITS {
         return Err(PasskeyError::InvalidPrivateKey(format!(
-            "RSA key modulus is too small ({} bytes; minimum {MIN_RSA_MODULUS_BYTES} bytes)",
-            key.size(),
+            "RSA key modulus is too small ({modulus_bits} bits; minimum {MIN_RSA_MODULUS_BITS} bits)",
         )));
     }
     Ok(PasskeyKeyPair::Rs256(Box::new(key)))
+}
+
+fn rsa_modulus_bits(key: &RsaPrivateKey) -> usize {
+    let bytes = strip_leading_zero_bytes(&key.n().to_be_bytes());
+    let Some((&first, rest)) = bytes.split_first() else {
+        return 0;
+    };
+    if first == 0 {
+        return 0;
+    }
+    rest.len() * 8 + (8 - first.leading_zeros() as usize)
 }
 
 fn ec2_cose_key(alg: i64, crv: i64, x: &[u8], y: &[u8]) -> CborValue {
@@ -506,23 +511,26 @@ fn strip_leading_zero_bytes(bytes: &[u8]) -> Vec<u8> {
     bytes[first_non_zero..].to_vec()
 }
 
-/// Normalizes a PEM block into strict RFC 7468 formatting (`\n` after the header,
-/// 64-char base64 lines, `\n` before and after the footer) inside a [`Zeroizing<String>`].
+/// Decodes a PEM block directly into a preallocated [`Zeroizing<Vec<u8>>`] buffer so
+/// that decoded DER bytes are wiped on drop on both success and failure.
 ///
-/// This allows importing passkeys whose `KPEX_PASSKEY_PRIVATE_KEY_PEM` had its newlines
-/// stripped into a single line (e.g. `-----BEGIN PRIVATE KEY-----MIGH...-----END PRIVATE KEY-----`)
-/// or wrapped at non-64-character widths.
-fn normalize_pem(raw: &str) -> Option<Zeroizing<String>> {
+/// Tolerates single-line or irregularly wrapped PEM payloads (e.g. from password manager
+/// exports that strip newlines).
+fn decode_pem_zeroizing(raw: &str) -> Result<(&str, Zeroizing<Vec<u8>>, usize), PasskeyError> {
+    let invalid = || PasskeyError::InvalidPrivateKey("private key PEM could not be decoded".into());
     let trimmed = raw.trim();
-    let after_begin = trimmed.strip_prefix("-----BEGIN ")?;
-    let label_end = after_begin.find("-----")?;
+    let after_begin = trimmed.strip_prefix("-----BEGIN ").ok_or_else(invalid)?;
+    let label_end = after_begin.find("-----").ok_or_else(invalid)?;
     let label = &after_begin[..label_end];
     if label.is_empty() || label.contains('\n') || label.contains('\r') {
-        return None;
+        return Err(invalid());
     }
     let after_header = &after_begin[label_end + 5..];
     let footer = format!("-----END {label}-----");
-    let footer_pos = after_header.rfind(&footer)?;
+    let footer_pos = after_header.rfind(&footer).ok_or_else(invalid)?;
+    if !after_header[footer_pos + footer.len()..].trim().is_empty() {
+        return Err(invalid());
+    }
     let body_raw = &after_header[..footer_pos];
 
     let mut body = Zeroizing::new(String::with_capacity(body_raw.len()));
@@ -532,19 +540,18 @@ fn normalize_pem(raw: &str) -> Option<Zeroizing<String>> {
         }
     }
     if body.is_empty() {
-        return None;
+        return Err(invalid());
     }
 
-    let mut out = Zeroizing::new(String::with_capacity(trimmed.len() + body.len() / 64 + 8));
-    out.push_str("-----BEGIN ");
-    out.push_str(label);
-    out.push_str("-----\n");
-    for chunk in body.as_bytes().chunks(64) {
-        let line = std::str::from_utf8(chunk).ok()?;
-        out.push_str(line);
-        out.push('\n');
+    // Allocate the upper bound for base64 decoding inside Zeroizing<Vec<u8>> and keep
+    // its full length intact so drop wipes every byte even if decode_slice fails midway.
+    let max_decoded_len = body.len().div_ceil(4).saturating_mul(3);
+    let mut der_buf = Zeroizing::new(vec![0u8; max_decoded_len]);
+    let written = BASE64_STANDARD
+        .decode_slice(body.as_bytes(), &mut der_buf)
+        .map_err(|_| invalid())?;
+    if written == 0 {
+        return Err(invalid());
     }
-    out.push_str(&footer);
-    out.push('\n');
-    Some(out)
+    Ok((label, der_buf, written))
 }
