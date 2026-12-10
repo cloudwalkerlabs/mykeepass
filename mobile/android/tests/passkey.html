@@ -1,0 +1,101 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MyKeePass passkey test</title>
+<style>
+  body { font: 1rem system-ui; max-width: 36rem; margin: 2rem auto; padding: 0 1rem; }
+  button { font: inherit; min-height: 44px; margin: .25rem; }
+  output { display: block; margin-top: 1rem; }
+</style>
+<h1>MyKeePass passkey test</h1>
+<button id="register">Create test passkey</button>
+<button id="authenticate">Verify sign-in</button>
+<output id="result" aria-live="polite">Use a synthetic vault on an isolated emulator.</output>
+<script type="module">
+const result = document.querySelector("#result");
+const random = () => crypto.getRandomValues(new Uint8Array(32));
+const encode = bytes => btoa(String.fromCharCode(...new Uint8Array(bytes)))
+    .replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
+const decode = b64 => Uint8Array.from(atob(b64.replaceAll("-", "+").replaceAll("_", "/")), c => c.charCodeAt(0));
+const expect = (condition, message) => { if (!condition) throw new Error(message); };
+const rpId = location.hostname;
+
+async function verifyClientData(response, challenge, type, authenticatorData) {
+    const data = JSON.parse(new TextDecoder().decode(response.clientDataJSON));
+    expect(data.type === type && data.challenge === encode(challenge) && data.origin === location.origin,
+        "Unexpected client data");
+    const rpHash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(rpId));
+    expect(encode(authenticatorData.slice(0, 32)) === encode(rpHash), "Unexpected relying party");
+    expect((authenticatorData[32] & 0x05) === 0x05, "User presence or verification flag missing");
+}
+
+function signatureToRaw(der) {
+    let offset = 2;
+    const signature = new Uint8Array(64);
+    expect(der[0] === 0x30 && der[1] === der.length - 2, "Invalid ES256 signature");
+    for (let index = 0; index < 2; index++) {
+        expect(der[offset++] === 2, "Invalid ES256 signature integer");
+        const size = der[offset++];
+        const integer = der.slice(offset, offset + size);
+        offset += size;
+        const bytes = integer.length === 33 && integer[0] === 0 ? integer.slice(1) : integer;
+        expect(bytes.length <= 32, "Invalid ES256 signature length");
+        signature.set(bytes, (index + 1) * 32 - bytes.length);
+    }
+    return signature;
+}
+
+function button(id, operation) {
+    document.querySelector(id).addEventListener("click", async () => {
+        result.textContent = "Waiting for Credential Manager…";
+        try {
+            result.textContent = await operation();
+        } catch (error) {
+            result.textContent = error.toString();
+        }
+    });
+}
+
+button("#register", async () => {
+    const challenge = random();
+    const userId = random();
+    const credential = await navigator.credentials.create({ publicKey: {
+        challenge,
+        rp: { id: rpId, name: "MyKeePass emulator test" },
+        user: { id: userId, name: "emulator@example.test", displayName: "Emulator test" },
+        pubKeyCredParams: [{ type: "public-key", alg: -7 }],
+        authenticatorSelection: { residentKey: "required", userVerification: "required" },
+    }});
+    const response = credential.response;
+    await verifyClientData(response, challenge, "webauthn.create", new Uint8Array(response.getAuthenticatorData()));
+    localStorage.setItem("test-passkey", JSON.stringify({
+        id: credential.id, key: encode(response.getPublicKey()), user: encode(userId),
+    }));
+    return "Passkey created. RP, challenge, origin, and verification flags checked.";
+});
+
+button("#authenticate", async () => {
+    const saved = JSON.parse(localStorage.getItem("test-passkey"));
+    expect(saved, "Create a test passkey first");
+    const challenge = random();
+    const credential = await navigator.credentials.get({ publicKey: {
+        challenge, rpId, userVerification: "required",
+        allowCredentials: [{ type: "public-key", id: decode(saved.id), transports: ["internal"] }],
+    }});
+    const response = credential.response;
+    const authenticatorData = new Uint8Array(response.authenticatorData);
+    expect(credential.id === saved.id && encode(response.userHandle) === saved.user, "Unexpected account");
+    await verifyClientData(response, challenge, "webauthn.get", authenticatorData);
+    const hashedClientData = new Uint8Array(await crypto.subtle.digest("SHA-256", response.clientDataJSON));
+    const signed = new Uint8Array(authenticatorData.length + hashedClientData.length);
+    signed.set(authenticatorData);
+    signed.set(hashedClientData, authenticatorData.length);
+    const key = await crypto.subtle.importKey(
+        "spki", decode(saved.key), { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"],
+    );
+    expect(await crypto.subtle.verify(
+        { name: "ECDSA", hash: "SHA-256" }, key, signatureToRaw(new Uint8Array(response.signature)), signed,
+    ), "Signature did not verify against the registered public key");
+    return "Sign-in verified. Account, challenge, origin, and ES256 signature matched.";
+});
+</script>

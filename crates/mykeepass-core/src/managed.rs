@@ -103,6 +103,23 @@ fn invalid(message: impl Into<String>) -> std::io::Error {
 }
 
 impl ManagedVaultStore {
+    /// Acquires exclusive access to the managed registry and its working copies.
+    /// Keep the returned file open until the vault session and its writes finish.
+    ///
+    /// # Errors
+    /// Returns an error if the lock cannot be acquired immediately.
+    #[cfg(target_os = "android")]
+    pub fn try_lease(&self) -> std::io::Result<std::fs::File> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.root.join(".android-vault.lock"))?;
+        file.try_lock().map_err(std::io::Error::from)?;
+        Ok(file)
+    }
+
     /// Creates/opens private app state. Does not inspect user storage.
     /// # Errors
     /// Returns filesystem errors, including inability to restrict directory access.

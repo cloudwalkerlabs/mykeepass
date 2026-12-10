@@ -160,6 +160,8 @@ impl UnlockedVault {
 /// allocations are zeroized.
 pub struct VaultService {
     state: Option<UnlockedVault>,
+    #[cfg(target_os = "android")]
+    managed_lease: Option<std::fs::File>,
     challenge_response: Option<Arc<dyn ChallengeResponseProvider>>,
     backup_store: Option<Arc<dyn BackupStore>>,
 }
@@ -176,6 +178,8 @@ impl VaultService {
     pub const fn new() -> Self {
         Self {
             state: None,
+            #[cfg(target_os = "android")]
+            managed_lease: None,
             challenge_response: None,
             backup_store: None,
         }
@@ -230,6 +234,16 @@ impl VaultService {
     /// and master credentials from memory.
     pub fn lock(&mut self) {
         self.state = None;
+        #[cfg(target_os = "android")]
+        {
+            self.managed_lease = None;
+        }
+    }
+
+    /// Keeps Android's managed vault lease alive while this vault is unlocked.
+    #[cfg(target_os = "android")]
+    pub fn hold_managed_lease(&mut self, lease: std::fs::File) {
+        self.managed_lease = Some(lease);
     }
 
     /// Creates a new unlocked KDBX 4.1 vault in memory with default cryptographic settings.

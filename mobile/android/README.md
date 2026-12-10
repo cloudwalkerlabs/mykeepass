@@ -57,6 +57,39 @@ private cache. Retrieve them outside the repository with
 The privacy capture shows the secure app surface redacted. The document picker
 and biometric prompt are Android system surfaces.
 
+## Use and verify the system passkey provider
+
+1. On Android 14 or newer, open or create a vault in MyKeePass. In Android's
+   **Passwords, passkeys & accounts** settings, select **MyKeePass** as a
+   credential provider. Chrome may also require **Autofill using another
+   service** in its Autofill services settings.
+2. When an app or website asks to create a passkey, choose **MyKeePass**.
+   Use **Save another way** if Android initially shows another destination.
+   Select a registered vault and enter its password. If the vault also uses
+   a key file, select it first. When signing in, unlock the vault and choose
+   the matching account. Reopen the vault in MyKeePass to publish new passkeys
+   to its configured storage.
+3. To verify in Chrome on an isolated emulator, use a synthetic fixture and
+   serve the test page on loopback. Forward the same port to the test device.
+
+   ```sh
+   python3 -m http.server 8767 --bind 127.0.0.1 --directory tests
+   adb -s "$test_device" reverse tcp:8767 tcp:8767
+   adb -s "$test_device" shell am start -a android.intent.action.VIEW \
+     -d http://localhost:8767/passkey.html -p com.android.chrome
+   ```
+
+4. Create the test passkey. Verify that a wrong vault password leaves the
+   request open for retry. Kill the background MyKeePass process with `adb -s
+   "$test_device" shell am kill dev.fanchao.mykeepass` and use **Verify
+   sign-in**. The page checks the credential ID, account, challenge, origin,
+   relying party, user verification flag, and ES256 signature.
+
+The provider supports stable Chrome and Firefox release identities for web
+requests, and native apps that publish their signing identity for their domain.
+The provider's vault and account screens use `FLAG_SECURE`. Capture Android's
+system settings, credential picker, or the synthetic test page for verification.
+
 
 ## Verify vault onboarding and browsing
 

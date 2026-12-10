@@ -2261,6 +2261,8 @@ impl AppController {
         self.spawn_task(async move {
             let result = tokio::task::spawn_blocking(move || {
                 let store = ManagedVaultStore::open(managed_dir).map_err(|e| e.to_string())?;
+                #[cfg(target_os = "android")]
+                let _lease = store.try_lease().map_err(|_| "Another vault operation is in progress. Try again.")?;
                 let record = store
                     .list()
                     .map_err(|e| e.to_string())?
@@ -2725,8 +2727,14 @@ async fn run_open_managed(
     let managed_dir = params.paths.managed_dir.clone();
     let existing_flag = existing_id.is_some();
 
-    let (store, record, missing_copy) = tokio::task::spawn_blocking(move || {
+    let (store, record, missing_copy, lease) = tokio::task::spawn_blocking(move || {
         let store = ManagedVaultStore::open(managed_dir).map_err(|e| e.to_string())?;
+        #[cfg(target_os = "android")]
+        let lease = store
+            .try_lease()
+            .map_err(|_| "Another vault operation is in progress. Try again.")?;
+        #[cfg(not(target_os = "android"))]
+        let lease = ();
         let record: ManagedVault = if let Some(vault_id) = existing_id {
             store
                 .list()
@@ -2758,7 +2766,7 @@ async fn run_open_managed(
         };
         let working_path = store.working_path(&record.id).map_err(|e| e.to_string())?;
         let missing = !working_path.is_file();
-        Ok::<_, String>((store, record, missing))
+        Ok::<_, String>((store, record, missing, lease))
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -2889,6 +2897,10 @@ async fn run_open_managed(
             }
 
             let mut vault = VaultService::new().with_backup_store(backup);
+            #[cfg(target_os = "android")]
+            vault.hold_managed_lease(lease);
+            #[cfg(not(target_os = "android"))]
+            let () = lease;
             let notice = if is_create {
                 vault.create_with_config(vault_name_for_create, db_config, credentials);
                 vault.save_as(&working_path).map_err(|e| e.to_string())?;

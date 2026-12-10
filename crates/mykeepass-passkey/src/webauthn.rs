@@ -216,6 +216,24 @@ pub fn matches_passkey(
 pub fn create_passkey(
     req: &RegistrationRequest,
 ) -> Result<(PasskeyRecord, RegistrationResponse), PasskeyError> {
+    let client_data = client_data_json(
+        "webauthn.create",
+        &req.challenge_b64url,
+        &parse_origin(&req.origin)?.origin().ascii_serialization(),
+        req.cross_origin,
+    )?;
+    create_passkey_with_client_data(req, &client_data)
+}
+
+/// Creates a passkey with client data supplied by a platform integration.
+/// The caller must authenticate that data's origin before calling this function.
+///
+/// # Errors
+/// Returns an error for an invalid RP scope, unsupported algorithm, or encoding failure.
+pub fn create_passkey_with_client_data(
+    req: &RegistrationRequest,
+    client_data: &[u8],
+) -> Result<(PasskeyRecord, RegistrationResponse), PasskeyError> {
     let rp_id = validate_rp_id_for_origin(&req.origin, &req.rp_id)?;
     let alg = PasskeyAlgorithm::negotiate(&req.pub_key_cred_params)?;
     let keypair = PasskeyKeyPair::generate(alg);
@@ -253,16 +271,6 @@ pub fn create_passkey(
     ciborium::into_writer(&att_obj_value, &mut att_obj_cbor)
         .map_err(|e| PasskeyError::Cbor(format!("failed to encode attestationObject: {e}")))?;
 
-    let canonical_origin = parse_origin(&req.origin)?.origin().ascii_serialization();
-    let client_data = CollectedClientData {
-        kind: "webauthn.create",
-        challenge: &req.challenge_b64url,
-        origin: &canonical_origin,
-        cross_origin: req.cross_origin,
-    };
-    let client_data_json = serde_json::to_vec(&client_data)
-        .map_err(|e| PasskeyError::InvalidEncoding(format!("clientDataJSON encode error: {e}")))?;
-
     let record = PasskeyRecord {
         credential_id,
         private_key_pem,
@@ -274,7 +282,7 @@ pub fn create_passkey(
 
     let response = RegistrationResponse {
         credential_id_b64url: record.credential_id_b64url(),
-        client_data_json_b64url: URL_SAFE_NO_PAD.encode(&client_data_json),
+        client_data_json_b64url: URL_SAFE_NO_PAD.encode(client_data),
         attestation_object_b64url: URL_SAFE_NO_PAD.encode(&att_obj_cbor),
         authenticator_data_b64url: URL_SAFE_NO_PAD.encode(&auth_data),
         public_key_spki_b64url: URL_SAFE_NO_PAD.encode(&spki_der),
@@ -294,6 +302,27 @@ pub fn create_passkey(
 pub fn sign_assertion(
     record: &PasskeyRecord,
     req: &AssertionRequest,
+) -> Result<AssertionResponse, PasskeyError> {
+    let client_data = client_data_json(
+        "webauthn.get",
+        &req.challenge_b64url,
+        &parse_origin(&req.origin)?.origin().ascii_serialization(),
+        req.cross_origin,
+    )?;
+    sign_assertion_with_client_data(record, req, &client_data, None)
+}
+
+/// Signs an assertion for a platform integration that authenticated the caller.
+/// When a trusted client supplies its own hash, it must return its original
+/// client data to the relying party.
+///
+/// # Errors
+/// Returns an error for an invalid RP scope or private key.
+pub fn sign_assertion_with_client_data(
+    record: &PasskeyRecord,
+    req: &AssertionRequest,
+    client_data: &[u8],
+    client_data_hash: Option<[u8; 32]>,
 ) -> Result<AssertionResponse, PasskeyError> {
     let rp_id = validate_rp_id_for_origin(&req.origin, &req.rp_id)?;
     if normalize_rp_id(&record.relying_party).as_deref() != Some(rp_id.as_str()) {
@@ -318,16 +347,7 @@ pub fn sign_assertion(
     auth_data.push(flags);
     auth_data.extend_from_slice(&0u32.to_be_bytes());
 
-    let canonical_origin = parse_origin(&req.origin)?.origin().ascii_serialization();
-    let client_data = CollectedClientData {
-        kind: "webauthn.get",
-        challenge: &req.challenge_b64url,
-        origin: &canonical_origin,
-        cross_origin: req.cross_origin,
-    };
-    let client_data_json = serde_json::to_vec(&client_data)
-        .map_err(|e| PasskeyError::InvalidEncoding(format!("clientDataJSON encode error: {e}")))?;
-    let client_data_hash = Sha256::digest(&client_data_json);
+    let client_data_hash = client_data_hash.unwrap_or_else(|| Sha256::digest(client_data).into());
 
     let mut signed_payload = Vec::with_capacity(auth_data.len() + client_data_hash.len());
     signed_payload.extend_from_slice(&auth_data);
@@ -337,11 +357,26 @@ pub fn sign_assertion(
 
     Ok(AssertionResponse {
         credential_id_b64url: record.credential_id_b64url(),
-        client_data_json_b64url: URL_SAFE_NO_PAD.encode(&client_data_json),
+        client_data_json_b64url: URL_SAFE_NO_PAD.encode(client_data),
         authenticator_data_b64url: URL_SAFE_NO_PAD.encode(&auth_data),
         signature_b64url: URL_SAFE_NO_PAD.encode(&signature),
         user_handle_b64url: record.user_handle_b64url(),
     })
+}
+
+fn client_data_json(
+    kind: &str,
+    challenge: &str,
+    origin: &str,
+    cross_origin: bool,
+) -> Result<Vec<u8>, PasskeyError> {
+    serde_json::to_vec(&CollectedClientData {
+        kind,
+        challenge,
+        origin,
+        cross_origin,
+    })
+    .map_err(|e| PasskeyError::InvalidEncoding(format!("clientDataJSON encode error: {e}")))
 }
 
 /// Verifies an [`AssertionResponse`] against the originating [`PasskeyRecord`].

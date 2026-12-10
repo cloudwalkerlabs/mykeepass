@@ -71,7 +71,7 @@ impl AndroidServices {
             call.invoke(
                 jni_str!("setHandlesBack"),
                 jni_sig!((boolean) -> void),
-                &[JValue::Bool(enabled.into())],
+                &[JValue::Bool(enabled)],
             )?;
             Ok(())
         })

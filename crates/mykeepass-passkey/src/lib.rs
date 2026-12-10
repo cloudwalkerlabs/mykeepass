@@ -13,7 +13,8 @@ pub use crate::codec::{PasskeyAttributes, PasskeyRecord};
 pub use crate::crypto::{COSE_ALG_EDDSA, COSE_ALG_ES256, PasskeyAlgorithm};
 pub use crate::webauthn::{
     AssertionRequest, AssertionResponse, RegistrationRequest, RegistrationResponse, create_passkey,
-    detect_algorithm, matches_passkey, sign_assertion, validate_rp_id_for_origin, verify_assertion,
+    create_passkey_with_client_data, detect_algorithm, matches_passkey, sign_assertion,
+    sign_assertion_with_client_data, validate_rp_id_for_origin, verify_assertion,
 };
 
 /// Standard KeePassXC-compatible custom attribute key prefix for passkeys.
@@ -82,6 +83,53 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
+
+    #[test]
+    fn platform_assertion_signs_trusted_client_hash() -> Result<(), Box<dyn std::error::Error>> {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use sha2::{Digest as _, Sha256};
+
+        let real_client_data = br#"{"type":"webauthn.get","origin":"https://example.com","challenge":"dGVzdA","crossOrigin":true}"#;
+        let placeholder = b"{}";
+        let (record, registration) = create_passkey_with_client_data(
+            &RegistrationRequest {
+                origin: "https://example.com".into(),
+                rp_id: "example.com".into(),
+                rp_name: None,
+                user_id: vec![1, 2, 3],
+                user_name: "example".into(),
+                user_display_name: None,
+                challenge_b64url: "dGVzdA".into(),
+                pub_key_cred_params: vec![COSE_ALG_ES256],
+                cross_origin: false,
+                user_verified: true,
+            },
+            placeholder,
+        )?;
+        assert_eq!(
+            registration.client_data_json_b64url,
+            URL_SAFE_NO_PAD.encode(placeholder)
+        );
+
+        let request = AssertionRequest {
+            origin: "https://example.com".into(),
+            rp_id: "example.com".into(),
+            challenge_b64url: "dGVzdA".into(),
+            cross_origin: false,
+            user_verified: true,
+        };
+        let mut assertion = sign_assertion_with_client_data(
+            &record,
+            &request,
+            placeholder,
+            Some(Sha256::digest(real_client_data).into()),
+        )?;
+        assert!(verify_assertion(&record, &assertion).is_err());
+        assertion.client_data_json_b64url = URL_SAFE_NO_PAD.encode(real_client_data);
+        verify_assertion(&record, &assertion)?;
+        Ok(())
+    }
 
     #[test]
     fn passkey_attribute_names_share_standard_prefix() {

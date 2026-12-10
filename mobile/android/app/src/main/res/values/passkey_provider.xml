@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <bool name="passkey_provider_available">false</bool>
+    <string name="passkey_unlock">Unlock MyKeePass</string>
+    <string name="passkey_create">Create passkey</string>
+    <string name="passkey_sign_in">Sign in with a passkey</string>
+    <string name="passkey_choose_account">Choose a passkey</string>
+    <string name="passkey_vault_password">Vault password</string>
+    <string name="passkey_choose_key_file">Choose key file (optional)</string>
+    <string name="passkey_key_file_selected">Replace selected key file</string>
+    <string name="passkey_open_vault_first">Open or create a vault in MyKeePass first.</string>
+    <string name="passkey_cancel">Cancel</string>
+</resources>

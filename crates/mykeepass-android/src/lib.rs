@@ -16,4 +16,8 @@ mod android_services;
 
 #[cfg(target_os = "android")]
 #[forbid(unsafe_code)]
+mod passkey_provider;
+
+#[cfg(target_os = "android")]
+#[forbid(unsafe_code)]
 mod saf;

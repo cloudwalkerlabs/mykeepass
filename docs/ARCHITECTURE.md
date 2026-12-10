@@ -241,6 +241,9 @@ and the background flush-and-lock barrier. SAF uses persisted permissions
 and SHA-256 revisions. Managed SAF writes check the current revision and
 verify the stored bytes after publication. External writers can race the
 revision check because SAF offers no atomic conditional replacement.
+Android 14 and newer can start a separate Credential Manager passkey activity
+from a system picker. It opens a managed private vault on a Rust worker and
+shares the managed-vault write lease with the main app.
 Shared config, document and picker interfaces, and
 touch-first Slint views remain available for an eventual iOS shell. See
 [ADR 0011](adr/0011-slint-mobile-shells.md) and the [Android build and verification instructions](../mobile/android/README.md).
