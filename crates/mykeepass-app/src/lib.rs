@@ -16,8 +16,9 @@ use std::sync::{Arc, Mutex};
 
 use i_slint_backend_winit::{EventResult, WinitWindowAccessor, winit::event::WindowEvent};
 use mykeepass_app_model::{
-    AppCommand, AppController, AppEvent, EntryDraftInput, EntryFilter, OpenedVaultSummary,
-    StartupSnapshot, StorageDestination, SyncStatusInfo, WorkspacePage,
+    AppCommand, AppController, AppEvent, CustomFieldInput, CustomFieldView, EntryDraftInput,
+    EntryFilter, OpenedVaultSummary, StartupSnapshot, StorageDestination, SyncStatusInfo,
+    WorkspacePage,
 };
 use mykeepass_core::managed::StorageBinding;
 use mykeepass_core::{PassphraseConfig, PasswordConfig, PlatformError, SearchHit, SecretStore};
@@ -30,7 +31,7 @@ use mykeepass_slint_view::{
     HistoryRow, SettingsDialog, VaultRow,
 };
 use secrecy::{ExposeSecret, SecretString};
-use slint::{ComponentHandle, ModelNotify, ModelTracker, VecModel};
+use slint::{ComponentHandle, Model, ModelNotify, ModelTracker, VecModel};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -187,6 +188,13 @@ impl slint::Model for VirtualEntryModel {
     }
 }
 
+struct DetailSecrets {
+    epoch: u64,
+    entry_id: Uuid,
+    password: SecretString,
+    custom_fields: Vec<CustomFieldView>,
+}
+
 /// Native secondary OS dialog windows owned on the UI thread.
 #[derive(Default)]
 pub struct DialogWindows {
@@ -198,7 +206,7 @@ pub struct DialogWindows {
     feedback_timer: slint::Timer,
     quit_pending: std::cell::Cell<bool>,
     lock_failed: std::cell::Cell<bool>,
-    detail_password: RefCell<Option<(u64, Uuid, SecretString)>>,
+    detail_secrets: RefCell<Option<DetailSecrets>>,
 }
 
 impl DialogWindows {
@@ -256,11 +264,31 @@ impl DialogWindows {
         }
     }
 
-    fn bind_detail_password(&self, epoch: u64, page: &WorkspacePage) {
-        *self.detail_password.borrow_mut() = page
-            .selected_entry
-            .as_ref()
-            .map(|detail| (epoch, detail.uuid, detail.password.clone()));
+    fn bind_detail_secrets(&self, epoch: u64, page: &WorkspacePage) {
+        *self.detail_secrets.borrow_mut() =
+            page.selected_entry.as_ref().map(|detail| DetailSecrets {
+                epoch,
+                entry_id: detail.uuid,
+                password: detail.password.clone(),
+                custom_fields: detail.custom_fields.clone(),
+            });
+    }
+
+    fn with_detail_secrets(
+        &self,
+        ui: &AppWindow,
+        controller: &AppController,
+        use_secrets: impl FnOnce(&SecretString, &[CustomFieldView]),
+    ) {
+        let detail = self.detail_secrets.borrow();
+        if let Some(secrets) = detail.as_ref()
+            && secrets.epoch == controller.session_epoch()
+            && controller.active_vault().is_some()
+            && ui.get_screen().as_str() == "workspace"
+            && Uuid::parse_str(ui.get_detail_entry_uuid().as_str()) == Ok(secrets.entry_id)
+        {
+            use_secrets(&secrets.password, &secrets.custom_fields);
+        }
     }
 
     fn with_detail_password(
@@ -269,21 +297,13 @@ impl DialogWindows {
         controller: &AppController,
         use_secret: impl FnOnce(&SecretString),
     ) {
-        let detail = self.detail_password.borrow();
-        if let Some((epoch, entry_id, password)) = detail.as_ref()
-            && *epoch == controller.session_epoch()
-            && controller.active_vault().is_some()
-            && ui.get_screen().as_str() == "workspace"
-            && Uuid::parse_str(ui.get_detail_entry_uuid().as_str()) == Ok(*entry_id)
-        {
-            use_secret(password);
-        }
+        self.with_detail_secrets(ui, controller, |password, _| use_secret(password));
     }
 
     /// Hides all open secondary dialog windows and clears any generated secret text.
     pub fn hide_all(&self) {
         self.feedback_timer.stop();
-        self.detail_password.borrow_mut().take();
+        self.detail_secrets.borrow_mut().take();
         if let Some(settings) = self.settings.borrow().as_ref() {
             settings.set_settings_webdav_secret("".into());
             settings.set_settings_webdav_show_secret(false);
@@ -576,6 +596,7 @@ pub fn clear_workspace_secrets(ui: &AppWindow) {
     ui.set_editor_url("".into());
     ui.set_editor_tags("".into());
     ui.set_editor_notes("".into());
+    clear_editor_custom_fields(ui);
     ui.set_new_group_name("".into());
     ui.set_show_new_group_input(false);
     ui.set_sync_state("synced".into());
@@ -584,6 +605,21 @@ pub fn clear_workspace_secrets(ui: &AppWindow) {
     ui.set_sidebar_drawer_open(false);
     ui.set_compact_show_detail(false);
     clear_entry_detail(ui);
+}
+
+fn clear_editor_custom_fields(ui: &AppWindow) {
+    ui.set_editor_custom_fields(Rc::new(VecModel::<CustomFieldRow>::default()).into());
+}
+
+fn with_editor_custom_fields(ui: &AppWindow, apply: impl FnOnce(&VecModel<CustomFieldRow>)) {
+    let model = ui.get_editor_custom_fields();
+    if let Some(fields) = model.as_any().downcast_ref::<VecModel<CustomFieldRow>>() {
+        apply(fields);
+    } else {
+        let fields = Rc::new(VecModel::<CustomFieldRow>::default());
+        apply(&fields);
+        ui.set_editor_custom_fields(fields.into());
+    }
 }
 
 fn clear_entry_detail(ui: &AppWindow) {
@@ -1208,19 +1244,20 @@ pub fn wire_callbacks(
                 ui.set_editor_url("".into());
                 ui.set_editor_tags("".into());
                 ui.set_editor_notes("".into());
+                clear_editor_custom_fields(&ui);
                 ui.set_editing_entry(true);
             }
         });
     }
 
-    // Transfer the selected password into the editor only when editing starts.
+    // Transfer the selected password and custom field secrets into the editor only when editing starts.
     {
         let weak = ui.as_weak();
         let ctrl = Arc::clone(controller);
         let dialogs = Rc::clone(dialogs);
         ui.on_start_edit_entry(move || {
             let Some(ui) = weak.upgrade() else { return };
-            dialogs.with_detail_password(&ui, &ctrl, |password| {
+            dialogs.with_detail_secrets(&ui, &ctrl, |password, custom_fields| {
                 ui.set_error("".into());
                 ui.set_editor_is_new(false);
                 ui.set_editor_title(ui.get_detail_title());
@@ -1230,6 +1267,15 @@ pub fn wire_callbacks(
                 ui.set_editor_url(ui.get_detail_url());
                 ui.set_editor_tags(ui.get_detail_tags());
                 ui.set_editor_notes(ui.get_detail_notes());
+                let editor_fields: Vec<CustomFieldRow> = custom_fields
+                    .iter()
+                    .map(|cf| CustomFieldRow {
+                        key: cf.key.clone().into(),
+                        value: cf.value.expose_secret().into(),
+                        is_protected: cf.protected,
+                    })
+                    .collect();
+                ui.set_editor_custom_fields(Rc::new(VecModel::from(editor_fields)).into());
                 ui.set_editing_entry(true);
             });
         });
@@ -1260,7 +1306,58 @@ pub fn wire_callbacks(
                 ui.set_editing_entry(false);
                 ui.set_editor_password("".into());
                 ui.set_editor_show_password(false);
+                clear_editor_custom_fields(&ui);
                 ui.set_error("".into());
+            }
+        });
+    }
+
+    // S2: Custom attribute editor mutations
+    {
+        let weak = ui.as_weak();
+        ui.on_add_editor_custom_field(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if !ui.get_mutating() {
+                with_editor_custom_fields(&ui, |fields| {
+                    fields.push(CustomFieldRow::default());
+                });
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_remove_editor_custom_field(move |index| {
+            let Some(ui) = weak.upgrade() else { return };
+            if !ui.get_mutating()
+                && let Ok(idx) = usize::try_from(index)
+            {
+                with_editor_custom_fields(&ui, |fields| {
+                    if idx < fields.row_count() {
+                        fields.remove(idx);
+                    }
+                });
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_change_editor_custom_field(move |index, key, value, is_protected| {
+            let Some(ui) = weak.upgrade() else { return };
+            if !ui.get_mutating()
+                && let Ok(idx) = usize::try_from(index)
+            {
+                with_editor_custom_fields(&ui, |fields| {
+                    if idx < fields.row_count() {
+                        fields.set_row_data(
+                            idx,
+                            CustomFieldRow {
+                                key,
+                                value,
+                                is_protected,
+                            },
+                        );
+                    }
+                });
             }
         });
     }
@@ -1296,6 +1393,15 @@ pub fn wire_callbacks(
             ui.set_workspace_feedback("".into());
             ui.set_mutating_label("Saving entry…".into());
             ui.set_mutating(true);
+            let custom_fields_model = ui.get_editor_custom_fields();
+            let custom_fields = (0..custom_fields_model.row_count())
+                .filter_map(|i| custom_fields_model.row_data(i))
+                .map(|field| CustomFieldInput {
+                    key: field.key.to_string(),
+                    value: SecretString::from(field.value.to_string()),
+                    protected: field.is_protected,
+                })
+                .collect();
             ctrl.submit(AppCommand::SaveEntry(EntryDraftInput {
                 editing_uuid,
                 group_uuid,
@@ -1305,7 +1411,7 @@ pub fn wire_callbacks(
                 url: ui.get_editor_url().to_string(),
                 tags: ui.get_editor_tags().to_string(),
                 notes: ui.get_editor_notes().to_string(),
-                custom_fields: Vec::new(),
+                custom_fields,
             }));
         });
     }
@@ -1865,7 +1971,7 @@ pub fn handle_event(
                 Ok(summary) => {
                     reset_idle_activity();
                     *dialogs.active_storage.borrow_mut() = Some(summary.storage.clone());
-                    dialogs.bind_detail_password(epoch, &summary.workspace);
+                    dialogs.bind_detail_secrets(epoch, &summary.workspace);
                     apply_opened_vault(ui, &summary);
                 }
                 Err(error) => ui.set_error(error.into()),
@@ -1875,7 +1981,7 @@ pub fn handle_event(
             if epoch != controller.session_epoch() || ui.get_screen() != "workspace" {
                 return;
             }
-            dialogs.bind_detail_password(epoch, &page);
+            dialogs.bind_detail_secrets(epoch, &page);
             apply_workspace_page(ui, &page);
         }
         AppEvent::VaultLocked { epoch, result } => {
@@ -1923,6 +2029,7 @@ pub fn handle_event(
             ui.set_new_group_name("".into());
             ui.set_editing_entry(false);
             ui.set_editor_password("".into());
+            clear_editor_custom_fields(ui);
             ui.set_error("".into());
             show_transient_feedback(ui, dialogs, notice.clone());
             ui.set_notice(notice.into());
@@ -1931,7 +2038,7 @@ pub fn handle_event(
                 Some(dialogs),
                 &SyncStatusInfo::pending("Local changes waiting to sync"),
             );
-            dialogs.bind_detail_password(epoch, &page);
+            dialogs.bind_detail_secrets(epoch, &page);
             apply_workspace_page(ui, &page);
         }
         AppEvent::MutationFailed { epoch, error, .. } => {
@@ -2007,7 +2114,7 @@ pub fn handle_event(
                         ui.set_notice(notice.into());
                     }
                     if !is_background || workspace_changed {
-                        dialogs.bind_detail_password(epoch, &page);
+                        dialogs.bind_detail_secrets(epoch, &page);
                         apply_workspace_page(ui, &page);
                     }
                 }
@@ -2047,7 +2154,7 @@ pub fn handle_event(
                         &SyncStatusInfo::synced("Switched & synchronized"),
                     );
                     ui.set_notice(notice.into());
-                    dialogs.bind_detail_password(epoch, &page);
+                    dialogs.bind_detail_secrets(epoch, &page);
                     apply_workspace_page(ui, &page);
                 }
                 Err(error) => {

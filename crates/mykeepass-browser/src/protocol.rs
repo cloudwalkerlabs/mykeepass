@@ -1550,6 +1550,21 @@ fn urls_match(entry_url: &str, target_url: &str, target_host: Option<&str>) -> b
         || t_norm.ends_with(&format!(".{e_norm}"))
 }
 
+fn is_additional_url_key(key: &str) -> bool {
+    key == "KP2A_URL" || key.starts_with("KP2A_URL_")
+}
+
+fn entry_matches_url(entry: &Entry, target_url: &str, target_host: Option<&str>) -> bool {
+    if urls_match(entry.url().unwrap_or_default(), target_url, target_host) {
+        return true;
+    }
+    entry.strings.iter().any(|field| {
+        is_additional_url_key(&field.key)
+            && !field.value.is_protected()
+            && urls_match(field.value.expose(), target_url, target_host)
+    })
+}
+
 fn collect_matching_logins(
     group: &Group,
     recycle_uuid: Option<Uuid>,
@@ -1561,8 +1576,7 @@ fn collect_matching_logins(
         return;
     }
     for entry in &group.entries {
-        let entry_url = entry.url().unwrap_or_default();
-        if urls_match(entry_url, target_url, target_host) {
+        if entry_matches_url(entry, target_url, target_host) {
             out.push(BrowserLoginEntry {
                 uuid: entry.uuid.simple().to_string(),
                 name: entry.title().unwrap_or_default().to_owned(),
