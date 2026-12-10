@@ -43,7 +43,8 @@ Lower-level desktop/OS dependencies (`tokio`, `interprocess`, `arboard`,
 which is unavoidable on desktop platforms. To minimize native/FFI risk:
 
 - **All cryptography is pure Rust** (RustCrypto: `argon2`, `aes`, `chacha20`,
-  `twofish`, `salsa20`, `sha2`, `hmac`, `crypto_box`, `p256`, `ed25519-dalek`).
+  `twofish`, `salsa20`, `sha2`, `hmac`, `crypto_box`, `p256`, `p384`, `p521`,
+  `rsa`, `ed25519-dalek`).
   No OpenSSL or libsodium C FFI.
 - **All TLS is pure Rust** (`rustls`, with pure-Rust / ring crypto backend;
   avoid `aws-lc-rs` CMake/NASM build requirements on Windows).

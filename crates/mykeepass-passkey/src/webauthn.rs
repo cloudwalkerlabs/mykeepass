@@ -236,7 +236,7 @@ pub fn create_passkey_with_client_data(
 ) -> Result<(PasskeyRecord, RegistrationResponse), PasskeyError> {
     let rp_id = validate_rp_id_for_origin(&req.origin, &req.rp_id)?;
     let alg = PasskeyAlgorithm::negotiate(&req.pub_key_cred_params)?;
-    let keypair = PasskeyKeyPair::generate(alg);
+    let keypair = PasskeyKeyPair::generate(alg)?;
 
     let mut credential_id = vec![0u8; 32];
     OsRng.fill_bytes(&mut credential_id);

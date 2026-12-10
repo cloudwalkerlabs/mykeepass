@@ -18,6 +18,7 @@ use mykeepass_passkey::{
 use secrecy::{ExposeSecret as _, SecretString};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tracing::warn;
 use url::Url;
 use uuid::Uuid;
 use zeroize::{Zeroize as _, Zeroizing};
@@ -1378,20 +1379,24 @@ impl BrowserProtocolHandler {
             return Ok(passkey_error_response("passkeys-get", ERR_NO_LOGINS_FOUND));
         };
 
-        let Ok(assertion) = sign_assertion(
+        let assertion = match sign_assertion(
             &record,
             &AssertionRequest {
                 origin,
-                rp_id,
+                rp_id: rp_id.clone(),
                 challenge_b64url,
                 cross_origin: false,
                 user_verified,
             },
-        ) else {
-            return Ok(passkey_error_response(
-                "passkeys-get",
-                PASSKEYS_UNKNOWN_ERROR,
-            ));
+        ) {
+            Ok(assertion) => assertion,
+            Err(err) => {
+                warn!(error = %err, %rp_id, "passkeys-get: sign_assertion failed");
+                return Ok(passkey_error_response(
+                    "passkeys-get",
+                    PASSKEYS_UNKNOWN_ERROR,
+                ));
+            }
         };
 
         Ok(json!({
@@ -1687,15 +1692,22 @@ fn collect_matching_passkeys(
         if !entry.has_passkey() {
             continue;
         }
-        if let Ok(record) =
-            PasskeyRecord::from_attributes(|k| entry.get_field(k).map(EntryValue::expose))
-            && matches_passkey(&record, rp_id, allow_ids)
-        {
-            out.push((
-                entry.uuid,
-                entry.title().unwrap_or(&record.relying_party).to_owned(),
-                record,
-            ));
+        match PasskeyRecord::from_attributes(|k| entry.get_field(k).map(EntryValue::expose)) {
+            Ok(record) if matches_passkey(&record, rp_id, allow_ids) => {
+                out.push((
+                    entry.uuid,
+                    entry.title().unwrap_or(&record.relying_party).to_owned(),
+                    record,
+                ));
+            }
+            Ok(_) => {}
+            Err(err) => {
+                warn!(
+                    entry_uuid = %entry.uuid,
+                    error = %err,
+                    "collect_matching_passkeys: failed to parse passkey attributes"
+                );
+            }
         }
     }
     for child in &group.groups {

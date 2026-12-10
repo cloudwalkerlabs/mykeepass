@@ -65,6 +65,9 @@ ciborium = "0.2"
 crypto_secretbox = "0.1"
 ed25519-dalek = { version = "3", features = ["pkcs8", "pem", "zeroize"] }
 p256 = { version = "0.14", features = ["ecdsa", "pkcs8", "pem"] }
+p384 = { version = "0.14", features = ["ecdsa", "pkcs8", "pem"] }
+p521 = { version = "0.14", features = ["ecdsa", "pkcs8", "pem"] }
+rsa = { version = "0.10", features = ["pkcs1v15"] }
 salsa20 = "0.10"
 twofish = "0.7"
 x25519-dalek = { version = "3", features = ["static_secrets", "zeroize"] }
