@@ -236,7 +236,7 @@ pub fn create_passkey_with_client_data(
 ) -> Result<(PasskeyRecord, RegistrationResponse), PasskeyError> {
     let rp_id = validate_rp_id_for_origin(&req.origin, &req.rp_id)?;
     let alg = PasskeyAlgorithm::negotiate(&req.pub_key_cred_params)?;
-    let keypair = PasskeyKeyPair::generate(alg);
+    let keypair = PasskeyKeyPair::generate(alg)?;
 
     let mut credential_id = vec![0u8; 32];
     OsRng.fill_bytes(&mut credential_id);
@@ -353,7 +353,7 @@ pub fn sign_assertion_with_client_data(
     signed_payload.extend_from_slice(&auth_data);
     signed_payload.extend_from_slice(&client_data_hash);
 
-    let signature = keypair.sign(&signed_payload);
+    let signature = keypair.sign(&signed_payload)?;
 
     Ok(AssertionResponse {
         credential_id_b64url: record.credential_id_b64url(),

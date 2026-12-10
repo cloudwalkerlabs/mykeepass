@@ -18,6 +18,7 @@ use mykeepass_passkey::{
 use secrecy::{ExposeSecret as _, SecretString};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tracing::warn;
 use url::Url;
 use uuid::Uuid;
 use zeroize::{Zeroize as _, Zeroizing};
@@ -1216,7 +1217,7 @@ impl BrowserProtocolHandler {
             }
         }
 
-        let (record, reg_resp) = match create_passkey(&RegistrationRequest {
+        let reg_req = RegistrationRequest {
             origin: origin.clone(),
             rp_id: rp_id.clone(),
             rp_name: rp_name.clone(),
@@ -1227,27 +1228,37 @@ impl BrowserProtocolHandler {
             pub_key_cred_params,
             cross_origin: false,
             user_verified,
-        }) {
-            Ok(created) => created,
-            Err(mykeepass_passkey::PasskeyError::UnsupportedAlgorithm(_)) => {
-                return Ok(passkey_error_response(
-                    "passkeys-register",
-                    PASSKEYS_NO_SUPPORTED_ALGORITHMS,
-                ));
-            }
-            Err(mykeepass_passkey::PasskeyError::RpIdMismatch { .. }) => {
-                return Ok(passkey_error_response(
-                    "passkeys-register",
-                    PASSKEYS_DOMAIN_RPID_MISMATCH,
-                ));
-            }
-            Err(_) => {
-                return Ok(passkey_error_response(
-                    "passkeys-register",
-                    PASSKEYS_UNKNOWN_ERROR,
-                ));
-            }
         };
+        let (record, reg_resp) =
+            match tokio::task::spawn_blocking(move || create_passkey(&reg_req)).await {
+                Ok(Ok(created)) => created,
+                Ok(Err(mykeepass_passkey::PasskeyError::UnsupportedAlgorithm(_))) => {
+                    return Ok(passkey_error_response(
+                        "passkeys-register",
+                        PASSKEYS_NO_SUPPORTED_ALGORITHMS,
+                    ));
+                }
+                Ok(Err(mykeepass_passkey::PasskeyError::RpIdMismatch { .. })) => {
+                    return Ok(passkey_error_response(
+                        "passkeys-register",
+                        PASSKEYS_DOMAIN_RPID_MISMATCH,
+                    ));
+                }
+                Ok(Err(err)) => {
+                    warn!(error = %err, %rp_id, "passkeys-register: create_passkey failed");
+                    return Ok(passkey_error_response(
+                        "passkeys-register",
+                        PASSKEYS_UNKNOWN_ERROR,
+                    ));
+                }
+                Err(err) => {
+                    warn!(error = %err, %rp_id, "passkeys-register: blocking task failed");
+                    return Ok(passkey_error_response(
+                        "passkeys-register",
+                        PASSKEYS_UNKNOWN_ERROR,
+                    ));
+                }
+            };
 
         let group_name = payload
             .get("groupName")
@@ -1378,21 +1389,31 @@ impl BrowserProtocolHandler {
             return Ok(passkey_error_response("passkeys-get", ERR_NO_LOGINS_FOUND));
         };
 
-        let Ok(assertion) = sign_assertion(
-            &record,
-            &AssertionRequest {
-                origin,
-                rp_id,
-                challenge_b64url,
-                cross_origin: false,
-                user_verified,
-            },
-        ) else {
-            return Ok(passkey_error_response(
-                "passkeys-get",
-                PASSKEYS_UNKNOWN_ERROR,
-            ));
+        let assert_req = AssertionRequest {
+            origin,
+            rp_id: rp_id.clone(),
+            challenge_b64url,
+            cross_origin: false,
+            user_verified,
         };
+        let assertion =
+            match tokio::task::spawn_blocking(move || sign_assertion(&record, &assert_req)).await {
+                Ok(Ok(assertion)) => assertion,
+                Ok(Err(err)) => {
+                    warn!(error = %err, %rp_id, "passkeys-get: sign_assertion failed");
+                    return Ok(passkey_error_response(
+                        "passkeys-get",
+                        PASSKEYS_UNKNOWN_ERROR,
+                    ));
+                }
+                Err(err) => {
+                    warn!(error = %err, %rp_id, "passkeys-get: blocking task failed");
+                    return Ok(passkey_error_response(
+                        "passkeys-get",
+                        PASSKEYS_UNKNOWN_ERROR,
+                    ));
+                }
+            };
 
         Ok(json!({
             "action": "passkeys-get",
@@ -1687,15 +1708,22 @@ fn collect_matching_passkeys(
         if !entry.has_passkey() {
             continue;
         }
-        if let Ok(record) =
-            PasskeyRecord::from_attributes(|k| entry.get_field(k).map(EntryValue::expose))
-            && matches_passkey(&record, rp_id, allow_ids)
-        {
-            out.push((
-                entry.uuid,
-                entry.title().unwrap_or(&record.relying_party).to_owned(),
-                record,
-            ));
+        match PasskeyRecord::from_attributes(|k| entry.get_field(k).map(EntryValue::expose)) {
+            Ok(record) if matches_passkey(&record, rp_id, allow_ids) => {
+                out.push((
+                    entry.uuid,
+                    entry.title().unwrap_or(&record.relying_party).to_owned(),
+                    record,
+                ));
+            }
+            Ok(_) => {}
+            Err(err) => {
+                warn!(
+                    entry_uuid = %entry.uuid,
+                    error = %err,
+                    "collect_matching_passkeys: failed to parse passkey attributes"
+                );
+            }
         }
     }
     for child in &group.groups {

@@ -10,7 +10,10 @@ use thiserror::Error;
 use zeroize::Zeroizing;
 
 pub use crate::codec::{PasskeyAttributes, PasskeyRecord};
-pub use crate::crypto::{COSE_ALG_EDDSA, COSE_ALG_ES256, PasskeyAlgorithm};
+pub use crate::crypto::{
+    COSE_ALG_EDDSA, COSE_ALG_ES256, COSE_ALG_ES384, COSE_ALG_ES512, COSE_ALG_RS256,
+    PasskeyAlgorithm,
+};
 pub use crate::webauthn::{
     AssertionRequest, AssertionResponse, RegistrationRequest, RegistrationResponse, create_passkey,
     create_passkey_with_client_data, detect_algorithm, matches_passkey, sign_assertion,
@@ -64,7 +67,7 @@ pub enum PasskeyError {
     /// None of the requested COSE algorithms are supported.
     #[error("no supported WebAuthn algorithm in requested list: {0:?}")]
     UnsupportedAlgorithm(Vec<i64>),
-    /// Stored private key PEM could not be parsed as P-256 or Ed25519 PKCS#8.
+    /// Stored private key PEM could not be parsed as a supported WebAuthn key.
     #[error("invalid passkey private key: {0}")]
     InvalidPrivateKey(String),
     /// CBOR/COSE serialization or deserialization error.
@@ -275,6 +278,297 @@ mod tests {
         let dbg = format!("{record:?}");
         assert!(dbg.contains("[REDACTED]"));
         assert!(!dbg.contains("BEGIN PRIVATE KEY"));
+        Ok(())
+    }
+
+    #[test]
+    fn es384_es512_and_rs256_registration_and_assertion_verify() -> Result<(), PasskeyError> {
+        let cases = [
+            (COSE_ALG_ES384, PasskeyAlgorithm::Es384),
+            (COSE_ALG_ES512, PasskeyAlgorithm::Es512),
+            (COSE_ALG_RS256, PasskeyAlgorithm::Rs256),
+        ];
+
+        for (cose_alg, expected_alg) in cases {
+            let reg_req = RegistrationRequest {
+                origin: "https://example.govt.nz".to_owned(),
+                rp_id: "example.govt.nz".to_owned(),
+                rp_name: Some("Example Govt".to_owned()),
+                user_id: b"user-123".to_vec(),
+                user_name: "alice".to_owned(),
+                user_display_name: None,
+                challenge_b64url: "Y2hhbGxlbmdlLWV4YW1wbGU".to_owned(),
+                pub_key_cred_params: vec![cose_alg],
+                cross_origin: false,
+                user_verified: true,
+            };
+
+            let (record, reg_resp) = create_passkey(&reg_req)?;
+            assert_eq!(reg_resp.public_key_algorithm, cose_alg);
+            assert_eq!(detect_algorithm(&record)?, expected_alg);
+
+            let assert_req = AssertionRequest {
+                origin: "https://example.govt.nz".to_owned(),
+                rp_id: "example.govt.nz".to_owned(),
+                challenge_b64url: "YXNzZXJ0aW9uLWV4YW1wbGU".to_owned(),
+                cross_origin: false,
+                user_verified: true,
+            };
+            let assertion = sign_assertion(&record, &assert_req)?;
+            verify_assertion(&record, &assertion)?;
+
+            let mut tampered = assertion;
+            tampered.signature_b64url = "AAAA".to_owned();
+            assert!(verify_assertion(&record, &tampered).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn imported_sec1_ec_and_pkcs1_rsa_pem_keys_sign_and_verify()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use p256::pkcs8::DecodePrivateKey as _;
+        use rsa::pkcs1::EncodeRsaPrivateKey as _;
+
+        // Generate a P-256 key, re-encode it as SEC1 ("BEGIN EC PRIVATE KEY"), and sign.
+        let (p256_rec, _) = create_passkey(&RegistrationRequest {
+            origin: "https://example.com".to_owned(),
+            rp_id: "example.com".to_owned(),
+            rp_name: None,
+            user_id: b"u-sec1-p256".to_vec(),
+            user_name: "p256-sec1".to_owned(),
+            user_display_name: None,
+            challenge_b64url: "Y2hhbGxlbmdl".to_owned(),
+            pub_key_cred_params: vec![COSE_ALG_ES256],
+            cross_origin: false,
+            user_verified: true,
+        })?;
+        let p256_secret = p256::SecretKey::from_pkcs8_pem(&p256_rec.private_key_pem)?;
+        let p256_sec1 = p256_secret.to_sec1_pem(p256::pkcs8::LineEnding::LF)?;
+        assert!(p256_sec1.contains("BEGIN EC PRIVATE KEY"));
+
+        let mut sec1_record = p256_rec;
+        sec1_record.private_key_pem = Zeroizing::new(p256_sec1.to_string());
+        assert_eq!(detect_algorithm(&sec1_record)?, PasskeyAlgorithm::Es256);
+
+        let assert_req = AssertionRequest {
+            origin: "https://example.com".to_owned(),
+            rp_id: "example.com".to_owned(),
+            challenge_b64url: "YXNzZXJ0aW9u".to_owned(),
+            cross_origin: false,
+            user_verified: true,
+        };
+        let assertion = sign_assertion(&sec1_record, &assert_req)?;
+        verify_assertion(&sec1_record, &assertion)?;
+
+        // Generate a P-384 key, re-encode as SEC1, and sign.
+        let (p384_rec, _) = create_passkey(&RegistrationRequest {
+            origin: "https://example.com".to_owned(),
+            rp_id: "example.com".to_owned(),
+            rp_name: None,
+            user_id: b"u-sec1-p384".to_vec(),
+            user_name: "p384-sec1".to_owned(),
+            user_display_name: None,
+            challenge_b64url: "Y2hhbGxlbmdl".to_owned(),
+            pub_key_cred_params: vec![COSE_ALG_ES384],
+            cross_origin: false,
+            user_verified: true,
+        })?;
+        let p384_secret = p384::SecretKey::from_pkcs8_pem(&p384_rec.private_key_pem)?;
+        let p384_sec1 = p384_secret.to_sec1_pem(p256::pkcs8::LineEnding::LF)?;
+        assert!(p384_sec1.contains("BEGIN EC PRIVATE KEY"));
+        let mut sec1_p384 = p384_rec;
+        sec1_p384.private_key_pem = Zeroizing::new(p384_sec1.to_string());
+        assert_eq!(detect_algorithm(&sec1_p384)?, PasskeyAlgorithm::Es384);
+        let assertion = sign_assertion(&sec1_p384, &assert_req)?;
+        verify_assertion(&sec1_p384, &assertion)?;
+
+        // Generate an RSA key, re-encode as PKCS#1 ("BEGIN RSA PRIVATE KEY"), and sign.
+        let (rsa_rec, _) = create_passkey(&RegistrationRequest {
+            origin: "https://example.com".to_owned(),
+            rp_id: "example.com".to_owned(),
+            rp_name: None,
+            user_id: b"u-pkcs1-rsa".to_vec(),
+            user_name: "rsa-pkcs1".to_owned(),
+            user_display_name: None,
+            challenge_b64url: "Y2hhbGxlbmdl".to_owned(),
+            pub_key_cred_params: vec![COSE_ALG_RS256],
+            cross_origin: false,
+            user_verified: true,
+        })?;
+        let rsa_key = rsa::PrivateKey::from_pkcs8_pem(&rsa_rec.private_key_pem)?;
+        let rsa_pkcs1 = rsa_key.to_pkcs1_pem(p256::pkcs8::LineEnding::LF)?;
+        assert!(rsa_pkcs1.contains("BEGIN RSA PRIVATE KEY"));
+        let mut pkcs1_record = rsa_rec;
+        pkcs1_record.private_key_pem = Zeroizing::new(rsa_pkcs1.to_string());
+        assert_eq!(detect_algorithm(&pkcs1_record)?, PasskeyAlgorithm::Rs256);
+        let assertion = sign_assertion(&pkcs1_record, &assert_req)?;
+        verify_assertion(&pkcs1_record, &assertion)?;
+
+        Ok(())
+    }
+
+    #[test]
+    fn single_line_pem_without_newlines_signs_and_verifies() -> Result<(), PasskeyError> {
+        let (mut record, _) = create_passkey(&RegistrationRequest {
+            origin: "https://example.govt.nz".to_owned(),
+            rp_id: "example.govt.nz".to_owned(),
+            rp_name: None,
+            user_id: b"u-single-line".to_vec(),
+            user_name: "alice".to_owned(),
+            user_display_name: None,
+            challenge_b64url: "Y2hhbGxlbmdl".to_owned(),
+            pub_key_cred_params: vec![COSE_ALG_ES256],
+            cross_origin: false,
+            user_verified: true,
+        })?;
+
+        // Strip all newlines so the PEM is a single line, matching certain password manager exports.
+        let single_line: String = record
+            .private_key_pem
+            .chars()
+            .filter(|&c| c != '\n' && c != '\r')
+            .collect();
+        assert_eq!(single_line.lines().count(), 1);
+        record.private_key_pem = Zeroizing::new(single_line);
+
+        assert_eq!(detect_algorithm(&record)?, PasskeyAlgorithm::Es256);
+        let assertion = sign_assertion(
+            &record,
+            &AssertionRequest {
+                origin: "https://example.govt.nz".to_owned(),
+                rp_id: "example.govt.nz".to_owned(),
+                challenge_b64url: "YXNzZXJ0aW9u".to_owned(),
+                cross_origin: false,
+                user_verified: true,
+            },
+        )?;
+        verify_assertion(&record, &assertion)?;
+        Ok(())
+    }
+
+    #[test]
+    fn rsassa_pss_pkcs8_key_is_rejected() -> Result<(), Box<dyn std::error::Error>> {
+        use p256::pkcs8::{AlgorithmIdentifierRef, ObjectIdentifier, PrivateKeyInfoRef};
+        use rsa::pkcs1::EncodeRsaPrivateKey as _;
+        use rsa::pkcs8::DecodePrivateKey as _;
+
+        let (mut record, _) = create_passkey(&RegistrationRequest {
+            origin: "https://example.com".to_owned(),
+            rp_id: "example.com".to_owned(),
+            rp_name: None,
+            user_id: b"u-pss".to_vec(),
+            user_name: "pss".to_owned(),
+            user_display_name: None,
+            challenge_b64url: "Y2hhbGxlbmdl".to_owned(),
+            pub_key_cred_params: vec![COSE_ALG_RS256],
+            cross_origin: false,
+            user_verified: true,
+        })?;
+
+        // Re-wrap the RSA PKCS#1 key with the id-RSASSA-PSS OID (1.2.840.113549.1.1.10)
+        // and absent parameters, which rsa 0.10's decoder would otherwise accept.
+        let rsa_key = rsa::PrivateKey::from_pkcs8_pem(&record.private_key_pem)?;
+        let pkcs1_der = rsa_key.to_pkcs1_der()?;
+        let pss_oid = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.10");
+        let pss_info = PrivateKeyInfoRef::new(
+            AlgorithmIdentifierRef {
+                oid: pss_oid,
+                parameters: None,
+            },
+            p256::pkcs8::der::asn1::OctetStringRef::new(pkcs1_der.as_bytes())?,
+        );
+        let pss_doc = p256::pkcs8::SecretDocument::encode_msg(&pss_info)?;
+        let pss_pem = pss_doc.to_pem("PRIVATE KEY", p256::pkcs8::LineEnding::LF)?;
+
+        // Confirm rsa 0.10 itself accepts this PSS PKCS#8 PEM, proving our OID guard is necessary.
+        assert!(rsa::PrivateKey::from_pkcs8_pem(&pss_pem).is_ok());
+
+        record.private_key_pem = Zeroizing::new(pss_pem.to_string());
+        assert!(matches!(
+            detect_algorithm(&record),
+            Err(PasskeyError::InvalidPrivateKey(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn undersized_rsa_key_is_rejected_on_import() -> Result<(), Box<dyn std::error::Error>> {
+        use p256::pkcs8::{AlgorithmIdentifierRef, PrivateKeyInfoRef, SecretDocument};
+        use rand::RngCore as _;
+        use rsa::pkcs1::{EncodeRsaPrivateKey as _, RsaPrivateKey as Pkcs1RsaPrivateKey, UintRef};
+        use rsa::pkcs8::EncodePrivateKey as _;
+
+        struct TestRng;
+        impl rsa::rand_core::TryRng for TestRng {
+            type Error = std::convert::Infallible;
+            fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+                Ok(rand::rngs::OsRng.next_u32())
+            }
+            fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+                Ok(rand::rngs::OsRng.next_u64())
+            }
+            fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Self::Error> {
+                rand::rngs::OsRng.fill_bytes(dest);
+                Ok(())
+            }
+        }
+        impl rsa::rand_core::TryCryptoRng for TestRng {}
+
+        // 1. Valid RSA key with 12-bit modulus (n=61*53=3233, e=17, d=2753):
+        //    rsa 0.10 decodes it, but it is far too small for SHA-256 PKCS#1 v1.5 signing.
+        let pkcs1_struct = Pkcs1RsaPrivateKey {
+            modulus: UintRef::new(&[0x0c, 0xa1])?,          // 3233
+            public_exponent: UintRef::new(&[0x11])?,        // 17
+            private_exponent: UintRef::new(&[0x0a, 0xc1])?, // 2753
+            prime1: UintRef::new(&[0x3d])?,                 // 61
+            prime2: UintRef::new(&[0x35])?,                 // 53
+            exponent1: UintRef::new(&[0x35])?,              // 2753 mod 60 = 53
+            exponent2: UintRef::new(&[0x31])?,              // 2753 mod 52 = 49
+            coefficient: UintRef::new(&[0x26])?,            // 53^-1 mod 61 = 38
+            other_prime_infos: None,
+        };
+        let pkcs1_doc = SecretDocument::encode_msg(&pkcs1_struct)?;
+        let pkcs1_pem = pkcs1_doc.to_pem("RSA PRIVATE KEY", p256::pkcs8::LineEnding::LF)?;
+
+        let pkcs8_info = PrivateKeyInfoRef::new(
+            AlgorithmIdentifierRef {
+                oid: rsa::pkcs1::ALGORITHM_OID,
+                parameters: Some(p256::pkcs8::der::AnyRef::from(p256::pkcs8::der::asn1::Null)),
+            },
+            p256::pkcs8::der::asn1::OctetStringRef::new(pkcs1_doc.as_bytes())?,
+        );
+        let pkcs8_doc = SecretDocument::encode_msg(&pkcs8_info)?;
+        let pkcs8_pem = pkcs8_doc.to_pem("PRIVATE KEY", p256::pkcs8::LineEnding::LF)?;
+
+        // 2. 1024-bit RSA key: decodable and signable, but below RFC 8812 §2's 2048-bit minimum.
+        let rsa_1024 = rsa::PrivateKey::new(&mut TestRng, 1024)?;
+        let rsa_1024_pkcs8 = rsa_1024
+            .to_pkcs8_pem(p256::pkcs8::LineEnding::LF)?
+            .to_string();
+        let rsa_1024_pkcs1 = rsa_1024
+            .to_pkcs1_pem(p256::pkcs8::LineEnding::LF)?
+            .to_string();
+
+        for pem in [
+            pkcs8_pem.to_string(),
+            pkcs1_pem.to_string(),
+            rsa_1024_pkcs8,
+            rsa_1024_pkcs1,
+        ] {
+            let record = PasskeyRecord {
+                credential_id: vec![1, 2, 3, 4],
+                private_key_pem: Zeroizing::new(pem),
+                relying_party: "example.com".to_owned(),
+                username: "tiny-rsa".to_owned(),
+                user_handle: vec![1],
+                backup_eligible: true,
+            };
+            assert!(matches!(
+                detect_algorithm(&record),
+                Err(PasskeyError::InvalidPrivateKey(_))
+            ));
+        }
         Ok(())
     }
 }
