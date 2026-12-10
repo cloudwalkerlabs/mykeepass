@@ -12,7 +12,7 @@ use p256::ecdsa::{
     VerifyingKey as P256VerifyingKey,
     signature::{Signer as _, Verifier as _},
 };
-use p256::pkcs8::LineEnding;
+use p256::pkcs8::{LineEnding, PrivateKeyInfoRef, SecretDocument};
 use p384::ecdsa::{
     DerSignature as P384DerSignature, SigningKey as P384SigningKey,
     VerifyingKey as P384VerifyingKey,
@@ -52,6 +52,10 @@ pub const COSE_ALG_RS256: i64 = -257;
 
 /// Default RSA key size in bits when registering a new RS256 passkey.
 const RSA_KEY_BITS: usize = 2048;
+
+/// Minimum accepted RSA modulus size in bytes (1024 bits; SHA-256 PKCS#1 v1.5
+/// requires at least 62 bytes and WebAuthn/FIDO2 keys are >= 1024 bits).
+const MIN_RSA_MODULUS_BYTES: usize = 128;
 
 /// Supported WebAuthn signature algorithms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,48 +173,58 @@ impl PasskeyKeyPair {
     ///
     /// Tolerates single-line or irregularly wrapped PEM payloads (e.g. from password manager
     /// exports that strip newlines) by normalizing into strict RFC 7468 64-char lines before
-    /// parsing.
+    /// decoding into a zeroizing [`SecretDocument`].
     pub(crate) fn from_pkcs8_pem(pem: &str) -> Result<Self, PasskeyError> {
         let normalized = normalize_pem(pem);
         let pem = normalized
             .as_deref()
             .map_or_else(|| pem.trim(), String::as_str);
 
-        // P-256 (ES256): PKCS#8 or SEC1
-        if let Ok(key) = P256SigningKey::from_pkcs8_pem(pem) {
-            return Ok(Self::Es256(key));
-        }
-        if let Ok(secret) = p256::SecretKey::from_sec1_pem(pem) {
-            return Ok(Self::Es256(P256SigningKey::from(secret)));
-        }
+        let (label, doc) = SecretDocument::from_pem(pem).map_err(|_| {
+            PasskeyError::InvalidPrivateKey("private key PEM could not be decoded".into())
+        })?;
+        let der = doc.as_bytes();
 
-        // Ed25519 (EdDSA): PKCS#8
-        if let Ok(key) = Ed25519SigningKey::from_pkcs8_pem(pem) {
-            return Ok(Self::EdDsa(key));
-        }
-
-        // P-384 (ES384): PKCS#8 or SEC1
-        if let Ok(key) = P384SigningKey::from_pkcs8_pem(pem) {
-            return Ok(Self::Es384(key));
-        }
-        if let Ok(secret) = p384::SecretKey::from_sec1_pem(pem) {
-            return Ok(Self::Es384(P384SigningKey::from(secret)));
-        }
-
-        // P-521 (ES512): PKCS#8 or SEC1
-        if let Ok(key) = P521SigningKey::from_pkcs8_pem(pem) {
-            return Ok(Self::Es512(key));
-        }
-        if let Ok(secret) = p521::SecretKey::from_sec1_pem(pem) {
-            return Ok(Self::Es512(P521SigningKey::from(secret)));
-        }
-
-        // RSA (RS256): PKCS#8 or PKCS#1
-        if let Ok(key) = RsaPrivateKey::from_pkcs8_pem(pem) {
-            return Ok(Self::Rs256(Box::new(key)));
-        }
-        if let Ok(key) = RsaPrivateKey::from_pkcs1_pem(pem) {
-            return Ok(Self::Rs256(Box::new(key)));
+        match label {
+            "PRIVATE KEY" => {
+                if let Ok(key) = P256SigningKey::from_pkcs8_der(der) {
+                    return Ok(Self::Es256(key));
+                }
+                if let Ok(key) = Ed25519SigningKey::from_pkcs8_der(der) {
+                    return Ok(Self::EdDsa(key));
+                }
+                if let Ok(key) = P384SigningKey::from_pkcs8_der(der) {
+                    return Ok(Self::Es384(key));
+                }
+                if let Ok(key) = P521SigningKey::from_pkcs8_der(der) {
+                    return Ok(Self::Es512(key));
+                }
+                // Only classify PKCS#8 RSA keys as RS256 when the algorithm OID is
+                // `rsaEncryption` (1.2.840.113549.1.1.1), rejecting `id-RSASSA-PSS`.
+                if let Ok(info) = PrivateKeyInfoRef::try_from(der)
+                    && info.algorithm.oid == rsa::pkcs1::ALGORITHM_OID
+                    && let Ok(key) = RsaPrivateKey::from_pkcs8_der(der)
+                {
+                    return validate_rsa_key(key);
+                }
+            }
+            "EC PRIVATE KEY" => {
+                if let Ok(secret) = p256::SecretKey::from_sec1_der(der) {
+                    return Ok(Self::Es256(P256SigningKey::from(secret)));
+                }
+                if let Ok(secret) = p384::SecretKey::from_sec1_der(der) {
+                    return Ok(Self::Es384(P384SigningKey::from(secret)));
+                }
+                if let Ok(secret) = p521::SecretKey::from_sec1_der(der) {
+                    return Ok(Self::Es512(P521SigningKey::from(secret)));
+                }
+            }
+            "RSA PRIVATE KEY" => {
+                if let Ok(key) = RsaPrivateKey::from_pkcs1_der(der) {
+                    return validate_rsa_key(key);
+                }
+            }
+            _ => {}
         }
 
         Err(PasskeyError::InvalidPrivateKey(
@@ -349,28 +363,38 @@ impl PasskeyKeyPair {
     /// For ECDSA (`ES256`/`ES384`/`ES512`), returns an ASN.1 DER-encoded ECDSA signature.
     /// For `EdDSA`, returns the raw 64-byte Ed25519 signature.
     /// For `RS256`, returns the raw RSASSA-PKCS1-v1_5 signature bytes.
-    pub(crate) fn sign(&self, payload: &[u8]) -> Vec<u8> {
+    pub(crate) fn sign(&self, payload: &[u8]) -> Result<Vec<u8>, PasskeyError> {
         match self {
             Self::Es256(key) => {
-                let sig: P256DerSignature = key.sign(payload);
-                sig.as_bytes().to_vec()
+                let sig: P256DerSignature = key
+                    .try_sign(payload)
+                    .map_err(|e| PasskeyError::Crypto(format!("ES256 sign failed: {e}")))?;
+                Ok(sig.as_bytes().to_vec())
             }
             Self::EdDsa(key) => {
-                let sig = key.sign(payload);
-                sig.to_bytes().to_vec()
+                let sig = key
+                    .try_sign(payload)
+                    .map_err(|e| PasskeyError::Crypto(format!("EdDSA sign failed: {e}")))?;
+                Ok(sig.to_bytes().to_vec())
             }
             Self::Es384(key) => {
-                let sig: P384DerSignature = key.sign(payload);
-                sig.as_bytes().to_vec()
+                let sig: P384DerSignature = key
+                    .try_sign(payload)
+                    .map_err(|e| PasskeyError::Crypto(format!("ES384 sign failed: {e}")))?;
+                Ok(sig.as_bytes().to_vec())
             }
             Self::Es512(key) => {
-                let sig: P521DerSignature = key.sign(payload);
-                sig.as_bytes().to_vec()
+                let sig: P521DerSignature = key
+                    .try_sign(payload)
+                    .map_err(|e| PasskeyError::Crypto(format!("ES512 sign failed: {e}")))?;
+                Ok(sig.as_bytes().to_vec())
             }
             Self::Rs256(key) => {
                 let signing_key = RsaSigningKey::<RsaSha256>::new(key.as_ref().clone());
-                let sig: RsaSignature = signing_key.sign(payload);
-                sig.to_vec()
+                let sig: RsaSignature = signing_key
+                    .try_sign(payload)
+                    .map_err(|e| PasskeyError::Crypto(format!("RS256 sign failed: {e}")))?;
+                Ok(sig.to_vec())
             }
         }
     }
@@ -444,6 +468,16 @@ impl rsa::rand_core::TryRng for RsaOsRng {
 }
 
 impl rsa::rand_core::TryCryptoRng for RsaOsRng {}
+
+fn validate_rsa_key(key: RsaPrivateKey) -> Result<PasskeyKeyPair, PasskeyError> {
+    if key.size() < MIN_RSA_MODULUS_BYTES {
+        return Err(PasskeyError::InvalidPrivateKey(format!(
+            "RSA key modulus is too small ({} bytes; minimum {MIN_RSA_MODULUS_BYTES} bytes)",
+            key.size(),
+        )));
+    }
+    Ok(PasskeyKeyPair::Rs256(Box::new(key)))
+}
 
 fn ec2_cose_key(alg: i64, crv: i64, x: &[u8], y: &[u8]) -> CborValue {
     CborValue::Map(vec![

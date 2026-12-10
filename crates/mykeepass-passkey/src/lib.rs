@@ -446,4 +446,97 @@ mod tests {
         verify_assertion(&record, &assertion)?;
         Ok(())
     }
+
+    #[test]
+    fn rsassa_pss_pkcs8_key_is_rejected() -> Result<(), Box<dyn std::error::Error>> {
+        use p256::pkcs8::{AlgorithmIdentifierRef, ObjectIdentifier, PrivateKeyInfoRef};
+        use rsa::pkcs1::EncodeRsaPrivateKey as _;
+        use rsa::pkcs8::DecodePrivateKey as _;
+
+        let (mut record, _) = create_passkey(&RegistrationRequest {
+            origin: "https://example.com".to_owned(),
+            rp_id: "example.com".to_owned(),
+            rp_name: None,
+            user_id: b"u-pss".to_vec(),
+            user_name: "pss".to_owned(),
+            user_display_name: None,
+            challenge_b64url: "Y2hhbGxlbmdl".to_owned(),
+            pub_key_cred_params: vec![COSE_ALG_RS256],
+            cross_origin: false,
+            user_verified: true,
+        })?;
+
+        // Re-wrap the RSA PKCS#1 key with the id-RSASSA-PSS OID (1.2.840.113549.1.1.10)
+        // and absent parameters, which rsa 0.10's decoder would otherwise accept.
+        let rsa_key = rsa::PrivateKey::from_pkcs8_pem(&record.private_key_pem)?;
+        let pkcs1_der = rsa_key.to_pkcs1_der()?;
+        let pss_oid = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.10");
+        let pss_info = PrivateKeyInfoRef::new(
+            AlgorithmIdentifierRef {
+                oid: pss_oid,
+                parameters: None,
+            },
+            p256::pkcs8::der::asn1::OctetStringRef::new(pkcs1_der.as_bytes())?,
+        );
+        let pss_doc = p256::pkcs8::SecretDocument::encode_msg(&pss_info)?;
+        let pss_pem = pss_doc.to_pem("PRIVATE KEY", p256::pkcs8::LineEnding::LF)?;
+
+        // Confirm rsa 0.10 itself accepts this PSS PKCS#8 PEM, proving our OID guard is necessary.
+        assert!(rsa::PrivateKey::from_pkcs8_pem(&pss_pem).is_ok());
+
+        record.private_key_pem = Zeroizing::new(pss_pem.to_string());
+        assert!(matches!(
+            detect_algorithm(&record),
+            Err(PasskeyError::InvalidPrivateKey(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn undersized_rsa_key_is_rejected_on_import() -> Result<(), Box<dyn std::error::Error>> {
+        use p256::pkcs8::{AlgorithmIdentifierRef, PrivateKeyInfoRef, SecretDocument};
+        use rsa::pkcs1::{RsaPrivateKey as Pkcs1RsaPrivateKey, UintRef};
+
+        // Valid RSA key with 12-bit modulus (n=61*53=3233, e=17, d=2753):
+        // rsa 0.10 decodes it, but it is far too small for SHA-256 PKCS#1 v1.5 signing.
+        let pkcs1_struct = Pkcs1RsaPrivateKey {
+            modulus: UintRef::new(&[0x0c, 0xa1])?,          // 3233
+            public_exponent: UintRef::new(&[0x11])?,        // 17
+            private_exponent: UintRef::new(&[0x0a, 0xc1])?, // 2753
+            prime1: UintRef::new(&[0x3d])?,                 // 61
+            prime2: UintRef::new(&[0x35])?,                 // 53
+            exponent1: UintRef::new(&[0x35])?,              // 2753 mod 60 = 53
+            exponent2: UintRef::new(&[0x31])?,              // 2753 mod 52 = 49
+            coefficient: UintRef::new(&[0x26])?,            // 53^-1 mod 61 = 38
+            other_prime_infos: None,
+        };
+        let pkcs1_doc = SecretDocument::encode_msg(&pkcs1_struct)?;
+        let pkcs1_pem = pkcs1_doc.to_pem("RSA PRIVATE KEY", p256::pkcs8::LineEnding::LF)?;
+
+        let pkcs8_info = PrivateKeyInfoRef::new(
+            AlgorithmIdentifierRef {
+                oid: rsa::pkcs1::ALGORITHM_OID,
+                parameters: Some(p256::pkcs8::der::AnyRef::from(p256::pkcs8::der::asn1::Null)),
+            },
+            p256::pkcs8::der::asn1::OctetStringRef::new(pkcs1_doc.as_bytes())?,
+        );
+        let pkcs8_doc = SecretDocument::encode_msg(&pkcs8_info)?;
+        let pkcs8_pem = pkcs8_doc.to_pem("PRIVATE KEY", p256::pkcs8::LineEnding::LF)?;
+
+        for pem in [pkcs8_pem.to_string(), pkcs1_pem.to_string()] {
+            let record = PasskeyRecord {
+                credential_id: vec![1, 2, 3, 4],
+                private_key_pem: Zeroizing::new(pem),
+                relying_party: "example.com".to_owned(),
+                username: "tiny-rsa".to_owned(),
+                user_handle: vec![1],
+                backup_eligible: true,
+            };
+            assert!(matches!(
+                detect_algorithm(&record),
+                Err(PasskeyError::InvalidPrivateKey(_))
+            ));
+        }
+        Ok(())
+    }
 }

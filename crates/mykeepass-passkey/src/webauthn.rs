@@ -353,7 +353,7 @@ pub fn sign_assertion_with_client_data(
     signed_payload.extend_from_slice(&auth_data);
     signed_payload.extend_from_slice(&client_data_hash);
 
-    let signature = keypair.sign(&signed_payload);
+    let signature = keypair.sign(&signed_payload)?;
 
     Ok(AssertionResponse {
         credential_id_b64url: record.credential_id_b64url(),
