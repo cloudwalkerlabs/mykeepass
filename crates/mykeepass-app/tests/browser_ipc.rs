@@ -250,26 +250,16 @@ async fn live_browser_ipc_handles_locked_unlocked_and_relocked_vault_transitions
         tokio::time::timeout(Duration::from_secs(10), rx.recv()).await?,
         Some(AppEvent::VaultOpened { result: Ok(_), .. })
     ));
-    let stale = send_encrypted(
+    // The connection keeps its transport keys, but must revalidate its vault association.
+    let needs_association = send_encrypted(
         &mut stream,
         &client,
-        "test-associate",
-        &json!({"action": "test-associate", "id": assoc_id, "key": id_key}),
+        "get-database-groups",
+        &json!({"action": "get-database-groups"}),
     )
     .await?;
-    assert_eq!(stale["errorCode"], "1");
+    assert_eq!(needs_association["errorCode"], "8");
 
-    let hs = ipc_round_trip(
-        &mut stream,
-        &json!({
-            "action": "change-public-keys",
-            "publicKey": client.public_key_b64(),
-            "nonce": STANDARD.encode(BrowserClientCrypto::random_nonce()),
-            "clientID": "firefox-test-client"
-        }),
-    )
-    .await?;
-    client.set_server_public_key(hs["publicKey"].as_str().ok_or("missing publicKey")?)?;
     let fresh = send_encrypted(
         &mut stream,
         &client,

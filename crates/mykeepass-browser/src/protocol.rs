@@ -552,19 +552,19 @@ impl BrowserProtocolHandler {
             | "passkeys-get" => {
                 let pinned_vault = {
                     let mut guard = session.lock().await;
+                    if guard
+                        .vault
+                        .as_ref()
+                        .is_some_and(|vault| !vault.is_current())
+                    {
+                        guard.vault = None;
+                        guard.associated = false;
+                    }
                     if guard.vault.is_none() {
                         guard.vault = self.vault.pin_session();
                     }
                     guard.vault.clone()
                 };
-                if let Some(vault) = &pinned_vault
-                    && !vault.is_current()
-                {
-                    return (
-                        error_response(action, ERR_DATABASE_NOT_OPENED, "Vault session ended"),
-                        None,
-                    );
-                }
                 let scoped_vault = pinned_vault
                     .clone()
                     .unwrap_or_else(|| Arc::clone(&self.vault));
@@ -656,6 +656,9 @@ impl BrowserProtocolHandler {
 
         let (plaintext, resp_nonce, was_associated, client_id, server_pk_snapshot) = {
             let mut guard = session.lock().await;
+            if !self.vault.is_current() {
+                return error_response(action, ERR_DATABASE_NOT_OPENED, "Database is locked");
+            }
             let Ok((plaintext, req_nonce)) = guard.decrypt_message(ciphertext_b64, nonce_b64)
             else {
                 return error_response(
@@ -776,6 +779,9 @@ impl BrowserProtocolHandler {
                         ERR_CANNOT_DECRYPT_MESSAGE,
                         "Session key changed before response",
                     );
+                }
+                if action != "lock-database" && !self.vault.is_current() {
+                    return error_response(action, ERR_DATABASE_NOT_OPENED, "Vault session ended");
                 }
                 if marks_associated {
                     guard.associated = true;
