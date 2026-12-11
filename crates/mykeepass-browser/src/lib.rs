@@ -414,7 +414,7 @@ mod tests {
                     .ok_or_else(|| BrowserError::Protocol("missing authenticator data".into()))?,
             )
             .map_err(|error| BrowserError::Protocol(error.to_string()))?;
-        assert_eq!(auth_data.get(32).map(|flags| flags & 0x05), Some(0x01));
+        assert_eq!(auth_data.get(32).map(|flags| flags & 0x05), Some(0x05));
 
         // Verify the WebAuthn signature cryptographically against the stored entry!
         let stored_passkeys = worker
@@ -1324,30 +1324,6 @@ mod tests {
         Ok(())
     }
 
-    struct TestBiometricGate {
-        available: bool,
-        approve: bool,
-    }
-
-    impl mykeepass_core::BiometricGate for TestBiometricGate {
-        fn is_available(&self) -> bool {
-            self.available
-        }
-
-        fn verify(&self, _reason: &str) -> Result<(), mykeepass_core::PlatformError> {
-            if !self.available {
-                return Err(mykeepass_core::PlatformError::Unavailable(
-                    "unavailable".into(),
-                ));
-            }
-            if self.approve {
-                Ok(())
-            } else {
-                Err(mykeepass_core::PlatformError::Cancelled)
-            }
-        }
-    }
-
     #[test]
     fn display_site_for_url_strips_paths_queries_and_preserves_custom_ports() {
         assert_eq!(
@@ -1400,13 +1376,8 @@ mod tests {
         let worker = make_unlocked_worker(&dir);
         let vault_port: Arc<dyn BrowserVaultPort> =
             Arc::new(VaultWorkerBrowserPort::new(Arc::clone(&worker)));
-        let verified_gate: Arc<dyn mykeepass_core::BiometricGate> = Arc::new(TestBiometricGate {
-            available: true,
-            approve: true,
-        });
         let handler =
-            BrowserProtocolHandler::new(Arc::clone(&vault_port), Arc::new(AutoApproveGate))
-                .with_biometric_gate(verified_gate);
+            BrowserProtocolHandler::new(Arc::clone(&vault_port), Arc::new(AutoApproveGate));
 
         let mut session = BrowserSession::new();
         let mut client = BrowserClientCrypto::new();
@@ -1432,37 +1403,8 @@ mod tests {
         .await?;
         let assoc_id = assoc_resp["id"].as_str().unwrap_or_default().to_owned();
 
-        // 0. Without a biometric gate, userVerification="required" must be rejected with 23
-        //    instead of falsely asserting UV.
-        let no_uv_handler =
-            BrowserProtocolHandler::new(Arc::clone(&vault_port), Arc::new(AutoApproveGate));
-        let no_uv_reg = send_encrypted(
-            &no_uv_handler,
-            &mut session,
-            &client,
-            "passkeys-register",
-            &json!({
-                "action": "passkeys-register",
-                "keys": [{"id": assoc_id, "key": id_key}],
-                "origin": "https://webauthn.io",
-                "publicKey": {
-                    "rp": {"id": "webauthn.io", "name": "WebAuthn.io"},
-                    "user": {
-                        "id": URL_SAFE_NO_PAD.encode(b"user-handle-no-uv"),
-                        "name": "alice@webauthn.io"
-                    },
-                    "challenge": URL_SAFE_NO_PAD.encode(b"challenge-no-uv"),
-                    "pubKeyCredParams": [{"type": "public-key", "alg": COSE_ALG_ES256}],
-                    "authenticatorSelection": { "userVerification": "required" }
-                }
-            }),
-        )
-        .await?;
-        assert_eq!(no_uv_reg["success"], "true");
-        assert_eq!(no_uv_reg["response"]["errorCode"], json!(23));
-
-        // 1. With a verified biometric gate, passkeys-register with userVerification="required",
-        //    rp.id=null (fallback to origin host), and extensions.credProps=true succeeds and sets UP+UV.
+        // Required UV succeeds with an unlocked vault, including an RP ID inferred
+        // from the origin and the credProps extension.
         let reg = send_encrypted(
             &handler,
             &mut session,
@@ -1600,7 +1542,7 @@ mod tests {
             .map_err(|e| BrowserError::Protocol(e.to_string()))?;
         assert_eq!(get_auth_data.get(32).map(|f| f & 0x05), Some(0x05));
 
-        // 3b. passkeys-get with userVerification="discouraged" skips biometrics and sets UP only (0x01).
+        // 3b. passkeys-get with userVerification="discouraged" sets UP only (0x01).
         let discouraged = send_encrypted(
             &handler,
             &mut session,

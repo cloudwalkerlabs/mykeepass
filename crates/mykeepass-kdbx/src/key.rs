@@ -329,6 +329,7 @@ pub struct CompositeKey<'a> {
     password: Option<SecretString>,
     key_file: Option<KeyFile>,
     challenge_response: Option<&'a dyn ChallengeResponseKey>,
+    material: Option<CompositeKeyMaterial>,
 }
 
 impl std::fmt::Debug for CompositeKey<'_> {
@@ -337,6 +338,7 @@ impl std::fmt::Debug for CompositeKey<'_> {
             .field("has_password", &self.password.is_some())
             .field("has_key_file", &self.key_file.is_some())
             .field("has_challenge_response", &self.challenge_response.is_some())
+            .field("has_material", &self.material.is_some())
             .finish()
     }
 }
@@ -353,14 +355,23 @@ impl<'a> CompositeKey<'a> {
     pub fn from_password(password: impl Into<SecretString>) -> Self {
         Self {
             password: Some(password.into()),
-            key_file: None,
-            challenge_response: None,
+            ..Self::default()
+        }
+    }
+
+    /// Restores a composite key derived from password and/or keyfile components.
+    #[must_use]
+    pub fn from_material(material: CompositeKeyMaterial) -> Self {
+        Self {
+            material: Some(material),
+            ..Self::default()
         }
     }
 
     /// Attaches a master password component.
     #[must_use]
     pub fn with_password(mut self, password: impl Into<SecretString>) -> Self {
+        self.material = None;
         self.password = Some(password.into());
         self
     }
@@ -368,6 +379,7 @@ impl<'a> CompositeKey<'a> {
     /// Attaches a parsed [`KeyFile`] component.
     #[must_use]
     pub fn with_key_file(mut self, key_file: KeyFile) -> Self {
+        self.material = None;
         self.key_file = Some(key_file);
         self
     }
@@ -375,6 +387,7 @@ impl<'a> CompositeKey<'a> {
     /// Attaches a hardware HMAC-SHA1 challenge-response provider.
     #[must_use]
     pub fn with_challenge_response(mut self, provider: &'a dyn ChallengeResponseKey) -> Self {
+        self.material = None;
         self.challenge_response = Some(provider);
         self
     }
@@ -388,6 +401,9 @@ impl<'a> CompositeKey<'a> {
     /// Returns [`KdbxError::InvalidCredentials`] if no credential component is provided,
     /// or [`KdbxError::ChallengeResponse`] if the hardware token fails.
     pub fn derive(&self, kdf_seed: &[u8]) -> Result<CompositeKeyMaterial, KdbxError> {
+        if let Some(material) = &self.material {
+            return Ok(material.clone());
+        }
         if self.password.is_none() && self.key_file.is_none() && self.challenge_response.is_none() {
             return Err(KdbxError::InvalidCredentials);
         }

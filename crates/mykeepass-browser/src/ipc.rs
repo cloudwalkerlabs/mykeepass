@@ -14,7 +14,9 @@ use tracing::{debug, warn};
 
 use crate::BrowserError;
 use crate::crypto::BrowserSession;
-use crate::protocol::{BrowserProtocolHandler, BrowserVaultPort};
+use crate::protocol::{
+    BrowserProtocolHandler, BrowserVaultPort, ERR_DATABASE_NOT_OPENED, error_response,
+};
 
 /// Maximum native messaging / IPC frame size (4 MiB).
 pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
@@ -129,6 +131,7 @@ pub async fn write_ipc_frame<W: AsyncWriteExt + Unpin>(
 pub struct BrowserIpcServer {
     socket_path: PathBuf,
     shutdown_tx: watch::Sender<bool>,
+    vault_status: watch::Sender<bool>,
     task: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -179,6 +182,8 @@ impl BrowserIpcServer {
 
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
+        let (vault_status, status_rx) = watch::channel(false);
+
         let task = tokio::spawn(async move {
             #[cfg(unix)]
             let _endpoint_lock = endpoint_lock;
@@ -197,11 +202,12 @@ impl BrowserIpcServer {
                             Ok(stream) if connections.len() < MAX_CONNECTIONS => {
                                 let h = Arc::clone(&handler);
                                 let mut revoked = shutdown_rx.clone();
+                                let status_rx = status_rx.clone();
                                 connections.spawn(async move {
                                     tokio::select! {
                                         biased;
                                         _ = revoked.wait_for(|revoked| *revoked) => {}
-                                        () = handle_connection(stream, h) => {}
+                                        () = handle_connection(stream, h, status_rx) => {}
                                     }
                                 });
                             }
@@ -221,6 +227,7 @@ impl BrowserIpcServer {
         Ok(Self {
             socket_path,
             shutdown_tx,
+            vault_status,
             task: Some(task),
         })
     }
@@ -229,6 +236,11 @@ impl BrowserIpcServer {
     #[must_use]
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
+    }
+
+    /// Notifies connected extensions when the active database locks or opens.
+    pub fn notify_vault_status(&self, unlocked: bool) {
+        self.vault_status.send_replace(unlocked);
     }
 
     /// Gracefully shuts down the listener and removes the socket file on Unix.
@@ -314,6 +326,7 @@ impl Drop for BrowserIpcServer {
 }
 
 struct QueuedReply {
+    action: &'static str,
     payload: String,
     vault_guard: Option<Arc<dyn BrowserVaultPort>>,
 }
@@ -347,6 +360,7 @@ fn action_ordering_bucket(raw_json: &str) -> &'static str {
 async fn handle_connection(
     stream: interprocess::local_socket::tokio::Stream,
     handler: Arc<BrowserProtocolHandler>,
+    mut vault_status: watch::Receiver<bool>,
 ) {
     let stream = Arc::new(stream);
     let session = Arc::new(tokio::sync::Mutex::new(BrowserSession::new()));
@@ -402,20 +416,31 @@ async fn handle_connection(
     let writer_stream = Arc::clone(&stream);
     let writer_fut = async move {
         let mut writer = writer_stream.as_ref();
-        while let Some(item) = resp_rx.recv().await {
-            let Some(reply) = item else {
-                break;
+        vault_status.borrow_and_update();
+        loop {
+            let payload = tokio::select! {
+                reply = resp_rx.recv() => {
+                    let Some(Some(reply)) = reply else { break };
+                    if reply.vault_guard.as_ref().is_some_and(|vault| !vault.is_current()) {
+                        error_response(reply.action, ERR_DATABASE_NOT_OPENED, "Vault session ended")
+                            .to_string()
+                    } else {
+                        reply.payload
+                    }
+                }
+                result = vault_status.changed() => {
+                    if result.is_err() {
+                        break;
+                    }
+                    if *vault_status.borrow_and_update() {
+                        r#"{"action":"database-unlocked"}"#.to_owned()
+                    } else {
+                        r#"{"action":"database-locked"}"#.to_owned()
+                    }
+                }
             };
-            if reply
-                .vault_guard
-                .as_ref()
-                .is_some_and(|vault| !vault.is_current())
-            {
-                break;
-            }
             if !matches!(
-                tokio::time::timeout(FRAME_DEADLINE, write_ipc_frame(&mut writer, &reply.payload))
-                    .await,
+                tokio::time::timeout(FRAME_DEADLINE, write_ipc_frame(&mut writer, &payload)).await,
                 Ok(Ok(()))
             ) {
                 debug!("browser IPC write closed or timed out");
@@ -450,20 +475,12 @@ async fn handle_connection(
                         }
                         let (response, vault_guard) =
                             h.handle_frame_shared_with_vault(&s, &raw_json).await;
-                        if vault_guard
-                            .as_ref()
-                            .is_some_and(|vault| !vault.is_current())
-                        {
-                            let _ = tx.send(None).await;
-                            let _ = done_tx.send(());
-                            return;
-                        }
                         let Ok(payload) = serde_json::to_string(&response) else {
                             let _ = tx.send(None).await;
                             let _ = done_tx.send(());
                             return;
                         };
-                        let _ = tx.send(Some(QueuedReply { payload, vault_guard })).await;
+                        let _ = tx.send(Some(QueuedReply { action: bucket, payload, vault_guard })).await;
                         let _ = done_tx.send(());
                     });
                 }

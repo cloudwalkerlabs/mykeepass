@@ -13,6 +13,11 @@ pub mod config {
 pub mod dialogs;
 pub mod files;
 pub mod keychain;
+#[cfg(target_os = "linux")]
+pub mod session_lock;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[path = "session_lock_native.rs"]
+pub mod session_lock;
 pub mod tray;
 
 pub use crate::biometrics::{

@@ -295,11 +295,30 @@ impl BrowserBridge {
 
         let (gate, rx) = ChannelApprovalGate::channel(16);
         let vault_port = Arc::new(ControllerBrowserVaultPort::new(Arc::clone(controller)));
-        let mut handler = BrowserProtocolHandler::new(vault_port, Arc::new(gate));
-        if let Some(biometrics) = controller.biometric_gate() {
-            handler = handler.with_biometric_gate(biometrics);
-        }
-        let handler = Arc::new(handler);
+        let unlock_ui = ui.as_weak();
+        let unlock_controller = Arc::downgrade(controller);
+        let handler = Arc::new(
+            BrowserProtocolHandler::new(vault_port, Arc::new(gate)).with_unlock_request(Arc::new(
+                move || {
+                    let unlock_controller = unlock_controller.clone();
+                    let _ = unlock_ui.upgrade_in_event_loop(move |ui| {
+                        if ui.get_screen().as_str() == "workspace" {
+                            return;
+                        }
+                        if let Some(controller) = unlock_controller.upgrade()
+                            && !ui.get_busy()
+                            && !ui.get_lock_cleanup_failed()
+                            && !ui.get_selected_vault_id().is_empty()
+                            && matches!(ui.get_screen().as_str(), "startup" | "unlock")
+                        {
+                            ui.set_screen("unlock".into());
+                            crate::try_session_unlock(&ui, &controller);
+                        }
+                        crate::show_and_focus_window(&ui);
+                    });
+                },
+            )),
+        );
 
         let socket_path = self.socket_path.clone();
         let weak_bridge = Rc::downgrade(self);
@@ -363,6 +382,13 @@ impl BrowserBridge {
         });
         *self.server.borrow_mut() = Some(server);
         *self.bridge_task.borrow_mut() = Some(task);
+    }
+
+    /// Sends the active vault status to connected browser extensions.
+    pub fn notify_vault_status(&self, unlocked: bool) {
+        if let Some(server) = self.server.borrow().as_ref() {
+            server.notify_vault_status(unlocked);
+        }
     }
 
     /// Denies all active and queued browser approval requests (e.g. when the vault locks).

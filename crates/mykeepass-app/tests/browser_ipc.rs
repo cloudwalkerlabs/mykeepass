@@ -2,6 +2,7 @@
 //! `ControllerBrowserVaultPort` across locked -> unlocked -> locked transitions.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -85,10 +86,15 @@ async fn live_browser_ipc_handles_locked_unlocked_and_relocked_vault_transitions
     let controller = Arc::new(controller);
 
     let vault_port = Arc::new(ControllerBrowserVaultPort::new(Arc::clone(&controller)));
-    let handler = Arc::new(BrowserProtocolHandler::new(
-        vault_port,
-        Arc::new(AutoApproveGate),
-    ));
+    let unlock_requests = Arc::new(AtomicUsize::new(0));
+    let callback_requests = Arc::clone(&unlock_requests);
+    let handler = Arc::new(
+        BrowserProtocolHandler::new(vault_port, Arc::new(AutoApproveGate)).with_unlock_request(
+            Arc::new(move || {
+                callback_requests.fetch_add(1, Ordering::Relaxed);
+            }),
+        ),
+    );
     let server = BrowserIpcServer::bind(socket_path.clone(), handler)?;
 
     // Connect as a Firefox keepassxc-browser client via local socket.
@@ -239,6 +245,19 @@ async fn live_browser_ipc_handles_locked_unlocked_and_relocked_vault_transitions
     .await?;
     assert_eq!(relocked_resp["errorCode"], "1");
 
+    assert_eq!(unlock_requests.load(Ordering::Relaxed), 0);
+    let nonce = BrowserClientCrypto::random_nonce();
+    let unlock_request = json!({
+        "action": "get-databasehash",
+        "message": client.encrypt(r#"{"action":"get-databasehash"}"#, &nonce)?,
+        "nonce": STANDARD.encode(nonce),
+        "clientID": "firefox-test-client",
+        "triggerUnlock": "true",
+    });
+    let unlock_response = ipc_round_trip(&mut stream, &unlock_request).await?;
+    assert_eq!(unlock_response["errorCode"], "1");
+    assert_eq!(unlock_requests.load(Ordering::Relaxed), 1);
+
     controller.submit(AppCommand::UnlockRegisteredVault {
         vault_id,
         password: SecretString::from("browser-pw"),
@@ -250,26 +269,24 @@ async fn live_browser_ipc_handles_locked_unlocked_and_relocked_vault_transitions
         tokio::time::timeout(Duration::from_secs(10), rx.recv()).await?,
         Some(AppEvent::VaultOpened { result: Ok(_), .. })
     ));
-    let stale = send_encrypted(
+    // The connection keeps its transport keys, but must revalidate its vault association.
+    server.notify_vault_status(true);
+    let notification = tokio::time::timeout(Duration::from_secs(5), read_ipc_frame(&mut &stream))
+        .await??
+        .ok_or("missing vault status notification")?;
+    assert_eq!(
+        serde_json::from_str::<Value>(&notification)?["action"],
+        "database-unlocked"
+    );
+    let needs_association = send_encrypted(
         &mut stream,
         &client,
-        "test-associate",
-        &json!({"action": "test-associate", "id": assoc_id, "key": id_key}),
+        "get-database-groups",
+        &json!({"action": "get-database-groups"}),
     )
     .await?;
-    assert_eq!(stale["errorCode"], "1");
+    assert_eq!(needs_association["errorCode"], "8");
 
-    let hs = ipc_round_trip(
-        &mut stream,
-        &json!({
-            "action": "change-public-keys",
-            "publicKey": client.public_key_b64(),
-            "nonce": STANDARD.encode(BrowserClientCrypto::random_nonce()),
-            "clientID": "firefox-test-client"
-        }),
-    )
-    .await?;
-    client.set_server_public_key(hs["publicKey"].as_str().ok_or("missing publicKey")?)?;
     let fresh = send_encrypted(
         &mut stream,
         &client,

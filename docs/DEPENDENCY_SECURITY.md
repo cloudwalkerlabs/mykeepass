@@ -50,6 +50,8 @@ which is unavoidable on desktop platforms. To minimize native/FFI risk:
   avoid `aws-lc-rs` CMake/NASM build requirements on Windows).
 - **Portable Core crates have zero C FFI** so mobile cross-compilation and
   auditing stay clean.
+- **Session notifications** use `rightkit-power` in the macOS/Windows desktop
+  adapter and `zbus` with logind on Linux. Neither enters the portable core.
 - **No desktop USB dependency is shipped.** YubiKey support is deferred
   ([ADR 0005](adr/0005-defer-desktop-hardware-token-support.md)); the portable
   challenge-response interfaces remain dependency-free.
