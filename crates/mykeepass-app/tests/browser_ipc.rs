@@ -270,6 +270,14 @@ async fn live_browser_ipc_handles_locked_unlocked_and_relocked_vault_transitions
         Some(AppEvent::VaultOpened { result: Ok(_), .. })
     ));
     // The connection keeps its transport keys, but must revalidate its vault association.
+    server.notify_vault_status(true);
+    let notification = tokio::time::timeout(Duration::from_secs(5), read_ipc_frame(&mut &stream))
+        .await??
+        .ok_or("missing vault status notification")?;
+    assert_eq!(
+        serde_json::from_str::<Value>(&notification)?["action"],
+        "database-unlocked"
+    );
     let needs_association = send_encrypted(
         &mut stream,
         &client,

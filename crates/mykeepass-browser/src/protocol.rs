@@ -1462,7 +1462,7 @@ impl BrowserProtocolHandler {
     }
 }
 
-fn error_response(action: &str, code: u32, message: &str) -> Value {
+pub(crate) fn error_response(action: &str, code: u32, message: &str) -> Value {
     json!({
         "action": action,
         "error": message,

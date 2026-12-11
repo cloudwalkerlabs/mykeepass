@@ -1973,6 +1973,9 @@ pub fn handle_event(
                     *dialogs.active_storage.borrow_mut() = Some(summary.storage.clone());
                     dialogs.bind_detail_secrets(epoch, &summary.workspace);
                     apply_opened_vault(ui, &summary);
+                    if let Some(bridge) = dialogs.browser_bridge.borrow().as_ref() {
+                        bridge.notify_vault_status(true);
+                    }
                 }
                 Err(error) => ui.set_error(error.into()),
             }
@@ -1989,6 +1992,9 @@ pub fn handle_event(
                 return;
             }
             *dialogs.active_storage.borrow_mut() = None;
+            if let Some(bridge) = dialogs.browser_bridge.borrow().as_ref() {
+                bridge.notify_vault_status(false);
+            }
             dialogs.deny_browser_approvals();
             dialogs.hide_all();
             clear_workspace_secrets(ui);

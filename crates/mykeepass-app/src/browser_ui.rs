@@ -372,6 +372,13 @@ impl BrowserBridge {
         *self.bridge_task.borrow_mut() = Some(task);
     }
 
+    /// Sends the active vault status to connected browser extensions.
+    pub fn notify_vault_status(&self, unlocked: bool) {
+        if let Some(server) = self.server.borrow().as_ref() {
+            server.notify_vault_status(unlocked);
+        }
+    }
+
     /// Denies all active and queued browser approval requests (e.g. when the vault locks).
     pub fn deny_pending_approvals(&self) {
         self.approval_queue.borrow_mut().deny_all();
