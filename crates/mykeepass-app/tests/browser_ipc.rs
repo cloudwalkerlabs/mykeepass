@@ -2,6 +2,7 @@
 //! `ControllerBrowserVaultPort` across locked -> unlocked -> locked transitions.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -85,10 +86,15 @@ async fn live_browser_ipc_handles_locked_unlocked_and_relocked_vault_transitions
     let controller = Arc::new(controller);
 
     let vault_port = Arc::new(ControllerBrowserVaultPort::new(Arc::clone(&controller)));
-    let handler = Arc::new(BrowserProtocolHandler::new(
-        vault_port,
-        Arc::new(AutoApproveGate),
-    ));
+    let unlock_requests = Arc::new(AtomicUsize::new(0));
+    let callback_requests = Arc::clone(&unlock_requests);
+    let handler = Arc::new(
+        BrowserProtocolHandler::new(vault_port, Arc::new(AutoApproveGate)).with_unlock_request(
+            Arc::new(move || {
+                callback_requests.fetch_add(1, Ordering::Relaxed);
+            }),
+        ),
+    );
     let server = BrowserIpcServer::bind(socket_path.clone(), handler)?;
 
     // Connect as a Firefox keepassxc-browser client via local socket.
@@ -238,6 +244,19 @@ async fn live_browser_ipc_handles_locked_unlocked_and_relocked_vault_transitions
     )
     .await?;
     assert_eq!(relocked_resp["errorCode"], "1");
+
+    assert_eq!(unlock_requests.load(Ordering::Relaxed), 0);
+    let nonce = BrowserClientCrypto::random_nonce();
+    let unlock_request = json!({
+        "action": "get-databasehash",
+        "message": client.encrypt(r#"{"action":"get-databasehash"}"#, &nonce)?,
+        "nonce": STANDARD.encode(nonce),
+        "clientID": "firefox-test-client",
+        "triggerUnlock": "true",
+    });
+    let unlock_response = ipc_round_trip(&mut stream, &unlock_request).await?;
+    assert_eq!(unlock_response["errorCode"], "1");
+    assert_eq!(unlock_requests.load(Ordering::Relaxed), 1);
 
     controller.submit(AppCommand::UnlockRegisteredVault {
         vault_id,

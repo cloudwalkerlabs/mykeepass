@@ -461,13 +461,25 @@ impl BrowserVaultPort for VaultWorkerBrowserPort {
 pub struct BrowserProtocolHandler {
     vault: Arc<dyn BrowserVaultPort>,
     approval: Arc<dyn ApprovalGate>,
+    request_unlock: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl BrowserProtocolHandler {
     /// Creates a new protocol handler wired to `vault` and `approval`.
     #[must_use]
     pub fn new(vault: Arc<dyn BrowserVaultPort>, approval: Arc<dyn ApprovalGate>) -> Self {
-        Self { vault, approval }
+        Self {
+            vault,
+            approval,
+            request_unlock: None,
+        }
+    }
+
+    /// Sets the host callback that presents the unlock flow for a browser request.
+    #[must_use]
+    pub fn with_unlock_request(mut self, request: Arc<dyn Fn() + Send + Sync>) -> Self {
+        self.request_unlock = Some(request);
+        self
     }
 
     /// Processes a single incoming JSON frame from `keepassxc-browser` and returns the JSON response.
@@ -554,7 +566,11 @@ impl BrowserProtocolHandler {
                 let scoped_vault = pinned_vault
                     .clone()
                     .unwrap_or_else(|| Arc::clone(&self.vault));
-                let scoped = Self::new(scoped_vault, Arc::clone(&self.approval));
+                let scoped = Self {
+                    vault: scoped_vault,
+                    approval: Arc::clone(&self.approval),
+                    request_unlock: self.request_unlock.clone(),
+                };
                 let response = scoped
                     .handle_encrypted_action_shared(session, action, &envelope)
                     .await;
@@ -628,7 +644,12 @@ impl BrowserProtocolHandler {
         action: &str,
         envelope: &Value,
     ) -> Value {
-        if !self.vault.is_unlocked().await {
+        let unlocked = self.vault.is_unlocked().await;
+        let trigger_unlock = action == "get-databasehash"
+            && self.request_unlock.is_some()
+            && (envelope.get("triggerUnlock").and_then(Value::as_bool) == Some(true)
+                || envelope.get("triggerUnlock").and_then(Value::as_str) == Some("true"));
+        if !unlocked && !trigger_unlock {
             return error_response(action, ERR_DATABASE_NOT_OPENED, "Database is locked");
         }
 
@@ -641,7 +662,7 @@ impl BrowserProtocolHandler {
 
         let (plaintext, resp_nonce, was_associated, client_id, server_pk_snapshot) = {
             let mut guard = session.lock().await;
-            if !self.vault.is_current() {
+            if unlocked && !self.vault.is_current() {
                 return error_response(action, ERR_DATABASE_NOT_OPENED, "Database is locked");
             }
             let Ok((plaintext, req_nonce)) = guard.decrypt_message(ciphertext_b64, nonce_b64)
@@ -683,6 +704,12 @@ impl BrowserProtocolHandler {
                 ERR_INCORRECT_ACTION,
                 "Encrypted action does not match the request",
             );
+        }
+        if !unlocked {
+            if let Some(request_unlock) = &self.request_unlock {
+                request_unlock();
+            }
+            return error_response(action, ERR_DATABASE_NOT_OPENED, "Database is locked");
         }
         if !was_associated
             && !matches!(

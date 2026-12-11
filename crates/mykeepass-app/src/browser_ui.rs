@@ -295,7 +295,18 @@ impl BrowserBridge {
 
         let (gate, rx) = ChannelApprovalGate::channel(16);
         let vault_port = Arc::new(ControllerBrowserVaultPort::new(Arc::clone(controller)));
-        let handler = Arc::new(BrowserProtocolHandler::new(vault_port, Arc::new(gate)));
+        let unlock_ui = ui.as_weak();
+        let handler = Arc::new(
+            BrowserProtocolHandler::new(vault_port, Arc::new(gate)).with_unlock_request(Arc::new(
+                move || {
+                    let _ = unlock_ui.upgrade_in_event_loop(|ui| {
+                        if ui.get_screen().as_str() != "workspace" {
+                            crate::show_and_focus_window(&ui);
+                        }
+                    });
+                },
+            )),
+        );
 
         let socket_path = self.socket_path.clone();
         let weak_bridge = Rc::downgrade(self);
