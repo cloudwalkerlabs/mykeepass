@@ -3904,6 +3904,7 @@ dependencies = [
  "mykeepass-kdbx",
  "mykeepass-sync",
  "mykeepass-sync-webdav",
+ "rand 0.8.8",
  "secrecy",
  "serde_json",
  "sha2 0.10.9",
@@ -4050,6 +4051,7 @@ dependencies = [
  "objc2-app-kit 0.3.2",
  "rand 0.8.8",
  "rfd",
+ "rightkit-power",
  "secrecy",
  "serde",
  "serde_json",
@@ -5820,6 +5822,32 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47b34b781b31e5d73e9fbc8689c70551fd1ade9a19e3e28cfec8580a79290cc4"
 dependencies = [
  "bytemuck",
+]
+
+[[package]]
+name = "rightkit-child-process"
+version = "0.5.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8c4a7765bb745c8805c9a7912e8e79af04f9c6822119cd0886b1510504b288fd"
+dependencies = [
+ "libc",
+ "windows 0.62.2",
+ "zeroize",
+]
+
+[[package]]
+name = "rightkit-power"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "94e62cde2e75b36cf012a9a8d95e451da7ac352bb3dfe0df4813a1fbeb5a1143"
+dependencies = [
+ "block2 0.6.2",
+ "log",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
+ "rightkit-child-process",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

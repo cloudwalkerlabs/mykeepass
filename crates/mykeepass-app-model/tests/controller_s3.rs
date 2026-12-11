@@ -797,3 +797,90 @@ async fn background_auto_sync_handles_local_edits_and_external_file_changes()
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn session_key_reopens_a_password_and_keyfile_vault_until_explicit_or_os_lock()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let paths = AppPaths::from_data_dir(dir.path().join("data"));
+    let keys = Arc::new(MemorySecretStore::default());
+    let mut config = ControllerConfig::new(paths, keys.clone());
+    config.use_fast_test_kdf = true;
+    config.auto_sync.enabled = false;
+    let (controller, mut events) = AppController::with_channel(config)?;
+    controller.set_os_session_unlocked(true);
+
+    let keyfile = dir.path().join("test.keyx");
+    let (_, xml) = mykeepass_kdbx::KeyFile::generate_v2();
+    std::fs::write(&keyfile, xml)?;
+    controller.submit(AppCommand::CreateManagedVault {
+        name: "Session test".into(),
+        destination: StorageDestination::LocalFile(dir.path().join("test.kdbx")),
+        password: SecretString::from("test-password"),
+        keyfile: Some(keyfile.clone()),
+        webdav_secret: SecretString::default(),
+    });
+    let AppEvent::VaultOpened {
+        result: Ok(vault), ..
+    } = recv_timeout(&mut events).await?
+    else {
+        return Err("expected successful vault creation".into());
+    };
+    let vault_id = vault.vault_id;
+    let keyring_entry = format!("session-master-key:{vault_id}");
+    assert!(controller.has_session_key(&vault_id));
+    assert!(keys.get_secret(&keyring_entry)?.is_some());
+
+    controller.submit(AppCommand::IdleLockVault);
+    assert!(matches!(
+        recv_timeout(&mut events).await?,
+        AppEvent::VaultLocked { result: Ok(_), .. }
+    ));
+    assert!(controller.has_session_key(&vault_id));
+
+    controller.submit(AppCommand::UnlockWithSessionKey {
+        vault_id: vault_id.clone(),
+    });
+    assert!(matches!(
+        recv_timeout(&mut events).await?,
+        AppEvent::VaultOpened { result: Ok(_), .. }
+    ));
+
+    controller.submit(AppCommand::LockVault);
+    assert!(!controller.has_session_key(&vault_id));
+    assert!(matches!(
+        recv_timeout(&mut events).await?,
+        AppEvent::VaultLocked { result: Ok(_), .. }
+    ));
+    assert!(keys.get_secret(&keyring_entry)?.is_none());
+
+    controller.submit(AppCommand::UnlockWithSessionKey {
+        vault_id: vault_id.clone(),
+    });
+    assert!(matches!(
+        recv_timeout(&mut events).await?,
+        AppEvent::VaultOpened { result: Err(_), .. }
+    ));
+    controller.submit(AppCommand::UnlockRegisteredVault {
+        vault_id: vault_id.clone(),
+        password: SecretString::from("test-password"),
+        keyfile: Some(keyfile),
+        webdav_secret: SecretString::default(),
+        recover: false,
+    });
+    assert!(matches!(
+        recv_timeout(&mut events).await?,
+        AppEvent::VaultOpened { result: Ok(_), .. }
+    ));
+
+    controller.set_os_session_unlocked(false);
+    assert!(!controller.has_session_key(&vault_id));
+    assert!(matches!(
+        recv_timeout(&mut events).await?,
+        AppEvent::VaultLocked { result: Ok(_), .. }
+    ));
+    controller.set_os_session_unlocked(true);
+    assert!(!controller.has_session_key(&vault_id));
+    assert!(keys.get_secret(&keyring_entry)?.is_none());
+    Ok(())
+}

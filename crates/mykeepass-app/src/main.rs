@@ -226,6 +226,23 @@ fn run_gui(launch: mykeepass_app::cli::LaunchOptions) -> Result<(), Box<dyn std:
         }),
     )?);
     let _ = controller_slot.set(Arc::downgrade(&controller));
+    if !paths_for_ui.is_isolated()
+        && let Some(handle) = controller.runtime_handle()
+    {
+        let owner = Arc::downgrade(&controller);
+        handle.spawn(async move {
+            if let Err(error) =
+                mykeepass_platform_desktop::session_lock::watch_session_unlock(move |unlocked| {
+                    if let Some(controller) = owner.upgrade() {
+                        controller.set_os_session_unlocked(unlocked);
+                    }
+                })
+                .await
+            {
+                tracing::debug!(%error, "OS session monitoring unavailable");
+            }
+        });
+    }
 
     if let Some(vault_path) = launch.vault_path {
         ui.set_onboarding_create(false);
@@ -281,7 +298,7 @@ fn run_gui(launch: mykeepass_app::cli::LaunchOptions) -> Result<(), Box<dyn std:
                         }
                     });
                 } else if idle_lock_due(ui.get_settings_idle_mins().parse().unwrap_or(15)) {
-                    ui.invoke_lock_vault();
+                    ctrl.submit(AppCommand::IdleLockVault);
                 }
             }
             let mut actions = Vec::new();

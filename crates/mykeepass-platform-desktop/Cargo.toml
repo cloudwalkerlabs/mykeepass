@@ -29,6 +29,7 @@ zeroize.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 arboard = { workspace = true, features = ["wayland-data-control"] }
+futures-core.workspace = true
 ksni.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 zbus.workspace = true
@@ -44,6 +45,7 @@ windows.workspace = true
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 futures-core.workspace = true
 mundy.workspace = true
+rightkit-power = "0.1.0"
 tray-icon.workspace = true
 
 [lints]

@@ -318,6 +318,10 @@ mykeepass/
 - **Manifest installer:** Built into Settings to register `org.keepassxc.keepassxc_browser.json` for Firefox, Chrome, Chromium, Brave, Edge, and Vivaldi across Linux/macOS/Windows, with **KeePassXC coexistence detection and backup/restore**.
 - **NaCl `crypto_box` protocol:** Pure-Rust Curve25519 + XSalsa20 + Poly1305 (`crypto_box`), wire-compatible with `tweetnacl-js` in `keepassxc-browser`:
   - Pairing & session: `change-public-keys`, `get-databasehash`, `associate`, `test-associate` (associations stored in root group `CustomData` under `KeePassXC-Browser Settings`).
+  - Vault lock transitions retain the transport key exchange and require the extension
+    to revalidate association against the next vault session. The host announces lock
+    and unlock events and opens the unlock flow for an encrypted
+    `get-databasehash` request carrying `triggerUnlock`.
   - Credentials: `get-logins`, `set-login`, `generate-password`, `lock-database`, `database-locked`/`database-unlocked`, `get-database-groups`, `create-new-group`.
   - Passkeys: `passkeys-register`, `passkeys-get` with mandatory explicit Slint consent screens (planned product Phase 4).
 - **Portable Passkey Engine (`mykeepass-passkey`):**
@@ -408,6 +412,13 @@ UI replacement does not itself claim those unimplemented features.
   - Windows: Windows Hello (`UserConsentVerifier`) + DPAPI / Credential Manager.
   - Linux: Secret Service (`zbus`) / polkit session gate with graceful master-password fallback.
 - **Hardware-token support (deferred):** Desktop YubiKey controls and USB dependencies are removed. Portable `ChallengeResponseProvider`/`ChallengeResponseKey` interfaces and KDBX composite-key support remain. The desktop supports password/keyfile vaults; vaults requiring hardware challenge-response need a compatible password manager. Legacy hardware-bound biometric enrollments return an explicit unsupported error. See [ADR 0005](adr/0005-defer-desktop-hardware-token-support.md).
+- **OS-session vault unlock:** The desktop stores a masked password/keyfile composite
+  key in the OS keyring after unlock. A random, zeroizing share stays in the running
+  process. Idle vault lock retains the cache. Explicit vault lock, an OS lock or
+  suspend notification, or exiting the process revokes access. The normal unlock
+  form is available whenever the cache or monitor is unavailable. Windows enables
+  caching on its first native unlock event after app launch. Linux uses the
+  current logind session's lock, activity, and sleep events.
 - **Tray, Auto-Lock & Clipboard:** `ksni`+`zbus` (Linux), `tray-icon`+`mundy` (macOS/Windows), idle/sleep auto-lock, timed clipboard auto-clear (`arboard` with `wayland-data-control`) verifying clipboard content before clearing.
 
 ---

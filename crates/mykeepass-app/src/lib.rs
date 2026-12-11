@@ -678,12 +678,29 @@ pub fn apply_opened_vault(ui: &AppWindow, summary: &OpenedVaultSummary) {
     ui.set_form_webdav_secret("".into());
     ui.set_unlock_password("".into());
     ui.set_unlock_webdav_secret("".into());
+    ui.set_selected_vault_id(summary.vault_id.clone().into());
+    ui.set_selected_vault_name(summary.vault_name.clone().into());
+    ui.set_selected_vault_provider(summary.provider_label.clone().into());
+    ui.set_unlock_recover(false);
+    ui.set_selected_vault_missing_copy(false);
+    ui.set_unlock_keyfile("".into());
+    ui.set_unlock_use_keyfile(false);
+    ui.set_unlock_show_password(false);
     ui.set_error("".into());
     ui.set_vault_provider_label(summary.provider_label.clone().into());
     ui.set_notice(summary.notice.clone().into());
     apply_sync_status(ui, None, &summary.sync_status);
     apply_workspace_page(ui, &summary.workspace);
     ui.set_screen("workspace".into());
+}
+
+fn try_session_unlock(ui: &AppWindow, controller: &AppController) {
+    let vault_id = ui.get_selected_vault_id().to_string();
+    if !ui.get_busy() && !ui.get_unlock_recover() && controller.has_session_key(&vault_id) {
+        ui.set_busy_message("Decrypting vault…".into());
+        ui.set_busy(true);
+        controller.submit(AppCommand::UnlockWithSessionKey { vault_id });
+    }
 }
 
 /// Load the first startup registry page on a worker.
@@ -991,6 +1008,7 @@ pub fn wire_callbacks(
     // Choose returning vault from registry
     {
         let weak = ui.as_weak();
+        let ctrl = Arc::clone(controller);
         ui.on_choose_vault(move |id, name, provider, offline_present| {
             if let Some(ui) = weak.upgrade() {
                 ui.set_error("".into());
@@ -1005,6 +1023,7 @@ pub fn wire_callbacks(
                 ui.set_unlock_keyfile("".into());
                 ui.set_unlock_show_password(false);
                 ui.set_screen("unlock".into());
+                try_session_unlock(&ui, &ctrl);
             }
         });
     }

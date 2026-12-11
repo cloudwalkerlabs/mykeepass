@@ -296,13 +296,25 @@ impl BrowserBridge {
         let (gate, rx) = ChannelApprovalGate::channel(16);
         let vault_port = Arc::new(ControllerBrowserVaultPort::new(Arc::clone(controller)));
         let unlock_ui = ui.as_weak();
+        let unlock_controller = Arc::downgrade(controller);
         let handler = Arc::new(
             BrowserProtocolHandler::new(vault_port, Arc::new(gate)).with_unlock_request(Arc::new(
                 move || {
-                    let _ = unlock_ui.upgrade_in_event_loop(|ui| {
-                        if ui.get_screen().as_str() != "workspace" {
-                            crate::show_and_focus_window(&ui);
+                    let unlock_controller = unlock_controller.clone();
+                    let _ = unlock_ui.upgrade_in_event_loop(move |ui| {
+                        if ui.get_screen().as_str() == "workspace" {
+                            return;
                         }
+                        if let Some(controller) = unlock_controller.upgrade()
+                            && !ui.get_busy()
+                            && !ui.get_lock_cleanup_failed()
+                            && !ui.get_selected_vault_id().is_empty()
+                            && matches!(ui.get_screen().as_str(), "startup" | "unlock")
+                        {
+                            ui.set_screen("unlock".into());
+                            crate::try_session_unlock(&ui, &controller);
+                        }
+                        crate::show_and_focus_window(&ui);
                     });
                 },
             )),
