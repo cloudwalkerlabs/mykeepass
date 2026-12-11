@@ -414,7 +414,7 @@ mod tests {
                     .ok_or_else(|| BrowserError::Protocol("missing authenticator data".into()))?,
             )
             .map_err(|error| BrowserError::Protocol(error.to_string()))?;
-        assert_eq!(auth_data.get(32).map(|flags| flags & 0x05), Some(0x01));
+        assert_eq!(auth_data.get(32).map(|flags| flags & 0x05), Some(0x05));
 
         // Verify the WebAuthn signature cryptographically against the stored entry!
         let stored_passkeys = worker
