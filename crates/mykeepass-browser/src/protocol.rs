@@ -5,9 +5,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use mykeepass_core::{
-    BiometricGate, PasswordConfig, PlatformError, VaultWorker, generate_password,
-};
+use mykeepass_core::{PasswordConfig, VaultWorker, generate_password};
 use mykeepass_kdbx::{
     Entry, EntryValue, FIELD_PASSWORD, FIELD_TITLE, FIELD_URL, FIELD_USERNAME, Group,
 };
@@ -463,25 +461,13 @@ impl BrowserVaultPort for VaultWorkerBrowserPort {
 pub struct BrowserProtocolHandler {
     vault: Arc<dyn BrowserVaultPort>,
     approval: Arc<dyn ApprovalGate>,
-    biometrics: Option<Arc<dyn BiometricGate>>,
 }
 
 impl BrowserProtocolHandler {
     /// Creates a new protocol handler wired to `vault` and `approval`.
     #[must_use]
     pub fn new(vault: Arc<dyn BrowserVaultPort>, approval: Arc<dyn ApprovalGate>) -> Self {
-        Self {
-            vault,
-            approval,
-            biometrics: None,
-        }
-    }
-
-    /// Attaches an OS [`BiometricGate`] used for per-request WebAuthn user verification (`UV`).
-    #[must_use]
-    pub fn with_biometric_gate(mut self, biometrics: Arc<dyn BiometricGate>) -> Self {
-        self.biometrics = Some(biometrics);
-        self
+        Self { vault, approval }
     }
 
     /// Processes a single incoming JSON frame from `keepassxc-browser` and returns the JSON response.
@@ -568,8 +554,7 @@ impl BrowserProtocolHandler {
                 let scoped_vault = pinned_vault
                     .clone()
                     .unwrap_or_else(|| Arc::clone(&self.vault));
-                let mut scoped = Self::new(Arc::clone(&scoped_vault), Arc::clone(&self.approval));
-                scoped.biometrics = self.biometrics.clone();
+                let scoped = Self::new(scoped_vault, Arc::clone(&self.approval));
                 let response = scoped
                     .handle_encrypted_action_shared(session, action, &envelope)
                     .await;
@@ -1198,17 +1183,6 @@ impl BrowserProtocolHandler {
             ));
         }
 
-        let user_verified = match self
-            .verify_passkey_user(
-                uv_mode,
-                format!("Create passkey for {user_name} on {rp_id}"),
-            )
-            .await
-        {
-            Ok(verified) => verified,
-            Err(code) => return Ok(passkey_error_response("passkeys-register", code)),
-        };
-
         if !exclude_ids.is_empty() {
             let existing = self
                 .vault
@@ -1233,7 +1207,7 @@ impl BrowserProtocolHandler {
             challenge_b64url,
             pub_key_cred_params,
             cross_origin: false,
-            user_verified,
+            user_verified: uv_mode != UserVerificationMode::Discouraged,
         };
         let (record, reg_resp) =
             match tokio::task::spawn_blocking(move || create_passkey(&reg_req)).await {
@@ -1376,14 +1350,6 @@ impl BrowserProtocolHandler {
             }
         };
 
-        let user_verified = match self
-            .verify_passkey_user(uv_mode, format!("Sign in with passkey on {rp_id}"))
-            .await
-        {
-            Ok(verified) => verified,
-            Err(code) => return Ok(passkey_error_response("passkeys-get", code)),
-        };
-
         let Some((_, _, record)) = self
             .vault
             .find_passkeys(&rp_id, &allow_ids)
@@ -1400,7 +1366,7 @@ impl BrowserProtocolHandler {
             rp_id: rp_id.clone(),
             challenge_b64url,
             cross_origin: false,
-            user_verified,
+            user_verified: uv_mode != UserVerificationMode::Discouraged,
         };
         let assertion =
             match tokio::task::spawn_blocking(move || sign_assertion(&record, &assert_req)).await {
@@ -1439,54 +1405,6 @@ impl BrowserProtocolHandler {
             "version": PROTOCOL_VERSION,
             "success": "true"
         }))
-    }
-
-    async fn verify_passkey_user(
-        &self,
-        mode: UserVerificationMode,
-        reason: String,
-    ) -> Result<bool, u32> {
-        match mode {
-            UserVerificationMode::Discouraged => Ok(false),
-            UserVerificationMode::Required => {
-                let Some(gate) = self.biometrics.clone() else {
-                    return Err(PASSKEYS_INVALID_USER_VERIFICATION);
-                };
-                match tokio::task::spawn_blocking(move || {
-                    if !gate.is_available() {
-                        return Err(PlatformError::Unavailable(
-                            "biometric verification unavailable".into(),
-                        ));
-                    }
-                    gate.verify(&reason)
-                })
-                .await
-                {
-                    Ok(Ok(())) => Ok(true),
-                    Ok(Err(PlatformError::Cancelled)) => Err(PASSKEYS_REQUEST_CANCELED),
-                    Ok(Err(_)) | Err(_) => Err(PASSKEYS_INVALID_USER_VERIFICATION),
-                }
-            }
-            UserVerificationMode::Preferred => {
-                let Some(gate) = self.biometrics.clone() else {
-                    return Ok(false);
-                };
-                match tokio::task::spawn_blocking(move || {
-                    if !gate.is_available() {
-                        return Err(PlatformError::Unavailable(
-                            "biometric verification unavailable".into(),
-                        ));
-                    }
-                    gate.verify(&reason)
-                })
-                .await
-                {
-                    Ok(Ok(())) => Ok(true),
-                    Ok(Err(PlatformError::Cancelled)) => Err(PASSKEYS_REQUEST_CANCELED),
-                    Ok(Err(_)) | Err(_) => Ok(false),
-                }
-            }
-        }
     }
 
     async fn verify_payload_keys(&self, payload: &Value) -> Result<String, (u32, String)> {

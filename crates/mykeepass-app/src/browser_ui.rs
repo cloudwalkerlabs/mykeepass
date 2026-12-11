@@ -295,11 +295,7 @@ impl BrowserBridge {
 
         let (gate, rx) = ChannelApprovalGate::channel(16);
         let vault_port = Arc::new(ControllerBrowserVaultPort::new(Arc::clone(controller)));
-        let mut handler = BrowserProtocolHandler::new(vault_port, Arc::new(gate));
-        if let Some(biometrics) = controller.biometric_gate() {
-            handler = handler.with_biometric_gate(biometrics);
-        }
-        let handler = Arc::new(handler);
+        let handler = Arc::new(BrowserProtocolHandler::new(vault_port, Arc::new(gate)));
 
         let socket_path = self.socket_path.clone();
         let weak_bridge = Rc::downgrade(self);
