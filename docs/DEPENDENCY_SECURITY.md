@@ -56,6 +56,34 @@ which is unavoidable on desktop platforms. To minimize native/FFI risk:
   ([ADR 0005](adr/0005-defer-desktop-hardware-token-support.md)); the portable
   challenge-response interfaces remain dependency-free.
 
+### Native session notification review (PR #71)
+
+Reviewed the registry sources for `rightkit-power` 0.1.0 (`lib.rs`, `macos.rs`,
+`windows.rs`) and checked both RightKit archive SHA-256 hashes against
+`Cargo.lock`. Neither crate has a build script. Keep the workspace pin and
+repeat this review when either locked version changes.
+
+- `Power::spawn` queues events under a mutex and wakes the desktop adapter.
+  The callback captures only a Tokio notifier. The crate logs event and
+  power state metadata. The notification path uses no network, filesystem,
+  child process, or keyring operations.
+- On macOS, retained observer tokens cover workspace sleep/wake and distributed
+  screen lock/unlock notifications. Drop removes the observers. The adapter
+  assumes an unlocked session at startup. These notifications do not establish
+  identity or provide a reliable initial state.
+- On Windows, a window thread handles current-session WTS messages. Power
+  callbacks use a raw pointer backed by an `Arc`. Teardown relies on native
+  callback unregistration and joining the window thread. Suspend and end-session
+  acknowledgement waits are bounded. The adapter enables caching only after an
+  unlock event and ignores resume alone.
+- Registration failures can be logged without surfacing to the caller. In
+  particular, Windows lock monitoring can work while suspend monitoring fails.
+  A missed event can leave a cache usable until the next revocation. Verify
+  actual lock, suspend, and resume behavior on each desktop before release.
+- The transitive `rightkit-child-process` 0.5.17 review covered its manifest,
+  exports and the power assertion interface. Only the unused `keep_awake`
+  method calls that interface. This was not a full audit of process management.
+
 ## 2. Renderer Guardrail (`tiny-skia`, no `wgpu` / `lru`)
 
 `mykeepass-app` builds `iced` with `default-features = false` and `tiny-skia`
