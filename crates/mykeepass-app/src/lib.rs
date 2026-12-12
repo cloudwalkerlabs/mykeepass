@@ -207,6 +207,7 @@ pub struct DialogWindows {
     quit_pending: std::cell::Cell<bool>,
     lock_failed: std::cell::Cell<bool>,
     detail_secrets: RefCell<Option<DetailSecrets>>,
+    query_state: Rc<RefCell<QueryState>>,
 }
 
 impl DialogWindows {
@@ -298,6 +299,21 @@ impl DialogWindows {
         use_secret: impl FnOnce(&SecretString),
     ) {
         self.with_detail_secrets(ui, controller, |password, _| use_secret(password));
+    }
+
+    fn clear_for_lock(&self, ui: &AppWindow) {
+        *self.query_state.borrow_mut() = QueryState::default();
+        self.deny_browser_approvals();
+        self.hide_all();
+        clear_workspace_secrets(ui);
+        ui.set_screen("startup".into());
+    }
+
+    /// Hide decrypted data immediately while the controller finishes locking.
+    pub fn show_locking(&self, ui: &AppWindow) {
+        self.clear_for_lock(ui);
+        ui.set_busy_message("Locking vault…".into());
+        ui.set_busy(true);
     }
 
     /// Hides all open secondary dialog windows and clears any generated secret text.
@@ -745,7 +761,7 @@ pub fn wire_callbacks(
     dialogs: &Rc<DialogWindows>,
     paths: &AppPaths,
 ) {
-    let query_state = Rc::new(RefCell::new(QueryState::default()));
+    let query_state = Rc::clone(&dialogs.query_state);
     let onboarding_generation = Rc::new(Cell::new(0_u64));
     let manifest_installer = browser_ui::manifest_installer_for_paths(paths);
 
@@ -1160,17 +1176,10 @@ pub fn wire_callbacks(
     {
         let weak = ui.as_weak();
         let ctrl = Arc::clone(controller);
-        let qs = Rc::clone(&query_state);
         let dialogs = Rc::clone(dialogs);
         ui.on_lock_vault(move || {
-            *qs.borrow_mut() = QueryState::default();
-            dialogs.deny_browser_approvals();
-            dialogs.hide_all();
             if let Some(ui) = weak.upgrade() {
-                clear_workspace_secrets(&ui);
-                ui.set_screen("startup".into());
-                ui.set_busy_message("Locking vault…".into());
-                ui.set_busy(true);
+                dialogs.show_locking(&ui);
             }
             ctrl.submit(AppCommand::LockVault);
         });
@@ -2014,10 +2023,7 @@ pub fn handle_event(
             if let Some(bridge) = dialogs.browser_bridge.borrow().as_ref() {
                 bridge.notify_vault_status(false);
             }
-            dialogs.deny_browser_approvals();
-            dialogs.hide_all();
-            clear_workspace_secrets(ui);
-            ui.set_screen("startup".into());
+            dialogs.clear_for_lock(ui);
             let quitting = dialogs.quit_pending.replace(false);
             dialogs.lock_failed.set(result.is_err());
             ui.set_lock_cleanup_failed(result.is_err());

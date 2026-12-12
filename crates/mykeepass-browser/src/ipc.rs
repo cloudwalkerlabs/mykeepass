@@ -416,6 +416,9 @@ async fn handle_connection(
     let writer_stream = Arc::clone(&stream);
     let writer_fut = async move {
         let mut writer = writer_stream.as_ref();
+        // Start from the current state without sending an initial notification.
+        // send_replace also wakes us for repeated states, so clients can see
+        // duplicate notifications. Rapid updates may coalesce.
         vault_status.borrow_and_update();
         loop {
             let payload = tokio::select! {

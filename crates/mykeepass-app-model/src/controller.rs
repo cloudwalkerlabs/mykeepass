@@ -780,7 +780,6 @@ pub struct AppController {
     next_op_id: Arc<AtomicU64>,
     latest_query_id: Arc<AtomicU64>,
     unlock_in_flight: Arc<AtomicBool>,
-    unlock_cancelled: Arc<AtomicBool>,
     lock_in_flight: Arc<AtomicBool>,
     pending_lock_save: Arc<StdMutex<Option<VaultWorker>>>,
     file_writes: Arc<AsyncMutex<()>>,
@@ -834,7 +833,6 @@ impl AppController {
             next_op_id: Arc::new(AtomicU64::new(1)),
             latest_query_id: Arc::new(AtomicU64::new(0)),
             unlock_in_flight: Arc::new(AtomicBool::new(false)),
-            unlock_cancelled: Arc::new(AtomicBool::new(false)),
             lock_in_flight: Arc::new(AtomicBool::new(false)),
             pending_lock_save: Arc::new(StdMutex::new(None)),
             file_writes: Arc::new(AsyncMutex::new(())),
@@ -887,16 +885,10 @@ impl AppController {
     /// cache immediately and locks any open vault.
     pub fn set_os_session_unlocked(&self, unlocked: bool) {
         if unlocked {
-            self.session_keys.set_available(true);
+            self.session_keys.enable();
         } else {
             self.spawn_lock(LockReason::OsSession);
         }
-    }
-
-    /// Returns the configured OS biometric gate, if any.
-    #[must_use]
-    pub fn biometric_gate(&self) -> Option<Arc<dyn BiometricGate>> {
-        self.biometrics.clone()
     }
 
     /// Returns a handle to the controller's Tokio runtime, if still active.
@@ -1329,6 +1321,8 @@ impl AppController {
         keyfile: Option<KeyFileSource>,
         webdav_secret: SecretString,
     ) {
+        // Capture before admission so a concurrent lock invalidates this open.
+        let epoch = self.session_epoch();
         if self.lock_in_flight.load(Ordering::Acquire)
             || self
                 .pending_lock_save
@@ -1356,10 +1350,6 @@ impl AppController {
             return;
         }
 
-        let epoch = self.session_epoch();
-        let cancelled = Arc::new(AtomicBool::new(false));
-        self.unlock_cancelled.store(false, Ordering::Release);
-
         let paths = self.paths.clone();
         let secret_store = Arc::clone(&self.secret_store);
         let backup_store = Arc::clone(&self.backup_store);
@@ -1372,7 +1362,6 @@ impl AppController {
         let use_fast_test_kdf = self.use_fast_test_kdf;
         let session_epoch = Arc::clone(&self.session_epoch);
         let unlock_in_flight = Arc::clone(&self.unlock_in_flight);
-        let shared_cancelled = Arc::clone(&self.unlock_cancelled);
         let active_session = Arc::clone(&self.active_session);
         let sink = Arc::clone(&self.sink);
 
@@ -1390,8 +1379,6 @@ impl AppController {
                 backup_store,
                 document_storage: document_storage.clone(),
                 use_fast_test_kdf,
-                cancelled: Arc::clone(&cancelled),
-                shared_cancelled: Arc::clone(&shared_cancelled),
                 expected_epoch: epoch,
                 session_epoch: Arc::clone(&session_epoch),
             })
@@ -1401,10 +1388,7 @@ impl AppController {
 
             // If a lock/reset happened while we were unlocking, discard the decrypted vault
             // without ever publishing it into active_session or the UI.
-            if session_epoch.load(Ordering::Acquire) != epoch
-                || shared_cancelled.load(Ordering::Acquire)
-                || cancelled.load(Ordering::Acquire)
-            {
+            if session_epoch.load(Ordering::Acquire) != epoch {
                 if let Ok((session, _)) = outcome {
                     let _ = session.shutdown_tx.send(true);
                     let _ = VaultWorker::new(session.vault)
@@ -1527,22 +1511,24 @@ impl AppController {
     }
 
     fn spawn_lock(&self, reason: LockReason) {
+        let already_locking = self.lock_in_flight.swap(true, Ordering::AcqRel);
         let revoked = match reason {
             LockReason::Explicit => self.session_keys.revoke(false),
             LockReason::OsSession => self.session_keys.revoke(true),
             LockReason::Idle => Vec::new(),
         };
-        let session_keys = Arc::clone(&self.session_keys);
-        if self.lock_in_flight.swap(true, Ordering::AcqRel) {
-            if !revoked.is_empty() {
-                self.spawn_task(async move {
-                    let _ = tokio::task::spawn_blocking(move || session_keys.delete(revoked)).await;
-                });
-            }
+        // Revocation already dropped the process shares. A blocked keyring must
+        // never delay saving the vault, clearing the clipboard or hiding the UI.
+        if !revoked.is_empty()
+            && let Some(runtime) = &self.runtime
+        {
+            let session_keys = Arc::clone(&self.session_keys);
+            runtime.spawn_blocking(move || session_keys.delete(revoked));
+        }
+        if already_locking {
             return;
         }
         let new_epoch = self.session_epoch.fetch_add(1, Ordering::AcqRel) + 1;
-        self.unlock_cancelled.store(true, Ordering::Release);
 
         let previous = self
             .active_session
@@ -1565,9 +1551,6 @@ impl AppController {
         let sink = Arc::clone(&self.sink);
 
         self.spawn_task(async move {
-            if !revoked.is_empty() {
-                let _ = tokio::task::spawn_blocking(move || session_keys.delete(revoked)).await;
-            }
             let mut result = Ok("Vault locked".to_owned());
             if let Some(worker) = worker {
                 let saved = worker
@@ -2679,16 +2662,8 @@ struct OpenManagedParams {
     backup_store: Arc<dyn BackupStore>,
     document_storage: Option<Arc<dyn DocumentStorageFactory>>,
     use_fast_test_kdf: bool,
-    cancelled: Arc<AtomicBool>,
-    shared_cancelled: Arc<AtomicBool>,
     expected_epoch: u64,
     session_epoch: Arc<AtomicU64>,
-}
-
-fn is_cancelled(params: &OpenManagedParams) -> bool {
-    params.cancelled.load(Ordering::Acquire)
-        || params.shared_cancelled.load(Ordering::Acquire)
-        || params.session_epoch.load(Ordering::Acquire) != params.expected_epoch
 }
 
 fn provider_label_for(binding: &StorageBinding) -> String {
@@ -2917,12 +2892,12 @@ async fn run_open_managed(
         prepared = Some((provider, remote_path));
     }
 
-    if is_cancelled(&params) {
+    if params.session_epoch.load(Ordering::Acquire) != params.expected_epoch {
         return Err("Opening cancelled".into());
     }
 
     let working_path = store.working_path(&record.id).map_err(|e| e.to_string())?;
-    let password = params.password.clone();
+    let password = params.password;
     let keyfile = params.keyfile;
     let biometric_store = params.biometric_secrets;
     let session_keys = params.session_keys;
@@ -2938,8 +2913,6 @@ async fn run_open_managed(
     let store_copy = store.clone();
     let mut record_copy = record.clone();
     let vault_name_for_create = record.name.clone();
-    let cancelled = Arc::clone(&params.cancelled);
-    let shared_cancelled = Arc::clone(&params.shared_cancelled);
     let expected_epoch = params.expected_epoch;
     let session_epoch = Arc::clone(&params.session_epoch);
 
@@ -3004,10 +2977,7 @@ async fn run_open_managed(
                 "Vault unlocked"
             };
 
-            if cancelled.load(Ordering::Acquire)
-                || shared_cancelled.load(Ordering::Acquire)
-                || session_epoch.load(Ordering::Acquire) != expected_epoch
-            {
+            if session_epoch.load(Ordering::Acquire) != expected_epoch {
                 vault.lock();
                 return Err("Opening cancelled".into());
             }
@@ -3033,8 +3003,8 @@ async fn run_open_managed(
             store_copy.save(&record_copy).map_err(|e| e.to_string())?;
 
             if !from_cache
-                && let (Some(generation), Some(material)) =
-                    (key_generation, vault.cacheable_composite_material())
+                && let Some(generation) = key_generation
+                && let Some(material) = vault.cacheable_composite_material()
             {
                 session_keys.save(&vault_id, material, generation);
             }

@@ -1,4 +1,8 @@
-//! Session-scoped access to composite master keys stored in the OS keyring.
+//! Session-scoped access to composite master keys split between memory and the OS keyring.
+//!
+//! After a crash, a masked `session-master-key:` entry can remain indefinitely.
+//! We accept this residue and do not scan the keyring at startup. The missing
+//! process share makes it unusable, and saving for the same vault replaces it.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -32,9 +36,9 @@ impl SessionKeys {
         }
     }
 
-    pub(crate) fn set_available(&self, available: bool) {
+    pub(crate) fn enable(&self) {
         if let Ok(mut state) = self.state.lock() {
-            state.available = available;
+            state.available = true;
         }
     }
 
@@ -51,17 +55,25 @@ impl SessionKeys {
 
     pub(crate) fn get(&self, id: &str, generation: u64) -> Option<CompositeKeyMaterial> {
         let _keyring = self.keyring_io.lock().ok()?;
-        let mut material = {
+        {
             let state = self.state.lock().ok()?;
-            if !state.available || state.generation != generation {
+            if !state.available || state.generation != generation || !state.shares.contains_key(id)
+            {
                 return None;
             }
-            state.shares.get(id)?.clone()
-        };
-        let stored = self.store.get_secret(&keyring_entry(id)).ok()??;
-        if stored.len() != material.len() || self.generation() != Some(generation) {
+        }
+        let stored = self.store.get_secret(&keyring_entry(id)).ok().flatten();
+        let mut state = self.state.lock().ok()?;
+        if !state.available || state.generation != generation {
             return None;
         }
+        // Never retain a copy of the process share across blocking keyring I/O.
+        let mut material = state.shares.get(id)?.clone();
+        let Some(stored) = stored.filter(|bytes| bytes.len() == material.len()) else {
+            // Stop offering automatic unlock when the other share is unavailable.
+            state.shares.remove(id);
+            return None;
+        };
         for (byte, mask) in material.iter_mut().zip(stored.iter()) {
             *byte ^= mask;
         }

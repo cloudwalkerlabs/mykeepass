@@ -414,8 +414,12 @@ UI replacement does not itself claim those unimplemented features.
 - **Hardware-token support (deferred):** Desktop YubiKey controls and USB dependencies are removed. Portable `ChallengeResponseProvider`/`ChallengeResponseKey` interfaces and KDBX composite-key support remain. The desktop supports password/keyfile vaults; vaults requiring hardware challenge-response need a compatible password manager. Legacy hardware-bound biometric enrollments return an explicit unsupported error. See [ADR 0005](adr/0005-defer-desktop-hardware-token-support.md).
 - **OS-session vault unlock:** The desktop stores a masked password/keyfile composite
   key in the OS keyring after unlock. A random, zeroizing share stays in the running
-  process. Idle vault lock retains the cache. Explicit vault lock, an OS lock or
-  suspend notification, or exiting the process revokes access. The normal unlock
+  process. Creation, external open and successful biometric unlock can also
+  populate the cache when monitoring is enabled. Idle lock clears the workspace
+  but permits reopening without a new biometric prompt. Explicit vault lock,
+  an OS lock or suspend notification, or process exit revokes access by dropping
+  the process share. Keyring deletion runs independently of vault saving and
+  clipboard cleanup. An orphaned masked share cannot reopen a vault. The normal unlock
   form is available whenever the cache or monitor is unavailable. Windows enables
   caching on its first native unlock event after app launch. Linux uses the
   current logind session's lock, activity, and sleep events.
