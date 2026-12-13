@@ -496,7 +496,7 @@ impl VaultService {
     /// Replaces the unlocked in-memory database with a merged [`Database`],
     /// writes a rolling pre-merge backup snapshot (when a [`BackupStore`] is
     /// configured on either the call or the service), and atomically persists
-    /// to disk if a local file path is associated.
+    /// to disk if a local file path is associated. Pathless commits remain dirty.
     ///
     /// Returns the updated local revision counter.
     ///
@@ -527,7 +527,7 @@ impl VaultService {
         }
 
         // Write merged vault atomically to disk if associated with a local path.
-        if let Some(path) = path_opt {
+        if let Some(path) = &path_opt {
             let owned_bytes;
             let to_write = if let Some(bytes) = pre_serialized {
                 bytes
@@ -535,12 +535,12 @@ impl VaultService {
                 owned_bytes = self.encrypt_with_active_credentials(&mut database)?;
                 &owned_bytes
             };
-            mykeepass_kdbx::atomic_write(&path, to_write)?;
+            mykeepass_kdbx::atomic_write(path, to_write)?;
         }
 
         let unlocked = self.state.as_mut().ok_or(VaultError::Locked)?;
         unlocked.database = database;
-        unlocked.dirty = false;
+        unlocked.dirty = path_opt.is_none();
         unlocked.revision = unlocked.revision.wrapping_add(1);
         Ok(unlocked.revision)
     }

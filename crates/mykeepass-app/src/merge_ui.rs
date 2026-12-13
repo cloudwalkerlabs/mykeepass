@@ -13,6 +13,14 @@ fn selected(ui: &AppWindow) -> Option<(Uuid, Uuid)> {
 }
 
 pub(super) fn wire(ui: &AppWindow, controller: &Arc<AppController>, dialogs: &Rc<DialogWindows>) {
+    let merge_windows = Rc::downgrade(dialogs);
+    ui.on_merge_theme_changed(move |dark| {
+        if let Some(windows) = merge_windows.upgrade()
+            && let Some(dialog) = windows.merge.borrow().as_ref()
+        {
+            dialog.set_dark(dark);
+        }
+    });
     let weak = ui.as_weak();
     let controller = Arc::clone(controller);
     let dialogs = Rc::clone(dialogs);
@@ -100,6 +108,9 @@ pub fn populate(dialog: &MergeDialog, preview: MergePreview) {
     dialog.set_conflicts(Rc::new(VecModel::from(rows)).into());
     let weak = dialog.as_weak();
     dialog.on_choose(move |index, choice| {
+        if !matches!(choice, 1 | 2) {
+            return;
+        }
         let (Some(d), Ok(index)) = (weak.upgrade(), usize::try_from(index)) else {
             return;
         };

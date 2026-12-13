@@ -488,17 +488,21 @@ mod tests {
         let (revision, eligible) = port.passkey_destinations("github.com").await?;
         assert!(!eligible.iter().any(|d| d.title == "Example Login"));
         let id = port.find_passkeys("github.com", &[]).await?[0].0;
-        for target in [(id, revision), (eligible[0].entry_uuid, revision - 1)] {
-            assert!(
-                port.save_passkey(
+        for (target, reason) in [
+            ((id, revision), "already contains a passkey"),
+            ((eligible[0].entry_uuid, revision - 1), "vault changed"),
+        ] {
+            let result = port
+                .save_passkey(
                     Some(target),
                     stored_passkeys[0].clone(),
                     String::new(),
                     String::new(),
-                    None
+                    None,
                 )
-                .await
-                .is_err()
+                .await;
+            assert!(
+                matches!(result, Err(BrowserError::Protocol(message)) if message.contains(reason))
             );
         }
 

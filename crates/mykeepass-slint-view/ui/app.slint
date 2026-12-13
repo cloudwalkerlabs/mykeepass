@@ -569,6 +569,7 @@ export struct MergeRow {
 
 export component MergeDialog inherits Window {
     title: @tr("Merge entries — MyKeePass");
+    icon: @image-url("../../../assets/window_icon.png");
     preferred-width: 580px;
     preferred-height: 460px;
     min-width: 400px;
@@ -1369,6 +1370,7 @@ export component AppWindow inherits Window {
     in-out property <string> merge-target;
     in-out property <string> merge-title;
     callback review-merge();
+    callback merge-theme-changed(bool);
     callback upgrade-vault-v4();
     callback remove-attachment(string);
     callback restore-history(int);
@@ -1383,7 +1385,10 @@ export component AppWindow inherits Window {
     callback quit-app();
 
     init => { Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
-    changed dark => { Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
+    changed dark => {
+        Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light;
+        root.merge-theme-changed(root.dark);
+    }
 
     property <color> ink: Brand.ink(root.dark);
     property <color> muted: Brand.muted(root.dark);
@@ -2645,7 +2650,7 @@ export component AppWindow inherits Window {
                                 enabled: !root.mutating;
                                 clicked => {
                                     root.merge-target = root.detail-entry-uuid;
-                                    root.merge-title = root.detail-title;
+                                    root.merge-title = root.detail-title != "" ? root.detail-title : @tr("(Untitled)");
                                     root.compact-show-detail = false;
                                 }
                             }

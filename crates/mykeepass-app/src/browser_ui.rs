@@ -896,7 +896,12 @@ pub fn present_approval_dialog(dialog: &BrowserApprovalDialog, request: &Approva
                 } else {
                     BrowserApprovalOption {
                         label: "Create a new entry".into(),
-                        sublabel: "Only entries without a passkey are available below".into(),
+                        sublabel: if destinations.is_empty() {
+                            "No eligible existing entries in this vault"
+                        } else {
+                            "Only entries without a passkey are available below"
+                        }
+                        .into(),
                         ..Default::default()
                     }
                 }

@@ -355,6 +355,7 @@ mod tests {
         assert!(svc.merge_entries(review.pair, &[true]).is_err());
         assert_eq!(svc.database()?.root.entries.len(), 2);
         svc.merge_entries(review.pair, &[false, true])?;
+        assert!(svc.is_dirty(), "A pathless merge has not been persisted");
         let db = svc.database()?;
         assert_eq!(db.root.entries.len(), 1);
         let merged = &db.root.entries[0];

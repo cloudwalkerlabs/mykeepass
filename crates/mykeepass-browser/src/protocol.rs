@@ -459,14 +459,27 @@ impl BrowserVaultPort for VaultWorkerBrowserPort {
                 );
             };
             if let Some((id, revision)) = destination {
+                use mykeepass_core::VaultError;
+
                 let db = svc.database()?;
-                if svc.revision() != Some(revision)
-                    || db.find_entry(id).is_none_or(Entry::has_passkey)
-                    || db
-                        .find_group(db.meta.recycle_bin_uuid)
-                        .is_some_and(|bin| bin.find_entry(id).is_some())
+                if svc.revision() != Some(revision) {
+                    return Err(VaultError::InvalidPasskeyDestination(
+                        "The vault changed while choosing an entry. Try registering the passkey again.",
+                    ));
+                }
+                let entry = db.find_entry(id).ok_or(VaultError::EntryNotFound(id))?;
+                if entry.has_passkey() {
+                    return Err(VaultError::InvalidPasskeyDestination(
+                        "The selected entry already contains a passkey.",
+                    ));
+                }
+                let bin_uuid = db.meta.recycle_bin_uuid;
+                if !bin_uuid.is_nil()
+                    && db.find_group(bin_uuid).is_some_and(|bin| bin.find_entry(id).is_some())
                 {
-                    return Err(mykeepass_core::VaultError::EntryNotFound(id));
+                    return Err(VaultError::InvalidPasskeyDestination(
+                        "The selected entry is in the Recycle Bin.",
+                    ));
                 }
                 svc.update_entry(id, add_credential)?;
                 svc.save()?;

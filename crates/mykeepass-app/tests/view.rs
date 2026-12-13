@@ -719,6 +719,23 @@ fn software_layouts_about_and_s1_workspace() -> Result<(), Box<dyn std::error::E
         capture("passkey-destination", &render(&approval_win, 500, 365))?;
         approval_dlg.hide()?;
 
+        let mut no_destinations = register;
+        if let mykeepass_browser::ApprovalRequest::PasskeyRegister { destinations, .. } =
+            &mut no_destinations
+        {
+            *destinations = std::sync::Arc::default();
+        }
+        mykeepass_app::browser_ui::present_approval_dialog(&approval_dlg, &no_destinations);
+        let options = approval_dlg.get_approval_options();
+        assert_eq!(options.row_count(), 1);
+        assert_eq!(
+            options
+                .row_data(0)
+                .ok_or("Missing new-entry option")?
+                .sublabel,
+            "No eligible existing entries in this vault"
+        );
+
         let req = mykeepass_browser::ApprovalRequest::PasskeyGet {
             origin: "https://github.com".to_owned(),
             rp_id: "github.com".to_owned(),
@@ -947,6 +964,8 @@ fn render_merge_review() -> Result<(), Box<dyn std::error::Error>> {
     let dialog = mykeepass_slint_view::MergeDialog::new()?;
     let window = take_last_window()?;
     mykeepass_app::merge_ui::populate(&dialog, vault.preview_merge(keep, remove)?);
+    assert_eq!(dialog.get_remaining(), 2);
+    dialog.invoke_choose(0, 0);
     assert_eq!(dialog.get_remaining(), 2);
     dialog.invoke_choose(0, 2);
     dialog.invoke_choose(0, 1);

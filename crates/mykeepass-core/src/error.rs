@@ -21,6 +21,9 @@ pub enum PlatformError {
 /// Errors returned by [`crate::VaultService`] and core vault operations.
 #[derive(Debug, Error)]
 pub enum VaultError {
+    /// A passkey cannot be attached to the reviewed destination.
+    #[error("{0}")]
+    InvalidPasskeyDestination(&'static str),
     /// Invalid or stale two-entry merge.
     #[error("{0}")]
     InvalidEntryMerge(&'static str),
