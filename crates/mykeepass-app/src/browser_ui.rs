@@ -25,7 +25,7 @@ use mykeepass_passkey::PasskeyRecord;
 use mykeepass_slint_view::{
     AppWindow, BrowserApprovalDialog, BrowserApprovalOption, BrowserManifestRow, SettingsDialog,
 };
-use slint::{ComponentHandle as _, VecModel};
+use slint::{ComponentHandle as _, ModelExt as _, VecModel};
 use uuid::Uuid;
 
 thread_local! {
@@ -219,8 +219,16 @@ impl BrowserVaultPort for ControllerBrowserVaultPort {
             .await
     }
 
+    async fn passkey_destinations(
+        &self,
+        rp_id: &str,
+    ) -> Result<(u64, Vec<mykeepass_browser::PasskeyDestination>), BrowserError> {
+        self.active_port()?.passkey_destinations(rp_id).await
+    }
+
     async fn save_passkey(
         &self,
+        destination: Option<(Uuid, u64)>,
         record: PasskeyRecord,
         title: String,
         url: String,
@@ -228,7 +236,7 @@ impl BrowserVaultPort for ControllerBrowserVaultPort {
     ) -> Result<Uuid, BrowserError> {
         let uuid = self
             .active_port()?
-            .save_passkey(record, title, url, group_name)
+            .save_passkey(destination, record, title, url, group_name)
             .await?;
         if self.is_current() {
             self.controller.notify_external_vault_change();
@@ -661,11 +669,30 @@ impl BrowserApprovalQueue {
                             }
                         })
                 }
-                ApprovalRequest::GetLogins { .. }
-                | ApprovalRequest::SetLogin { .. }
-                | ApprovalRequest::PasskeyRegister { .. } => ApprovalDecision::Approved {
-                    association_name: None,
-                },
+                ApprovalRequest::PasskeyRegister { destinations, .. } => {
+                    match self
+                        .dialog
+                        .as_ref()
+                        .and_then(|d| usize::try_from(d.get_approval_selected()).ok())
+                    {
+                        Some(0) => ApprovalDecision::Approved {
+                            association_name: None,
+                        },
+                        Some(i) => destinations
+                            .get(i - 1)
+                            .map_or(ApprovalDecision::Denied, |d| {
+                                ApprovalDecision::ApprovedPasskey {
+                                    entry_uuid: d.entry_uuid,
+                                }
+                            }),
+                        None => ApprovalDecision::Denied,
+                    }
+                }
+                ApprovalRequest::GetLogins { .. } | ApprovalRequest::SetLogin { .. } => {
+                    ApprovalDecision::Approved {
+                        association_name: None,
+                    }
+                }
             };
             let _ = envelope.respond.send(decision);
         }
@@ -836,6 +863,7 @@ pub fn present_approval_dialog(dialog: &BrowserApprovalDialog, request: &Approva
                 .set_approval_options(Rc::new(VecModel::<BrowserApprovalOption>::default()).into());
         }
         ApprovalRequest::PasskeyRegister {
+            destinations,
             origin,
             rp_id,
             username,
@@ -852,11 +880,33 @@ pub fn present_approval_dialog(dialog: &BrowserApprovalDialog, request: &Approva
             dialog.set_approval_detail(detail.into());
             dialog.set_approval_show_name(false);
             dialog.set_approval_name("".into());
-            dialog.set_approval_options_selectable(false);
+            dialog.set_approval_options_selectable(true);
             dialog.set_approval_approve_label("Create Passkey".into());
             dialog.set_approval_deny_label("Cancel".into());
-            dialog
-                .set_approval_options(Rc::new(VecModel::<BrowserApprovalOption>::default()).into());
+            let destinations = Arc::clone(destinations);
+            let options = (destinations.len() + 1).map(move |index| {
+                if let Ok(index) = usize::try_from(index - 1)
+                    && let Some(d) = destinations.get(index)
+                {
+                    BrowserApprovalOption {
+                        id: d.entry_uuid.to_string().into(),
+                        label: d.title.as_str().into(),
+                        sublabel: d.detail.as_str().into(),
+                    }
+                } else {
+                    BrowserApprovalOption {
+                        label: "Create a new entry".into(),
+                        sublabel: if destinations.is_empty() {
+                            "No eligible existing entries in this vault"
+                        } else {
+                            "Only entries without a passkey are available below"
+                        }
+                        .into(),
+                        ..Default::default()
+                    }
+                }
+            });
+            dialog.set_approval_options(Rc::new(options).into());
         }
         ApprovalRequest::PasskeyGet {
             origin,

@@ -16,8 +16,8 @@ use thiserror::Error;
 
 pub use crate::approval::{
     ApprovalDecision, ApprovalGate, ApprovalRequest, AutoApproveGate, AutoDenyGate,
-    ChannelApprovalGate, LoginApprovalSummary, PasskeyCandidate, PendingApprovalEnvelope,
-    display_site_for_url,
+    ChannelApprovalGate, LoginApprovalSummary, PasskeyCandidate, PasskeyDestination,
+    PendingApprovalEnvelope, display_site_for_url,
 };
 pub use crate::associations::{
     BrowserAssociation, compute_database_hash, load_associations, remove_association,
@@ -188,6 +188,25 @@ mod tests {
         assert!(session.reserve_nonces(increment_nonce(&nonce)).is_none());
     }
 
+    struct AttachToLogin;
+
+    #[async_trait::async_trait]
+    impl ApprovalGate for AttachToLogin {
+        async fn request_approval(&self, request: ApprovalRequest) -> ApprovalDecision {
+            if let ApprovalRequest::PasskeyRegister { destinations, .. } = request {
+                return destinations
+                    .iter()
+                    .find(|d| d.title == "Example Login")
+                    .map_or(ApprovalDecision::Denied, |d| {
+                        ApprovalDecision::ApprovedPasskey {
+                            entry_uuid: d.entry_uuid,
+                        }
+                    });
+            }
+            AutoApproveGate.request_approval(request).await
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
     #[tokio::test]
     async fn full_nacl_handshake_logins_groups_passkeys_and_lock() -> Result<(), BrowserError> {
@@ -195,7 +214,7 @@ mod tests {
         let worker = make_unlocked_worker(&dir);
         let vault_port: Arc<dyn BrowserVaultPort> =
             Arc::new(VaultWorkerBrowserPort::new(Arc::clone(&worker)));
-        let handler = BrowserProtocolHandler::new(vault_port, Arc::new(AutoApproveGate));
+        let handler = BrowserProtocolHandler::new(vault_port, Arc::new(AttachToLogin));
         let mut session = BrowserSession::new();
         let mut client = BrowserClientCrypto::new();
 
@@ -427,6 +446,11 @@ mod tests {
                             entry.get_field(k).map(mykeepass_kdbx::EntryValue::expose)
                         })
                     {
+                        assert_eq!(entry.title(), Some("Example Login"));
+                        assert_eq!(entry.username(), Some("alice@example.com"));
+                        assert_eq!(entry.password(), Some("s3cr3t-pw"));
+                        assert_eq!(entry.history.len(), 1);
+                        assert!(!entry.history[0].has_passkey());
                         found.push(rec);
                     }
                 }
@@ -459,6 +483,28 @@ mod tests {
         };
         verify_assertion(&stored_passkeys[0], &parsed_assertion)
             .map_err(|e| BrowserError::Protocol(e.to_string()))?;
+
+        let port = VaultWorkerBrowserPort::new(Arc::clone(&worker));
+        let (revision, eligible) = port.passkey_destinations("github.com").await?;
+        assert!(!eligible.iter().any(|d| d.title == "Example Login"));
+        let id = port.find_passkeys("github.com", &[]).await?[0].0;
+        for (target, reason) in [
+            ((id, revision), "already contains a passkey"),
+            ((eligible[0].entry_uuid, revision - 1), "vault changed"),
+        ] {
+            let result = port
+                .save_passkey(
+                    Some(target),
+                    stored_passkeys[0].clone(),
+                    String::new(),
+                    String::new(),
+                    None,
+                )
+                .await;
+            assert!(
+                matches!(result, Err(BrowserError::Protocol(message)) if message.contains(reason))
+            );
+        }
 
         // 10. lock-database -> subsequent calls must fail with locked error
         let lock_resp = send_encrypted(

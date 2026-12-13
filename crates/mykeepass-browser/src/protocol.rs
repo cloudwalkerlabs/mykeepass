@@ -24,6 +24,7 @@ use zeroize::{Zeroize as _, Zeroizing};
 use crate::BrowserError;
 use crate::approval::{
     ApprovalDecision, ApprovalGate, ApprovalRequest, LoginApprovalSummary, PasskeyCandidate,
+    PasskeyDestination,
 };
 use crate::associations::{
     BrowserAssociation, compute_database_hash, load_associations, upsert_association,
@@ -188,9 +189,16 @@ pub trait BrowserVaultPort: Send + Sync {
         allow_credential_ids: &[Vec<u8>],
     ) -> Result<Vec<(Uuid, String, PasskeyRecord)>, BrowserError>;
 
+    /// Lists eligible entries and the revision used to validate the user's choice.
+    async fn passkey_destinations(
+        &self,
+        rp_id: &str,
+    ) -> Result<(u64, Vec<PasskeyDestination>), BrowserError>;
+
     /// Stores a newly registered WebAuthn passkey in the vault and saves it.
     async fn save_passkey(
         &self,
+        destination: Option<(Uuid, u64)>,
         record: PasskeyRecord,
         title: String,
         url: String,
@@ -412,14 +420,71 @@ impl BrowserVaultPort for VaultWorkerBrowserPort {
         .map_err(|_| BrowserError::VaultLocked)
     }
 
+    async fn passkey_destinations(
+        &self,
+        rp_id: &str,
+    ) -> Result<(u64, Vec<PasskeyDestination>), BrowserError> {
+        let rp = rp_id.to_owned();
+        self.run(move |svc| {
+            let db = svc.database()?;
+            let mut rows = Vec::new();
+            collect_destinations(&db.root, db.meta.recycle_bin_uuid, &rp, "", &mut rows);
+            rows.sort_by(|(a, x), (b, y)| b.cmp(a).then_with(|| x.title.cmp(&y.title)));
+            Ok((
+                svc.revision().ok_or(mykeepass_core::VaultError::Locked)?,
+                rows.into_iter().map(|(_, row)| row).collect(),
+            ))
+        })
+        .await
+        .map_err(|_| BrowserError::VaultLocked)
+    }
+
     async fn save_passkey(
         &self,
+        destination: Option<(Uuid, u64)>,
         record: PasskeyRecord,
         title: String,
         url: String,
         group_name: Option<String>,
     ) -> Result<Uuid, BrowserError> {
         self.run(move |svc| {
+            let add_credential = |entry: &mut Entry| {
+                let attrs = record.to_attributes();
+                for (k, v) in attrs.plain {
+                    entry.set_plain_field(k, v);
+                }
+                entry.set_protected_field(
+                    attrs.protected_private_key.0,
+                    SecretString::from(attrs.protected_private_key.1.to_string()),
+                );
+            };
+            if let Some((id, revision)) = destination {
+                use mykeepass_core::VaultError;
+
+                let db = svc.database()?;
+                if svc.revision() != Some(revision) {
+                    return Err(VaultError::InvalidPasskeyDestination(
+                        "The vault changed while choosing an entry. Try registering the passkey again.",
+                    ));
+                }
+                let entry = db.find_entry(id).ok_or(VaultError::EntryNotFound(id))?;
+                if entry.has_passkey() {
+                    return Err(VaultError::InvalidPasskeyDestination(
+                        "The selected entry already contains a passkey.",
+                    ));
+                }
+                let bin_uuid = db.meta.recycle_bin_uuid;
+                if !bin_uuid.is_nil()
+                    && db.find_group(bin_uuid).is_some_and(|bin| bin.find_entry(id).is_some())
+                {
+                    return Err(VaultError::InvalidPasskeyDestination(
+                        "The selected entry is in the Recycle Bin.",
+                    ));
+                }
+                svc.update_entry(id, add_credential)?;
+                svc.save()?;
+                return Ok(id);
+            }
             let (root_uuid, target_group) = {
                 let db = svc.database()?;
                 let recycle_uuid = db
@@ -436,18 +501,11 @@ impl BrowserVaultPort for VaultWorkerBrowserPort {
                 (None, Some(name)) => svc.create_group(root_uuid, name)?,
                 (None, None) => root_uuid,
             };
-            let attrs = record.to_attributes();
             let mut entry = Entry::new();
             entry.set_plain_field(FIELD_TITLE, title);
             entry.set_plain_field(FIELD_USERNAME, record.username.clone());
             entry.set_plain_field(FIELD_URL, url);
-            for (k, v) in attrs.plain {
-                entry.set_plain_field(k, v);
-            }
-            entry.set_protected_field(
-                attrs.protected_private_key.0,
-                SecretString::from(attrs.protected_private_key.1.to_string()),
-            );
+            add_credential(&mut entry);
             let uuid = svc.add_entry(target_group, entry)?;
             svc.save()?;
             Ok(uuid)
@@ -1194,21 +1252,31 @@ impl BrowserProtocolHandler {
             Err(code) => return Ok(passkey_error_response("passkeys-register", code)),
         };
 
+        let (revision, destinations) = self
+            .vault
+            .passkey_destinations(&rp_id)
+            .await
+            .map_err(|e| (ERR_DATABASE_NOT_OPENED, e.to_string()))?;
         // Mandatory explicit user consent before disclosing exclusion matches or creating a passkey.
         let decision = self
             .approval
             .request_approval(ApprovalRequest::PasskeyRegister {
+                destinations: Arc::new(destinations),
                 origin: origin.clone(),
                 rp_id: rp_id.clone(),
                 username: user_name.clone(),
             })
             .await;
-        if !matches!(decision, ApprovalDecision::Approved { .. }) {
-            return Ok(passkey_error_response(
-                "passkeys-register",
-                PASSKEYS_REQUEST_CANCELED,
-            ));
-        }
+        let destination = match decision {
+            ApprovalDecision::Approved { .. } => None,
+            ApprovalDecision::ApprovedPasskey { entry_uuid } => Some((entry_uuid, revision)),
+            ApprovalDecision::Denied => {
+                return Ok(passkey_error_response(
+                    "passkeys-register",
+                    PASSKEYS_REQUEST_CANCELED,
+                ));
+            }
+        };
 
         if !exclude_ids.is_empty() {
             let existing = self
@@ -1275,7 +1343,7 @@ impl BrowserProtocolHandler {
             .map(str::to_owned);
         let title = rp_name.unwrap_or_else(|| rp_id.clone());
         self.vault
-            .save_passkey(record, title, origin, group_name)
+            .save_passkey(destination, record, title, origin, group_name)
             .await
             .map_err(|e| (ERR_PASSKEY_FAILED, e.to_string()))?;
 
@@ -1535,6 +1603,44 @@ fn entry_matches_url(entry: &Entry, target_url: &str, target_host: Option<&str>)
             && !field.value.is_protected()
             && urls_match(field.value.expose(), target_url, target_host)
     })
+}
+
+fn collect_destinations(
+    group: &Group,
+    bin: Uuid,
+    rp: &str,
+    parent: &str,
+    rows: &mut Vec<(bool, PasskeyDestination)>,
+) {
+    if group.uuid == bin {
+        return;
+    }
+    let path = if parent.is_empty() {
+        group.name.clone()
+    } else {
+        format!("{parent} / {}", group.name)
+    };
+    for entry in group.entries.iter().filter(|e| !e.has_passkey()) {
+        let label = |key| {
+            entry
+                .get_field(key)
+                .filter(|v| !v.is_protected())
+                .map(EntryValue::expose)
+                .filter(|s| !s.is_empty())
+        };
+        let account = label(FIELD_USERNAME).unwrap_or("No username");
+        rows.push((
+            entry_matches_url(entry, rp, Some(rp)),
+            PasskeyDestination {
+                entry_uuid: entry.uuid,
+                title: label(FIELD_TITLE).unwrap_or("Untitled").to_owned(),
+                detail: format!("{account} · {path} · {:.8}", entry.uuid.to_string()),
+            },
+        ));
+    }
+    for child in &group.groups {
+        collect_destinations(child, bin, rp, &path, rows);
+    }
 }
 
 fn collect_matching_logins(

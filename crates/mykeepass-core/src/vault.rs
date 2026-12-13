@@ -2,6 +2,9 @@
 //! CRUD with automatic history & recycle bin / tombstone management, binary
 //! attachments, and atomic local persistence.
 
+mod consolidate;
+pub use consolidate::{EntryMerge, MergeConflict, MergePreview};
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -493,7 +496,7 @@ impl VaultService {
     /// Replaces the unlocked in-memory database with a merged [`Database`],
     /// writes a rolling pre-merge backup snapshot (when a [`BackupStore`] is
     /// configured on either the call or the service), and atomically persists
-    /// to disk if a local file path is associated.
+    /// to disk if a local file path is associated. Pathless commits remain dirty.
     ///
     /// Returns the updated local revision counter.
     ///
@@ -524,7 +527,7 @@ impl VaultService {
         }
 
         // Write merged vault atomically to disk if associated with a local path.
-        if let Some(path) = path_opt {
+        if let Some(path) = &path_opt {
             let owned_bytes;
             let to_write = if let Some(bytes) = pre_serialized {
                 bytes
@@ -532,12 +535,12 @@ impl VaultService {
                 owned_bytes = self.encrypt_with_active_credentials(&mut database)?;
                 &owned_bytes
             };
-            mykeepass_kdbx::atomic_write(&path, to_write)?;
+            mykeepass_kdbx::atomic_write(path, to_write)?;
         }
 
         let unlocked = self.state.as_mut().ok_or(VaultError::Locked)?;
         unlocked.database = database;
-        unlocked.dirty = false;
+        unlocked.dirty = path_opt.is_none();
         unlocked.revision = unlocked.revision.wrapping_add(1);
         Ok(unlocked.revision)
     }
@@ -961,30 +964,7 @@ impl VaultService {
     /// Returns [`VaultError::Locked`] or [`VaultError::EntryNotFound`].
     pub fn delete_entry(&mut self, entry_uuid: Uuid, permanent: bool) -> Result<(), VaultError> {
         let unlocked = self.state.as_mut().ok_or(VaultError::Locked)?;
-        let already_in_bin = is_entry_in_recycle_bin(&unlocked.database, entry_uuid);
-        let use_recycle_bin =
-            !permanent && unlocked.database.meta.recycle_bin_enabled && !already_in_bin;
-
-        let (mut entry, old_parent_uuid) =
-            remove_entry_recursive(&mut unlocked.database.root, entry_uuid)
-                .ok_or(VaultError::EntryNotFound(entry_uuid))?;
-
-        let now = VaultTime::now();
-        if use_recycle_bin {
-            let bin_uuid = ensure_recycle_bin(&mut unlocked.database, now);
-            entry.previous_parent_group = Some(old_parent_uuid);
-            entry.times.touch_moved(now);
-            if let Some(bin) = unlocked.database.find_group_mut(bin_uuid) {
-                bin.entries.push(entry);
-            }
-        } else {
-            unlocked.database.deleted_objects.push(DeletedObject {
-                uuid: entry.uuid,
-                deletion_time: now,
-                unknown_elements: Vec::new(),
-            });
-        }
-
+        delete_from_database(&mut unlocked.database, entry_uuid, permanent)?;
         unlocked.mark_dirty();
         Ok(())
     }
@@ -1193,4 +1173,34 @@ fn record_group_tombstones(group: &Group, now: VaultTime, out: &mut Vec<DeletedO
         deletion_time: now,
         unknown_elements: Vec::new(),
     });
+}
+
+fn delete_from_database(
+    db: &mut Database,
+    entry_uuid: Uuid,
+    permanent: bool,
+) -> Result<(), VaultError> {
+    let already_in_bin = is_entry_in_recycle_bin(db, entry_uuid);
+    let use_recycle_bin = !permanent && db.meta.recycle_bin_enabled && !already_in_bin;
+
+    let (mut entry, old_parent_uuid) = remove_entry_recursive(&mut db.root, entry_uuid)
+        .ok_or(VaultError::EntryNotFound(entry_uuid))?;
+
+    let now = VaultTime::now();
+    if use_recycle_bin {
+        let bin_uuid = ensure_recycle_bin(db, now);
+        entry.previous_parent_group = Some(old_parent_uuid);
+        entry.times.touch_moved(now);
+        if let Some(bin) = db.find_group_mut(bin_uuid) {
+            bin.entries.push(entry);
+        }
+    } else {
+        db.deleted_objects.push(DeletedObject {
+            uuid: entry.uuid,
+            deletion_time: now,
+            unknown_elements: Vec::new(),
+        });
+    }
+
+    Ok(())
 }

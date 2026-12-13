@@ -626,6 +626,8 @@ fn software_layouts_about_and_s1_workspace() -> Result<(), Box<dyn std::error::E
     }
     settings_dlg.hide()?;
 
+    render_merge_review()?;
+
     // 7b. Phase 4 Native BrowserApprovalDialog & queue resolution
     {
         let approval_dlg = BrowserApprovalDialog::new()?;
@@ -691,6 +693,49 @@ fn software_layouts_about_and_s1_workspace() -> Result<(), Box<dyn std::error::E
 
         // Passkey selection dialog (PasskeyGet)
         let cand_uuid = uuid::Uuid::from_bytes([0x22; 16]);
+        let register = mykeepass_browser::ApprovalRequest::PasskeyRegister {
+            origin: "https://example.org".into(),
+            rp_id: "example.org".into(),
+            username: "alex@example.org".into(),
+            destinations: std::sync::Arc::new(vec![
+                mykeepass_browser::PasskeyDestination {
+                    entry_uuid: uuid::Uuid::new_v4(),
+                    title: "Example account".into(),
+                    detail: "alex@example.org · Personal / Logins · 152db162".into(),
+                },
+                mykeepass_browser::PasskeyDestination {
+                    entry_uuid: uuid::Uuid::new_v4(),
+                    title: "Example team".into(),
+                    detail: "team@example.org · Work · 6ca218a1".into(),
+                },
+            ]),
+        };
+        mykeepass_app::browser_ui::present_approval_dialog(&approval_dlg, &register);
+        assert!(approval_dlg.get_approval_options_selectable());
+        assert_eq!(approval_dlg.get_approval_selected(), 0);
+        assert_eq!(approval_dlg.get_approval_options().row_count(), 3);
+        approval_dlg.set_approval_selected(1);
+        approval_dlg.show()?;
+        capture("passkey-destination", &render(&approval_win, 500, 365))?;
+        approval_dlg.hide()?;
+
+        let mut no_destinations = register;
+        if let mykeepass_browser::ApprovalRequest::PasskeyRegister { destinations, .. } =
+            &mut no_destinations
+        {
+            *destinations = std::sync::Arc::default();
+        }
+        mykeepass_app::browser_ui::present_approval_dialog(&approval_dlg, &no_destinations);
+        let options = approval_dlg.get_approval_options();
+        assert_eq!(options.row_count(), 1);
+        assert_eq!(
+            options
+                .row_data(0)
+                .ok_or("Missing new-entry option")?
+                .sublabel,
+            "No eligible existing entries in this vault"
+        );
+
         let req = mykeepass_browser::ApprovalRequest::PasskeyGet {
             origin: "https://github.com".to_owned(),
             rp_id: "github.com".to_owned(),
@@ -895,5 +940,40 @@ fn software_layouts_about_and_s1_workspace() -> Result<(), Box<dyn std::error::E
     assert_eq!(tray_locked.sync_label, "Locked");
 
     ui.hide()?;
+    Ok(())
+}
+
+fn render_merge_review() -> Result<(), Box<dyn std::error::Error>> {
+    let mut vault = VaultService::new();
+    vault.create_with_config(
+        "Demo",
+        DatabaseConfig::fast_test_v4_1(),
+        MasterCredentials::from_password("demo"),
+    );
+    let root = vault.database()?.root.uuid;
+    let mut first = Entry::new();
+    first.set_plain_field(FIELD_TITLE, "Example account");
+    first.set_plain_field(FIELD_USERNAME, "alex@example.org");
+    first.set_plain_field(FIELD_URL, "https://example.org/login");
+    let mut second = Entry::new();
+    second.set_plain_field(FIELD_TITLE, "Example passkey");
+    second.set_plain_field(FIELD_USERNAME, "alex@example.org");
+    second.set_plain_field(FIELD_URL, "https://example.org");
+    let keep = vault.add_entry(root, first)?;
+    let remove = vault.add_entry(root, second)?;
+    let dialog = mykeepass_slint_view::MergeDialog::new()?;
+    let window = take_last_window()?;
+    mykeepass_app::merge_ui::populate(&dialog, vault.preview_merge(keep, remove)?);
+    assert_eq!(dialog.get_remaining(), 2);
+    dialog.invoke_choose(0, 0);
+    assert_eq!(dialog.get_remaining(), 2);
+    dialog.invoke_choose(0, 2);
+    dialog.invoke_choose(0, 1);
+    assert_eq!(dialog.get_remaining(), 1);
+    dialog.invoke_choose(1, 2);
+    assert_eq!(dialog.get_remaining(), 0);
+    dialog.show()?;
+    capture("merge-review", &render(&window, 580, 460))?;
+    dialog.hide()?;
     Ok(())
 }

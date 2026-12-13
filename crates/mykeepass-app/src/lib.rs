@@ -6,6 +6,7 @@
 
 pub mod browser_ui;
 pub mod cli;
+pub mod merge_ui;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -198,6 +199,8 @@ struct DetailSecrets {
 /// Native secondary OS dialog windows owned on the UI thread.
 #[derive(Default)]
 pub struct DialogWindows {
+    merge: RefCell<Option<mykeepass_slint_view::MergeDialog>>,
+    merge_request: Cell<Option<u64>>,
     settings: RefCell<Option<SettingsDialog>>,
     generator: RefCell<Option<GeneratorDialog>>,
     about: RefCell<Option<AboutDialog>>,
@@ -318,6 +321,10 @@ impl DialogWindows {
 
     /// Hides all open secondary dialog windows and clears any generated secret text.
     pub fn hide_all(&self) {
+        self.merge_request.set(None);
+        if let Some(dialog) = self.merge.take() {
+            let _ = dialog.hide();
+        }
         self.feedback_timer.stop();
         self.detail_secrets.borrow_mut().take();
         if let Some(settings) = self.settings.borrow().as_ref() {
@@ -593,6 +600,8 @@ pub fn apply_workspace_page(ui: &AppWindow, page: &WorkspacePage) {
 /// Clears all secret inputs, revealed passwords, and decrypted workspace models
 /// from the Slint view on lock or session reset.
 pub fn clear_workspace_secrets(ui: &AppWindow) {
+    ui.set_merge_target("".into());
+    ui.set_merge_title("".into());
     ui.set_form_password("".into());
     ui.set_form_webdav_secret("".into());
     ui.set_form_webdav_ca_path("".into());
@@ -1502,6 +1511,8 @@ pub fn wire_callbacks(
         });
     }
 
+    merge_ui::wire(ui, controller, dialogs);
+
     // S2: Delete selected entry
     {
         let weak = ui.as_weak();
@@ -2064,6 +2075,23 @@ pub fn handle_event(
                     }
                 }
                 Err(error) => ui.set_error(error.into()),
+            }
+        }
+        AppEvent::MergeReviewed {
+            epoch,
+            op_id,
+            result,
+        } => {
+            if epoch == controller.session_epoch()
+                && ui.get_screen() == "workspace"
+                && dialogs.merge_request.get() == Some(op_id)
+            {
+                dialogs.merge_request.set(None);
+                if let Err(error) = result
+                    .and_then(|preview| merge_ui::show(ui, controller, dialogs, preview, epoch))
+                {
+                    ui.set_error(error.into());
+                }
             }
         }
         AppEvent::WorkspaceProjected { epoch, page, .. } => {

@@ -59,6 +59,17 @@ pub struct PasskeyCandidate {
     pub username: String,
 }
 
+/// Non-secret destination for a newly registered credential.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PasskeyDestination {
+    /// Stable vault identity.
+    pub entry_uuid: Uuid,
+    /// Entry title.
+    pub title: String,
+    /// Group path and account.
+    pub detail: String,
+}
+
 /// Action requiring explicit user confirmation in the desktop UI.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApprovalRequest {
@@ -91,6 +102,8 @@ pub enum ApprovalRequest {
     },
     /// Browser extension requests creating a new WebAuthn passkey.
     PasskeyRegister {
+        /// Eligible entries in the pinned vault, site matches first.
+        destinations: std::sync::Arc<Vec<PasskeyDestination>>,
         /// Browser origin (e.g. `https://github.com`).
         origin: String,
         /// Relying Party ID (e.g. `github.com`).
@@ -117,9 +130,9 @@ pub enum ApprovalDecision {
         /// Confirmed association name for `Associate` requests.
         association_name: Option<String>,
     },
-    /// Approved a specific passkey entry UUID (used by `PasskeyGet`).
+    /// Approved a specific passkey entry UUID for registration or assertion.
     ApprovedPasskey {
-        /// Selected entry UUID to sign with.
+        /// Selected entry UUID to save to or sign with.
         entry_uuid: Uuid,
     },
     /// Explicitly denied or timed out / cancelled by lock.
