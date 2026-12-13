@@ -38,6 +38,8 @@ use crate::services::{
     MemoryClipboardPort, PickedBytes,
 };
 
+use crate::session_keys::SessionKeys;
+
 /// Maximum registry rows delivered in one startup page.
 pub const REGISTRY_PAGE_SIZE: usize = 200;
 
@@ -261,6 +263,11 @@ pub enum AppCommand {
         /// Optional WebDAV password/token.
         webdav_secret: SecretString,
     },
+    /// Reopen a registered vault from its OS-session keyring entry.
+    UnlockWithSessionKey {
+        /// Managed vault ID.
+        vault_id: String,
+    },
     /// Use the platform-sealed password to unlock the private copy.
     UnlockWithBiometric {
         /// Managed vault ID.
@@ -288,6 +295,8 @@ pub enum AppCommand {
     },
     /// Lock the active vault (or cancel an in-flight unlock) and drop decrypted state.
     LockVault,
+    /// Lock after application inactivity and retain any current OS-session key.
+    IdleLockVault,
     /// Create a new subgroup under `parent_uuid` and autosave.
     CreateGroup {
         /// Parent group UUID.
@@ -708,6 +717,13 @@ enum MutationSelection {
     Clear,
 }
 
+#[derive(Clone, Copy)]
+enum LockReason {
+    Explicit,
+    Idle,
+    OsSession,
+}
+
 struct ActiveSession {
     vault: Arc<AsyncMutex<VaultService>>,
     cache: Arc<StdMutex<ProjectionCache>>,
@@ -750,6 +766,7 @@ pub struct AppController {
     runtime: Option<tokio::runtime::Runtime>,
     paths: AppPaths,
     secret_store: Arc<dyn SecretStore>,
+    session_keys: Arc<SessionKeys>,
     backup_store: Arc<dyn BackupStore>,
     clipboard: Arc<StdMutex<ClipboardTracker>>,
     biometrics: Option<Arc<dyn BiometricGate>>,
@@ -763,7 +780,6 @@ pub struct AppController {
     next_op_id: Arc<AtomicU64>,
     latest_query_id: Arc<AtomicU64>,
     unlock_in_flight: Arc<AtomicBool>,
-    unlock_cancelled: Arc<AtomicBool>,
     lock_in_flight: Arc<AtomicBool>,
     pending_lock_save: Arc<StdMutex<Option<VaultWorker>>>,
     file_writes: Arc<AsyncMutex<()>>,
@@ -802,6 +818,7 @@ impl AppController {
         Ok(Self {
             runtime: Some(runtime),
             paths: config.paths,
+            session_keys: Arc::new(SessionKeys::new(Arc::clone(&config.secret_store))),
             secret_store: config.secret_store,
             backup_store,
             clipboard: Arc::new(StdMutex::new(ClipboardTracker::new(clipboard_port))),
@@ -816,7 +833,6 @@ impl AppController {
             next_op_id: Arc::new(AtomicU64::new(1)),
             latest_query_id: Arc::new(AtomicU64::new(0)),
             unlock_in_flight: Arc::new(AtomicBool::new(false)),
-            unlock_cancelled: Arc::new(AtomicBool::new(false)),
             lock_in_flight: Arc::new(AtomicBool::new(false)),
             pending_lock_save: Arc::new(StdMutex::new(None)),
             file_writes: Arc::new(AsyncMutex::new(())),
@@ -859,10 +875,20 @@ impl AppController {
         self.session_epoch.load(Ordering::Acquire)
     }
 
-    /// Returns the configured OS biometric gate, if any.
+    /// Reports whether a key can be tried for this registered vault without opening the keyring.
     #[must_use]
-    pub fn biometric_gate(&self) -> Option<Arc<dyn BiometricGate>> {
-        self.biometrics.clone()
+    pub fn has_session_key(&self, vault_id: &str) -> bool {
+        self.session_keys.has_key(vault_id)
+    }
+
+    /// Applies the OS session state. A locked or unavailable monitor revokes the
+    /// cache immediately and locks any open vault.
+    pub fn set_os_session_unlocked(&self, unlocked: bool) {
+        if unlocked {
+            self.session_keys.enable();
+        } else {
+            self.spawn_lock(LockReason::OsSession);
+        }
     }
 
     /// Returns a handle to the controller's Tokio runtime, if still active.
@@ -958,6 +984,13 @@ impl AppController {
                 keyfile.map(KeyFileSource::Scoped),
                 webdav_secret,
             ),
+            AppCommand::UnlockWithSessionKey { vault_id } => self.spawn_open_managed(
+                op_id,
+                ManagedVaultTarget::SessionKey { vault_id },
+                SecretString::default(),
+                None,
+                SecretString::default(),
+            ),
             AppCommand::UnlockWithBiometric { vault_id } => {
                 self.spawn_open_managed(
                     op_id,
@@ -988,7 +1021,8 @@ impl AppController {
                     initial: false,
                 },
             ),
-            AppCommand::LockVault => self.spawn_lock(),
+            AppCommand::LockVault => self.spawn_lock(LockReason::Explicit),
+            AppCommand::IdleLockVault => self.spawn_lock(LockReason::Idle),
             AppCommand::CreateGroup { parent_uuid, name } => {
                 self.spawn_mutation(op_id, MutationSelection::Keep, move |vault| {
                     let trimmed = name.trim();
@@ -1287,6 +1321,8 @@ impl AppController {
         keyfile: Option<KeyFileSource>,
         webdav_secret: SecretString,
     ) {
+        // Capture before admission so a concurrent lock invalidates this open.
+        let epoch = self.session_epoch();
         if self.lock_in_flight.load(Ordering::Acquire)
             || self
                 .pending_lock_save
@@ -1314,21 +1350,18 @@ impl AppController {
             return;
         }
 
-        let epoch = self.session_epoch();
-        let cancelled = Arc::new(AtomicBool::new(false));
-        self.unlock_cancelled.store(false, Ordering::Release);
-
         let paths = self.paths.clone();
         let secret_store = Arc::clone(&self.secret_store);
         let backup_store = Arc::clone(&self.backup_store);
         let document_storage = self.document_storage.clone();
         let biometric_secrets = self.biometric_secrets.clone();
+        let session_keys = Arc::clone(&self.session_keys);
+        let key_generation = session_keys.generation();
         let auto_sync = self.auto_sync;
         let foreground = self.sync_foreground.subscribe();
         let use_fast_test_kdf = self.use_fast_test_kdf;
         let session_epoch = Arc::clone(&self.session_epoch);
         let unlock_in_flight = Arc::clone(&self.unlock_in_flight);
-        let shared_cancelled = Arc::clone(&self.unlock_cancelled);
         let active_session = Arc::clone(&self.active_session);
         let sink = Arc::clone(&self.sink);
 
@@ -1340,12 +1373,12 @@ impl AppController {
                 keyfile,
                 webdav_secret,
                 biometric_secrets,
+                session_keys,
+                key_generation,
                 secret_store: Arc::clone(&secret_store),
                 backup_store,
                 document_storage: document_storage.clone(),
                 use_fast_test_kdf,
-                cancelled: Arc::clone(&cancelled),
-                shared_cancelled: Arc::clone(&shared_cancelled),
                 expected_epoch: epoch,
                 session_epoch: Arc::clone(&session_epoch),
             })
@@ -1355,10 +1388,7 @@ impl AppController {
 
             // If a lock/reset happened while we were unlocking, discard the decrypted vault
             // without ever publishing it into active_session or the UI.
-            if session_epoch.load(Ordering::Acquire) != epoch
-                || shared_cancelled.load(Ordering::Acquire)
-                || cancelled.load(Ordering::Acquire)
-            {
+            if session_epoch.load(Ordering::Acquire) != epoch {
                 if let Ok((session, _)) = outcome {
                     let _ = session.shutdown_tx.send(true);
                     let _ = VaultWorker::new(session.vault)
@@ -1480,12 +1510,25 @@ impl AppController {
         });
     }
 
-    fn spawn_lock(&self) {
-        if self.lock_in_flight.swap(true, Ordering::AcqRel) {
+    fn spawn_lock(&self, reason: LockReason) {
+        let already_locking = self.lock_in_flight.swap(true, Ordering::AcqRel);
+        let revoked = match reason {
+            LockReason::Explicit => self.session_keys.revoke(false),
+            LockReason::OsSession => self.session_keys.revoke(true),
+            LockReason::Idle => Vec::new(),
+        };
+        // Revocation already dropped the process shares. A blocked keyring must
+        // never delay saving the vault, clearing the clipboard or hiding the UI.
+        if !revoked.is_empty()
+            && let Some(runtime) = &self.runtime
+        {
+            let session_keys = Arc::clone(&self.session_keys);
+            runtime.spawn_blocking(move || session_keys.delete(revoked));
+        }
+        if already_locking {
             return;
         }
         let new_epoch = self.session_epoch.fetch_add(1, Ordering::AcqRel) + 1;
-        self.unlock_cancelled.store(true, Ordering::Release);
 
         let previous = self
             .active_session
@@ -2258,6 +2301,7 @@ impl AppController {
     fn spawn_remove_vault(&self, op_id: u64, vault_id: String, force_unsynced: bool) {
         let managed_dir = self.paths.managed_dir.clone();
         let sink = Arc::clone(&self.sink);
+        let session_keys = Arc::clone(&self.session_keys);
         self.spawn_task(async move {
             let result = tokio::task::spawn_blocking(move || {
                 let store = ManagedVaultStore::open(managed_dir).map_err(|e| e.to_string())?;
@@ -2280,6 +2324,7 @@ impl AppController {
                     );
                 }
                 store.remove(&record.id).map_err(|e| e.to_string())?;
+                session_keys.forget(&record.id);
                 Ok::<_, String>(record.id)
             })
             .await
@@ -2587,6 +2632,11 @@ pub enum ManagedVaultTarget {
         /// Download and verify the private copy if it is missing.
         recover: bool,
     },
+    /// Unlock the private offline copy using the OS-session cache.
+    SessionKey {
+        /// Registry identifier.
+        vault_id: String,
+    },
     /// Unseal a password with the OS and unlock offline.
     Biometric {
         /// Registry identifier.
@@ -2604,22 +2654,16 @@ struct OpenManagedParams {
     kind: ManagedVaultTarget,
     password: SecretString,
     keyfile: Option<KeyFileSource>,
+    session_keys: Arc<SessionKeys>,
+    key_generation: Option<u64>,
     biometric_secrets: Option<Arc<dyn SecretStore>>,
     webdav_secret: SecretString,
     secret_store: Arc<dyn SecretStore>,
     backup_store: Arc<dyn BackupStore>,
     document_storage: Option<Arc<dyn DocumentStorageFactory>>,
     use_fast_test_kdf: bool,
-    cancelled: Arc<AtomicBool>,
-    shared_cancelled: Arc<AtomicBool>,
     expected_epoch: u64,
     session_epoch: Arc<AtomicU64>,
-}
-
-fn is_cancelled(params: &OpenManagedParams) -> bool {
-    params.cancelled.load(Ordering::Acquire)
-        || params.shared_cancelled.load(Ordering::Acquire)
-        || params.session_epoch.load(Ordering::Acquire) != params.expected_epoch
 }
 
 fn provider_label_for(binding: &StorageBinding) -> String {
@@ -2691,7 +2735,12 @@ async fn run_open_managed(
     params: OpenManagedParams,
 ) -> Result<(ActiveSession, OpenedVaultSummary), String> {
     let biometric = matches!(params.kind, ManagedVaultTarget::Biometric { .. });
-    if !biometric && params.password.expose_secret().is_empty() && params.keyfile.is_none() {
+    let from_cache = matches!(params.kind, ManagedVaultTarget::SessionKey { .. });
+    if !biometric
+        && !from_cache
+        && params.password.expose_secret().is_empty()
+        && params.keyfile.is_none()
+    {
         return Err("Please enter a master password or select a keyfile".into());
     }
 
@@ -2702,7 +2751,8 @@ async fn run_open_managed(
     );
     let existing_id = match &params.kind {
         ManagedVaultTarget::UnlockRegistered { vault_id, .. }
-        | ManagedVaultTarget::Biometric { vault_id } => Some(vault_id.clone()),
+        | ManagedVaultTarget::Biometric { vault_id }
+        | ManagedVaultTarget::SessionKey { vault_id } => Some(vault_id.clone()),
         _ => None,
     };
 
@@ -2719,9 +2769,9 @@ async fn run_open_managed(
             let binding = build_storage_binding(destination.clone())?;
             (None, Some(binding))
         }
-        ManagedVaultTarget::UnlockRegistered { .. } | ManagedVaultTarget::Biometric { .. } => {
-            (None, None)
-        }
+        ManagedVaultTarget::UnlockRegistered { .. }
+        | ManagedVaultTarget::Biometric { .. }
+        | ManagedVaultTarget::SessionKey { .. } => (None, None),
     };
 
     let managed_dir = params.paths.managed_dir.clone();
@@ -2842,14 +2892,16 @@ async fn run_open_managed(
         prepared = Some((provider, remote_path));
     }
 
-    if is_cancelled(&params) {
+    if params.session_epoch.load(Ordering::Acquire) != params.expected_epoch {
         return Err("Opening cancelled".into());
     }
 
     let working_path = store.working_path(&record.id).map_err(|e| e.to_string())?;
-    let password = params.password.clone();
+    let password = params.password;
     let keyfile = params.keyfile;
     let biometric_store = params.biometric_secrets;
+    let session_keys = params.session_keys;
+    let key_generation = params.key_generation;
     let secrets = params.secret_store;
     let vault_id = record.id.clone();
     let backup = Arc::clone(&params.backup_store);
@@ -2861,8 +2913,6 @@ async fn run_open_managed(
     let store_copy = store.clone();
     let mut record_copy = record.clone();
     let vault_name_for_create = record.name.clone();
-    let cancelled = Arc::clone(&params.cancelled);
-    let shared_cancelled = Arc::clone(&params.shared_cancelled);
     let expected_epoch = params.expected_epoch;
     let session_epoch = Arc::clone(&params.session_epoch);
 
@@ -2883,7 +2933,14 @@ async fn run_open_managed(
             if session_epoch.load(Ordering::Acquire) != expected_epoch {
                 return Err("Opening cancelled".into());
             }
-            let mut credentials = MasterCredentials::new();
+            let mut credentials = if from_cache {
+                let material = key_generation
+                    .and_then(|generation| session_keys.get(&vault_id, generation))
+                    .ok_or("Session unlock is unavailable. Enter your vault credentials.")?;
+                MasterCredentials::from_composite_material(material)
+            } else {
+                MasterCredentials::new()
+            };
             if !password.expose_secret().is_empty() {
                 credentials = credentials.with_password(password);
             }
@@ -2910,18 +2967,17 @@ async fn run_open_managed(
                     let res = vault.open_staged_file(&staging, working_path, credentials);
                     let _ = std::fs::remove_file(staging);
                     res.map_err(|e| e.to_string())?;
-                } else {
-                    vault
-                        .open_file(&working_path, credentials)
-                        .map_err(|e| e.to_string())?;
+                } else if let Err(error) = vault.open_file(&working_path, credentials) {
+                    if from_cache {
+                        session_keys.forget(&vault_id);
+                        return Err("Session unlock failed. Enter your vault credentials.".into());
+                    }
+                    return Err(error.to_string());
                 }
                 "Vault unlocked"
             };
 
-            if cancelled.load(Ordering::Acquire)
-                || shared_cancelled.load(Ordering::Acquire)
-                || session_epoch.load(Ordering::Acquire) != expected_epoch
-            {
+            if session_epoch.load(Ordering::Acquire) != expected_epoch {
                 vault.lock();
                 return Err("Opening cancelled".into());
             }
@@ -2945,6 +3001,13 @@ async fn run_open_managed(
                 auth.save(secrets.as_ref())?;
             }
             store_copy.save(&record_copy).map_err(|e| e.to_string())?;
+
+            if !from_cache
+                && let Some(generation) = key_generation
+                && let Some(material) = vault.cacheable_composite_material()
+            {
+                session_keys.save(&vault_id, material, generation);
+            }
 
             let managed = ManagedSync {
                 store: store_copy,

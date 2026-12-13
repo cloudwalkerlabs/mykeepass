@@ -21,6 +21,8 @@ use zeroize::Zeroizing;
 #[derive(Default)]
 struct MemorySecretStore {
     map: Mutex<HashMap<String, Vec<u8>>>,
+    deletion_gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    deleted: tokio::sync::Notify,
 }
 
 impl SecretStore for MemorySecretStore {
@@ -46,7 +48,17 @@ impl SecretStore for MemorySecretStore {
             .map
             .lock()
             .map_err(|_| PlatformError::Unavailable("lock poisoned".into()))?;
+        if let Some(gate) = self
+            .deletion_gate
+            .lock()
+            .ok()
+            .and_then(|mut gate| gate.take())
+        {
+            gate.recv_timeout(Duration::from_secs(10))
+                .map_err(|_| PlatformError::Unavailable("deletion stalled".into()))?;
+        }
         guard.remove(key);
+        self.deleted.notify_one();
         Ok(())
     }
 }
@@ -613,9 +625,10 @@ async fn scoped_keyfile_unlocks_keepassxc_fixture_and_blocks_biometric_enrollmen
 async fn sealed_quick_unlock_uses_the_verified_password_and_falls_back_after_cancellation()
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
+    let keys = Arc::new(MemorySecretStore::default());
     let mut config = ControllerConfig::new(
         AppPaths::from_data_dir(dir.path().join("data")),
-        Arc::new(MemorySecretStore::default()),
+        keys.clone(),
     );
     config.biometrics = Some(Arc::new(FakeBiometrics {
         available: true,
@@ -653,6 +666,7 @@ async fn sealed_quick_unlock_uses_the_verified_password_and_falls_back_after_can
     assert!(matches!(recv_timeout(&mut rx).await?,
         AppEvent::BiometricStatusUpdated { result: Ok(status), .. } if status.enrolled
     ));
+    controller.set_os_session_unlocked(true);
     sealed.cancelled.store(true, Ordering::Release);
     controller.submit(AppCommand::UnlockWithBiometric {
         vault_id: vault_id.clone(),
@@ -662,12 +676,47 @@ async fn sealed_quick_unlock_uses_the_verified_password_and_falls_back_after_can
     ));
     assert!(controller.active_vault().is_none());
 
+    assert!(!controller.has_session_key(&vault_id));
     sealed.cancelled.store(false, Ordering::Release);
-    controller.submit(AppCommand::UnlockWithBiometric { vault_id });
+    controller.submit(AppCommand::UnlockWithBiometric {
+        vault_id: vault_id.clone(),
+    });
     assert!(matches!(
         recv_timeout(&mut rx).await?,
         AppEvent::VaultOpened { result: Ok(_), .. }
     ));
+
+    // An idle lock preserves the session key even if a new OS prompt would fail.
+    sealed.cancelled.store(true, Ordering::Release);
+    controller.submit(AppCommand::IdleLockVault);
+    assert!(matches!(
+        recv_timeout(&mut rx).await?,
+        AppEvent::VaultLocked { result: Ok(_), .. }
+    ));
+    assert!(controller.has_session_key(&vault_id));
+    controller.submit(AppCommand::UnlockWithSessionKey {
+        vault_id: vault_id.clone(),
+    });
+    assert!(matches!(
+        recv_timeout(&mut rx).await?,
+        AppEvent::VaultOpened { result: Ok(_), .. }
+    ));
+
+    // Losing the keyring share must stop repeated automatic unlock attempts.
+    controller.submit(AppCommand::IdleLockVault);
+    assert!(matches!(
+        recv_timeout(&mut rx).await?,
+        AppEvent::VaultLocked { result: Ok(_), .. }
+    ));
+    keys.delete_secret(&format!("session-master-key:{vault_id}"))?;
+    controller.submit(AppCommand::UnlockWithSessionKey {
+        vault_id: vault_id.clone(),
+    });
+    assert!(matches!(
+        recv_timeout(&mut rx).await?,
+        AppEvent::VaultOpened { result: Err(_), .. }
+    ));
+    assert!(!controller.has_session_key(&vault_id));
     Ok(())
 }
 
@@ -795,5 +844,98 @@ async fn background_auto_sync_handles_local_edits_and_external_file_changes()
             break;
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn session_key_reopens_a_password_and_keyfile_vault_until_explicit_or_os_lock()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let paths = AppPaths::from_data_dir(dir.path().join("data"));
+    let keys = Arc::new(MemorySecretStore::default());
+    let mut config = ControllerConfig::new(paths, keys.clone());
+    config.use_fast_test_kdf = true;
+    config.auto_sync.enabled = false;
+    let (controller, mut events) = AppController::with_channel(config)?;
+    controller.set_os_session_unlocked(true);
+
+    let keyfile = dir.path().join("test.keyx");
+    let (_, xml) = mykeepass_kdbx::KeyFile::generate_v2();
+    std::fs::write(&keyfile, xml)?;
+    controller.submit(AppCommand::CreateManagedVault {
+        name: "Session test".into(),
+        destination: StorageDestination::LocalFile(dir.path().join("test.kdbx")),
+        password: SecretString::from("test-password"),
+        keyfile: Some(keyfile.clone()),
+        webdav_secret: SecretString::default(),
+    });
+    let AppEvent::VaultOpened {
+        result: Ok(vault), ..
+    } = recv_timeout(&mut events).await?
+    else {
+        return Err("expected successful vault creation".into());
+    };
+    let vault_id = vault.vault_id;
+    let keyring_entry = format!("session-master-key:{vault_id}");
+    assert!(controller.has_session_key(&vault_id));
+    assert!(keys.get_secret(&keyring_entry)?.is_some());
+
+    controller.submit(AppCommand::IdleLockVault);
+    assert!(matches!(
+        recv_timeout(&mut events).await?,
+        AppEvent::VaultLocked { result: Ok(_), .. }
+    ));
+    assert!(controller.has_session_key(&vault_id));
+
+    controller.submit(AppCommand::UnlockWithSessionKey {
+        vault_id: vault_id.clone(),
+    });
+    assert!(matches!(
+        recv_timeout(&mut events).await?,
+        AppEvent::VaultOpened { result: Ok(_), .. }
+    ));
+
+    // The lock receipt must not depend on the OS keyring responding.
+    let (release, gate) = std::sync::mpsc::channel();
+    *keys.deletion_gate.lock().map_err(|_| "gate poisoned")? = Some(gate);
+    controller.submit(AppCommand::LockVault);
+    assert!(!controller.has_session_key(&vault_id));
+    assert!(matches!(
+        recv_timeout(&mut events).await?,
+        AppEvent::VaultLocked { result: Ok(_), .. }
+    ));
+    release.send(())?;
+    tokio::time::timeout(Duration::from_secs(3), keys.deleted.notified()).await?;
+    assert!(keys.get_secret(&keyring_entry)?.is_none());
+
+    controller.submit(AppCommand::UnlockWithSessionKey {
+        vault_id: vault_id.clone(),
+    });
+    assert!(matches!(
+        recv_timeout(&mut events).await?,
+        AppEvent::VaultOpened { result: Err(_), .. }
+    ));
+    controller.submit(AppCommand::UnlockRegisteredVault {
+        vault_id: vault_id.clone(),
+        password: SecretString::from("test-password"),
+        keyfile: Some(keyfile),
+        webdav_secret: SecretString::default(),
+        recover: false,
+    });
+    assert!(matches!(
+        recv_timeout(&mut events).await?,
+        AppEvent::VaultOpened { result: Ok(_), .. }
+    ));
+
+    controller.set_os_session_unlocked(false);
+    assert!(!controller.has_session_key(&vault_id));
+    assert!(matches!(
+        recv_timeout(&mut events).await?,
+        AppEvent::VaultLocked { result: Ok(_), .. }
+    ));
+    controller.set_os_session_unlocked(true);
+    assert!(!controller.has_session_key(&vault_id));
+    tokio::time::timeout(Duration::from_secs(3), keys.deleted.notified()).await?;
+    assert!(keys.get_secret(&keyring_entry)?.is_none());
     Ok(())
 }

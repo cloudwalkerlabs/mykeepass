@@ -109,6 +109,8 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["NSAppl
 futures-core = "0.3"
 mundy = { version = "0.2", default-features = false, features = ["color-scheme"] }
 rfd = "0.17"
+# Reviewed in docs/DEPENDENCY_SECURITY.md. Recheck before upgrading.
+rightkit-power = "=0.1.0"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tray-icon = { version = "0.25", default-features = false }
 slint = { version = "=1.16.1", default-features = false, features = ["std", "compat-1-2"] }

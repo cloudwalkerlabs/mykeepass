@@ -207,6 +207,7 @@ pub struct DialogWindows {
     quit_pending: std::cell::Cell<bool>,
     lock_failed: std::cell::Cell<bool>,
     detail_secrets: RefCell<Option<DetailSecrets>>,
+    query_state: Rc<RefCell<QueryState>>,
 }
 
 impl DialogWindows {
@@ -298,6 +299,21 @@ impl DialogWindows {
         use_secret: impl FnOnce(&SecretString),
     ) {
         self.with_detail_secrets(ui, controller, |password, _| use_secret(password));
+    }
+
+    fn clear_for_lock(&self, ui: &AppWindow) {
+        *self.query_state.borrow_mut() = QueryState::default();
+        self.deny_browser_approvals();
+        self.hide_all();
+        clear_workspace_secrets(ui);
+        ui.set_screen("startup".into());
+    }
+
+    /// Hide decrypted data immediately while the controller finishes locking.
+    pub fn show_locking(&self, ui: &AppWindow) {
+        self.clear_for_lock(ui);
+        ui.set_busy_message("Locking vault…".into());
+        ui.set_busy(true);
     }
 
     /// Hides all open secondary dialog windows and clears any generated secret text.
@@ -678,12 +694,29 @@ pub fn apply_opened_vault(ui: &AppWindow, summary: &OpenedVaultSummary) {
     ui.set_form_webdav_secret("".into());
     ui.set_unlock_password("".into());
     ui.set_unlock_webdav_secret("".into());
+    ui.set_selected_vault_id(summary.vault_id.clone().into());
+    ui.set_selected_vault_name(summary.vault_name.clone().into());
+    ui.set_selected_vault_provider(summary.provider_label.clone().into());
+    ui.set_unlock_recover(false);
+    ui.set_selected_vault_missing_copy(false);
+    ui.set_unlock_keyfile("".into());
+    ui.set_unlock_use_keyfile(false);
+    ui.set_unlock_show_password(false);
     ui.set_error("".into());
     ui.set_vault_provider_label(summary.provider_label.clone().into());
     ui.set_notice(summary.notice.clone().into());
     apply_sync_status(ui, None, &summary.sync_status);
     apply_workspace_page(ui, &summary.workspace);
     ui.set_screen("workspace".into());
+}
+
+fn try_session_unlock(ui: &AppWindow, controller: &AppController) {
+    let vault_id = ui.get_selected_vault_id().to_string();
+    if !ui.get_busy() && !ui.get_unlock_recover() && controller.has_session_key(&vault_id) {
+        ui.set_busy_message("Decrypting vault…".into());
+        ui.set_busy(true);
+        controller.submit(AppCommand::UnlockWithSessionKey { vault_id });
+    }
 }
 
 /// Load the first startup registry page on a worker.
@@ -728,7 +761,7 @@ pub fn wire_callbacks(
     dialogs: &Rc<DialogWindows>,
     paths: &AppPaths,
 ) {
-    let query_state = Rc::new(RefCell::new(QueryState::default()));
+    let query_state = Rc::clone(&dialogs.query_state);
     let onboarding_generation = Rc::new(Cell::new(0_u64));
     let manifest_installer = browser_ui::manifest_installer_for_paths(paths);
 
@@ -991,6 +1024,7 @@ pub fn wire_callbacks(
     // Choose returning vault from registry
     {
         let weak = ui.as_weak();
+        let ctrl = Arc::clone(controller);
         ui.on_choose_vault(move |id, name, provider, offline_present| {
             if let Some(ui) = weak.upgrade() {
                 ui.set_error("".into());
@@ -1005,6 +1039,7 @@ pub fn wire_callbacks(
                 ui.set_unlock_keyfile("".into());
                 ui.set_unlock_show_password(false);
                 ui.set_screen("unlock".into());
+                try_session_unlock(&ui, &ctrl);
             }
         });
     }
@@ -1141,17 +1176,10 @@ pub fn wire_callbacks(
     {
         let weak = ui.as_weak();
         let ctrl = Arc::clone(controller);
-        let qs = Rc::clone(&query_state);
         let dialogs = Rc::clone(dialogs);
         ui.on_lock_vault(move || {
-            *qs.borrow_mut() = QueryState::default();
-            dialogs.deny_browser_approvals();
-            dialogs.hide_all();
             if let Some(ui) = weak.upgrade() {
-                clear_workspace_secrets(&ui);
-                ui.set_screen("startup".into());
-                ui.set_busy_message("Locking vault…".into());
-                ui.set_busy(true);
+                dialogs.show_locking(&ui);
             }
             ctrl.submit(AppCommand::LockVault);
         });
@@ -1973,6 +2001,9 @@ pub fn handle_event(
                     *dialogs.active_storage.borrow_mut() = Some(summary.storage.clone());
                     dialogs.bind_detail_secrets(epoch, &summary.workspace);
                     apply_opened_vault(ui, &summary);
+                    if let Some(bridge) = dialogs.browser_bridge.borrow().as_ref() {
+                        bridge.notify_vault_status(true);
+                    }
                 }
                 Err(error) => ui.set_error(error.into()),
             }
@@ -1989,10 +2020,10 @@ pub fn handle_event(
                 return;
             }
             *dialogs.active_storage.borrow_mut() = None;
-            dialogs.deny_browser_approvals();
-            dialogs.hide_all();
-            clear_workspace_secrets(ui);
-            ui.set_screen("startup".into());
+            if let Some(bridge) = dialogs.browser_bridge.borrow().as_ref() {
+                bridge.notify_vault_status(false);
+            }
+            dialogs.clear_for_lock(ui);
             let quitting = dialogs.quit_pending.replace(false);
             dialogs.lock_failed.set(result.is_err());
             ui.set_lock_cleanup_failed(result.is_err());

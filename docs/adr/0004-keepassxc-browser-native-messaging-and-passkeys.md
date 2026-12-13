@@ -36,3 +36,6 @@ across all major browsers using a documented Native Messaging + NaCl
 - `mykeepass-proxy` stays small and fast (CI enforces no `iced` dependency).
 - Native mobile apps can reuse `mykeepass-passkey` directly for iOS and Android
   passkey providers.
+- For desktop browser passkeys, the unlocked vault provides user verification
+  when WebAuthn requests it. Registration and assertion still require the
+  browser approval dialog and do not invoke OS biometrics.

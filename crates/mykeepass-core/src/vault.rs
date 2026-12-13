@@ -5,6 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use mykeepass_kdbx::key::CompositeKeyMaterial;
 use mykeepass_kdbx::{
     BinaryAttachment, BinaryRef, CompositeKey, Database, DatabaseConfig, DeletedObject, Entry,
     FormatVersion, Group, KeyFile, VaultTime,
@@ -24,6 +25,7 @@ pub struct MasterCredentials {
     password: Option<SecretString>,
     key_file: Option<KeyFile>,
     challenge_response_slot: Option<u8>,
+    composite_material: Option<CompositeKeyMaterial>,
 }
 
 impl std::fmt::Debug for MasterCredentials {
@@ -32,6 +34,7 @@ impl std::fmt::Debug for MasterCredentials {
             .field("has_password", &self.password.is_some())
             .field("has_key_file", &self.key_file.is_some())
             .field("challenge_response_slot", &self.challenge_response_slot)
+            .field("has_composite_material", &self.composite_material.is_some())
             .finish()
     }
 }
@@ -42,8 +45,7 @@ impl MasterCredentials {
     pub fn from_password(password: impl Into<SecretString>) -> Self {
         Self {
             password: Some(password.into()),
-            key_file: None,
-            challenge_response_slot: None,
+            ..Self::default()
         }
     }
 
@@ -53,9 +55,19 @@ impl MasterCredentials {
         Self::default()
     }
 
+    /// Restores the seed-independent composite key for a password/keyfile vault.
+    #[must_use]
+    pub fn from_composite_material(material: CompositeKeyMaterial) -> Self {
+        Self {
+            composite_material: Some(material),
+            ..Self::default()
+        }
+    }
+
     /// Sets the master password component.
     #[must_use]
     pub fn with_password(mut self, password: impl Into<SecretString>) -> Self {
+        self.composite_material = None;
         self.password = Some(password.into());
         self
     }
@@ -63,6 +75,7 @@ impl MasterCredentials {
     /// Sets the keyfile component.
     #[must_use]
     pub fn with_key_file(mut self, key_file: KeyFile) -> Self {
+        self.composite_material = None;
         self.key_file = Some(key_file);
         self
     }
@@ -78,6 +91,11 @@ impl MasterCredentials {
         &self,
         adapter: Option<&'a ChallengeResponseAdapter>,
     ) -> CompositeKey<'a> {
+        if self.challenge_response_slot.is_none()
+            && let Some(material) = &self.composite_material
+        {
+            return CompositeKey::from_material(material.clone());
+        }
         let mut key = CompositeKey::new();
         if let Some(pw) = &self.password {
             key = key.with_password(pw.clone());
@@ -415,6 +433,17 @@ impl VaultService {
             return None;
         }
         credentials.password.clone()
+    }
+
+    /// Returns key material suitable for a session cache. Hardware challenge-response
+    /// vaults need a new token response when the KDF seed changes.
+    #[must_use]
+    pub fn cacheable_composite_material(&self) -> Option<CompositeKeyMaterial> {
+        let credentials = &self.state.as_ref()?.credentials;
+        if credentials.challenge_response_slot.is_some() {
+            return None;
+        }
+        credentials.build_composite(None).derive(&[]).ok()
     }
 
     /// Snapshots the active unlocked master credentials into a detached

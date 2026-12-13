@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use mykeepass_app::cli::{CliCommand, VERSION, help_text, parse_args};
 use mykeepass_app::{
-    DialogWindows, clear_workspace_secrets, handle_event, handle_tray_action, idle_lock_due,
-    native_window, show_and_focus_window, track_idle_activity, tray_status_from_ui, wire_callbacks,
+    DialogWindows, handle_event, handle_tray_action, idle_lock_due, native_window,
+    show_and_focus_window, track_idle_activity, tray_status_from_ui, wire_callbacks,
 };
 use mykeepass_app_model::{
     AppCommand, AppController, ClipboardPort, ControllerConfig, sha256_text,
@@ -226,6 +226,23 @@ fn run_gui(launch: mykeepass_app::cli::LaunchOptions) -> Result<(), Box<dyn std:
         }),
     )?);
     let _ = controller_slot.set(Arc::downgrade(&controller));
+    if !paths_for_ui.is_isolated()
+        && let Some(handle) = controller.runtime_handle()
+    {
+        let owner = Arc::downgrade(&controller);
+        handle.spawn(async move {
+            if let Err(error) =
+                mykeepass_platform_desktop::session_lock::watch_session_unlock(move |unlocked| {
+                    if let Some(controller) = owner.upgrade() {
+                        controller.set_os_session_unlocked(unlocked);
+                    }
+                })
+                .await
+            {
+                tracing::debug!(%error, "OS session monitoring unavailable");
+            }
+        });
+    }
 
     if let Some(vault_path) = launch.vault_path {
         ui.set_onboarding_create(false);
@@ -244,44 +261,29 @@ fn run_gui(launch: mykeepass_app::cli::LaunchOptions) -> Result<(), Box<dyn std:
     {
         let weak = ui.as_weak();
         let ctrl = Arc::clone(&controller);
+        let dialogs = Rc::clone(&dialogs);
         let last_status = RefCell::new(TrayStatus::default());
         #[cfg(target_os = "macos")]
         mykeepass_app::sync_macos_activation_state();
         tray_timer.start(TimerMode::Repeated, Duration::from_millis(150), move || {
             let Some(ui) = weak.upgrade() else { return };
-            ACTIVE_DIALOGS.with(|slot| {
-                if let Some(dialogs) = slot.borrow().as_ref() {
-                    dialogs.prune_closed_browser_approvals();
-                }
-            });
+            dialogs.prune_closed_browser_approvals();
             #[cfg(target_os = "macos")]
             {
                 let became_active = mykeepass_app::poll_macos_activation_edge();
-                if became_active && !ui.window().is_visible() {
-                    let approval_active = ACTIVE_DIALOGS.with(|slot| {
-                        slot.borrow()
-                            .as_ref()
-                            .is_some_and(|dialogs| dialogs.has_active_browser_approval())
-                    });
-                    if !approval_active {
-                        show_and_focus_window(&ui);
-                    }
+                if became_active
+                    && !ui.window().is_visible()
+                    && !dialogs.has_active_browser_approval()
+                {
+                    show_and_focus_window(&ui);
                 }
             }
             if ui.get_screen().as_str() == "workspace" {
                 if ctrl.active_vault().is_none() {
-                    clear_workspace_secrets(&ui);
-                    ui.set_screen("startup".into());
-                    ui.set_busy_message("Locking vault…".into());
-                    ui.set_busy(true);
-                    ACTIVE_DIALOGS.with(|slot| {
-                        if let Some(dialogs) = slot.borrow().as_ref() {
-                            dialogs.deny_browser_approvals();
-                            dialogs.hide_all();
-                        }
-                    });
+                    dialogs.show_locking(&ui);
                 } else if idle_lock_due(ui.get_settings_idle_mins().parse().unwrap_or(15)) {
-                    ui.invoke_lock_vault();
+                    dialogs.show_locking(&ui);
+                    ctrl.submit(AppCommand::IdleLockVault);
                 }
             }
             let mut actions = Vec::new();
@@ -303,11 +305,7 @@ fn run_gui(launch: mykeepass_app::cli::LaunchOptions) -> Result<(), Box<dyn std:
                     let was_visible = ui.window().is_visible();
                     handle_tray_action(&ui, &ctrl, action);
                     if was_visible && !ui.window().is_visible() {
-                        ACTIVE_DIALOGS.with(|slot| {
-                            if let Some(dialogs) = slot.borrow().as_ref() {
-                                dialogs.hide_all();
-                            }
-                        });
+                        dialogs.hide_all();
                         mykeepass_app::hide_macos_app_for_background();
                     }
                 } else {
