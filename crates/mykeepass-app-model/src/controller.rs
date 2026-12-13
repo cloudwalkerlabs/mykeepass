@@ -336,6 +336,20 @@ pub enum AppCommand {
         /// Revision from the detail projection used to populate the draft.
         revision: u64,
     },
+    /// Review two live entries before consolidation.
+    PreviewMerge {
+        /// Destination.
+        keep: Uuid,
+        /// Source.
+        remove: Uuid,
+    },
+    /// Resolve each conflict and commit both changes in one write.
+    MergeEntries {
+        /// Reviewed entries and revision.
+        pair: mykeepass_core::vault::EntryMerge,
+        /// True for each conflict where the second value wins.
+        use_second: Vec<bool>,
+    },
     /// Delete or recycle an entry and autosave.
     DeleteEntry {
         /// Entry UUID.
@@ -490,6 +504,15 @@ pub enum AppEvent {
         op_id: u64,
         /// Opened summary or user-facing error.
         result: Result<OpenedVaultSummary, String>,
+    },
+    /// Completed two-entry comparison.
+    MergeReviewed {
+        /// Active vault epoch.
+        epoch: u64,
+        /// Request identifier.
+        op_id: u64,
+        /// Non-secret review details.
+        result: Result<mykeepass_core::vault::MergePreview, String>,
     },
     /// A workspace search/filter/selection projection completed.
     WorkspaceProjected {
@@ -1131,6 +1154,34 @@ impl AppController {
                         "Entry created and saved"
                     };
                     Ok((msg.into(), Some(target_uuid)))
+                });
+            }
+            AppCommand::PreviewMerge { keep, remove } => {
+                let epoch = self.session_epoch();
+                let vault = self.active_vault();
+                let sink = Arc::clone(&self.sink);
+                self.spawn_task(async move {
+                    let result = match vault {
+                        Some(vault) => {
+                            VaultWorker::new(vault)
+                                .run(move |service| service.preview_merge(keep, remove))
+                                .await
+                        }
+                        None => Err(mykeepass_core::VaultError::Locked),
+                    };
+                    sink(AppEvent::MergeReviewed {
+                        epoch,
+                        op_id,
+                        result: result.map_err(|e| e.to_string()),
+                    });
+                });
+            }
+            AppCommand::MergeEntries { pair, use_second } => {
+                self.spawn_mutation(op_id, MutationSelection::Select(pair.keep), move |vault| {
+                    vault
+                        .merge_entries(pair, &use_second)
+                        .map_err(|e| e.to_string())?;
+                    Ok(("Entries merged".into(), Some(pair.keep)))
                 });
             }
             AppCommand::DeleteEntry {

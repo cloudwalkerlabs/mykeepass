@@ -182,6 +182,13 @@ search, entry presentation, the entry editor, generator, sync status and About f
 The controller owns scoped-document and WebDAV onboarding, offline unlock,
 private-copy recovery, and serialized edits through `VaultWorker`.
 
+Desktop entry consolidation reviews exactly two entries through the controller.
+The first entry retains its identity and group. Unique fields carry over, and
+conflicts require an explicit choice. Passkey attributes move together as one
+credential. The worker validates the review revision and atomically saves the
+merged entry and removal of the second entry, using the vault’s Recycle Bin
+setting.
+
 Android supplies scoped keyfiles and attachments, sealed biometric credentials,
 and the clipboard. A scoped export selects its destination before the worker
 reads attachment bytes. Imports and exports carry the session epoch so that a
@@ -323,7 +330,10 @@ mykeepass/
     and unlock events and opens the unlock flow for an encrypted
     `get-databasehash` request carrying `triggerUnlock`.
   - Credentials: `get-logins`, `set-login`, `generate-password`, `lock-database`, `database-locked`/`database-unlocked`, `get-database-groups`, `create-new-group`.
-  - Passkeys: `passkeys-register`, `passkeys-get` with mandatory explicit Slint consent screens (planned product Phase 4).
+  - Passkeys use explicit Slint consent for `passkeys-register` and `passkeys-get`.
+    Registration can create an entry or attach the credential to an existing live
+    entry without passkey fields. The vault worker validates the chosen entry and
+    the reviewed revision before saving.
 - **Portable Passkey Engine (`mykeepass-passkey`):**
   - Implements the portable `KPEX_PASSKEY_*` schema (`KPEX_PASSKEY_CREDENTIAL_ID`, `KPEX_PASSKEY_PRIVATE_KEY_PEM`, `KPEX_PASSKEY_RELYING_PARTY`, `KPEX_PASSKEY_USERNAME`, `KPEX_PASSKEY_USER_HANDLE`, `KPEX_PASSKEY_FLAG_BE`), compatible with KeePassXC, KeePassDX, Strongbox, and KeePassium.
   - Pure-Rust WebAuthn cryptography: ES256 (`p256`), EdDSA (`ed25519-dalek`), CBOR/COSE (`ciborium`).
