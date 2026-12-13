@@ -315,6 +315,7 @@ fn software_layouts_about_and_s1_workspace() -> Result<(), Box<dyn std::error::E
         plain("Y3JlZC1pZC0wMTIzNDU2Nzg5"),
     );
     github.set_field("Recovery Hint", plain("Stored in offline safe #2"));
+    github.set_field("Recovery Code", protected("demo-only"));
     let gh_uuid = vault.add_entry(work_uuid, github)?;
     vault.attach_file(gh_uuid, "recovery-codes.txt", vec![b'A'; 2048], false)?;
     vault.update_entry(gh_uuid, |e| {
@@ -348,6 +349,12 @@ fn software_layouts_about_and_s1_workspace() -> Result<(), Box<dyn std::error::E
     assert!(!ui.get_detail_password_revealed());
     assert!(ui.get_detail_password().is_empty());
 
+    capture("custom-fields", &render(&window, 1200, 960))?;
+    ui.set_revealed_field(1);
+    ui.set_revealed_value("demo-only".into());
+    apply_workspace_page(&ui, &page);
+    assert_eq!(ui.get_revealed_field(), -1);
+    assert!(ui.get_revealed_value().is_empty());
     let ws_light = render(&window, 1160, 760);
     assert!(ui.get_layout_wide());
     assert!(!ui.get_layout_medium());
@@ -500,13 +507,22 @@ fn software_layouts_about_and_s1_workspace() -> Result<(), Box<dyn std::error::E
                 is_protected: false,
             },
             CustomFieldRow {
-                key: "RecoveryCode".into(),
+                key: "Recovery Code".into(),
                 value: "CW-9482-7710".into(),
                 is_protected: true,
             },
         ]))
         .into(),
     );
+    ui.set_editing_field(1);
+    let field_edit = render(&window, 1000, 660);
+    capture("custom-field-edit", &field_edit)?;
+    ui.set_deleting_field(true);
+    let field_delete = render(&window, 1000, 660);
+    assert_ne!(field_edit.as_bytes(), field_delete.as_bytes());
+    capture("custom-field-delete", &field_delete)?;
+    ui.set_deleting_field(false);
+    ui.set_editing_field(-1);
     let editor_shot = render(&window, 1160, 1060);
     assert_ne!(hist_shot.as_bytes(), editor_shot.as_bytes());
     capture("s2-entry-editor", &editor_shot)?;

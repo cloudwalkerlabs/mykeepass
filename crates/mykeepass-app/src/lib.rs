@@ -510,6 +510,11 @@ pub fn apply_workspace_page(ui: &AppWindow, page: &WorkspacePage) {
         .into(),
     );
 
+    // A focused draft refers to a row in this specific projection.
+    if ui.get_editing_field() >= 0 {
+        ui.invoke_cancel_edit_entry();
+    }
+    hide_custom_field(ui);
     // Reset reveal state whenever the selected entry changes or updates.
     ui.set_detail_password_revealed(false);
     ui.set_detail_password("".into());
@@ -623,7 +628,14 @@ pub fn clear_workspace_secrets(ui: &AppWindow) {
     clear_entry_detail(ui);
 }
 
+fn hide_custom_field(ui: &AppWindow) {
+    ui.set_revealed_field(-1);
+    ui.set_revealed_value("".into());
+}
+
 fn clear_editor_custom_fields(ui: &AppWindow) {
+    ui.set_editing_field(-1);
+    ui.set_deleting_field(false);
     ui.set_editor_custom_fields(Rc::new(VecModel::<CustomFieldRow>::default()).into());
 }
 
@@ -639,6 +651,7 @@ fn with_editor_custom_fields(ui: &AppWindow, apply: impl FnOnce(&VecModel<Custom
 }
 
 fn clear_entry_detail(ui: &AppWindow) {
+    hide_custom_field(ui);
     ui.set_has_selected_entry(false);
     ui.set_detail_entry_uuid("".into());
     ui.set_detail_title("".into());
@@ -1264,6 +1277,7 @@ pub fn wire_callbacks(
         ui.on_start_new_entry(move || {
             if let Some(ui) = weak.upgrade() {
                 ui.set_error("".into());
+                hide_custom_field(&ui);
                 ui.set_editor_is_new(true);
                 ui.set_editor_title("".into());
                 ui.set_editor_username("".into());
@@ -1278,6 +1292,49 @@ pub fn wire_callbacks(
         });
     }
 
+    {
+        let weak = ui.as_weak();
+        let ctrl = Arc::clone(controller);
+        let dialogs = Rc::clone(dialogs);
+        ui.on_toggle_field_reveal(move |index| {
+            let Some(ui) = weak.upgrade() else { return };
+            let hide = ui.get_revealed_field() == index;
+            hide_custom_field(&ui);
+            if hide || ui.get_editing_entry() {
+                return;
+            }
+            dialogs.with_detail_secrets(&ui, &ctrl, |_, fields| {
+                if let Ok(idx) = usize::try_from(index)
+                    && let Some(field) = fields.get(idx)
+                    && field.protected
+                {
+                    ui.set_revealed_value(field.value.expose_secret().into());
+                    ui.set_revealed_field(index);
+                }
+            });
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_start_field_edit(move |index, delete| {
+            let Some(ui) = weak.upgrade() else { return };
+            if ui.get_mutating() || ui.get_editing_entry()
+                || !matches!(usize::try_from(index), Ok(i) if i < ui.get_detail_custom_fields().row_count())
+            {
+                return;
+            }
+            // Reuse the full draft so validation, history and autosave stay identical.
+            ui.invoke_start_edit_entry();
+            if ui.get_editing_entry() {
+                ui.set_editing_field(index);
+                ui.set_deleting_field(delete);
+                if delete {
+                    ui.invoke_remove_editor_custom_field(index);
+                }
+            }
+        });
+    }
+
     // Transfer the selected password and custom field secrets into the editor only when editing starts.
     {
         let weak = ui.as_weak();
@@ -1287,6 +1344,7 @@ pub fn wire_callbacks(
             let Some(ui) = weak.upgrade() else { return };
             dialogs.with_detail_secrets(&ui, &ctrl, |password, custom_fields| {
                 ui.set_error("".into());
+                hide_custom_field(&ui);
                 ui.set_editor_is_new(false);
                 ui.set_editor_title(ui.get_detail_title());
                 ui.set_editor_username(ui.get_detail_username());

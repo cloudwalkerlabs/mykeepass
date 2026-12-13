@@ -14,6 +14,68 @@ export component GroupNameField inherits LineEdit {
     accessible-label: "Group name";
 }
 
+export component CustomFieldEditor inherits Rectangle {
+    in property <bool> dark;
+    in property <length> touch-target;
+    in property <bool> busy;
+    in property <CustomFieldRow> field;
+    in property <bool> removable;
+    callback changed-field(string, string, bool);
+    callback remove-field();
+
+    background: Brand.surface-alt(root.dark);
+    border-color: Brand.line(root.dark);
+    border-width: 1px;
+    border-radius: 7px;
+    property <bool> show-value: false;
+
+    VerticalLayout {
+        padding: 10px;
+        spacing: 6px;
+        key := LineEdit {
+            text: root.field.key; placeholder-text: @tr("Attribute name (e.g. KP2A_URL_1)");
+            accessible-label: @tr("Field name"); min-height: max(32px, root.touch-target); enabled: !root.busy;
+            edited => { root.changed-field(self.text, value.text, protected.checked); }
+        }
+        HorizontalLayout {
+            spacing: 6px;
+            value := LineEdit {
+                horizontal-stretch: 1;
+                text: root.field.value; placeholder-text: @tr("Attribute value");
+                accessible-label: @tr("Field value"); min-height: max(32px, root.touch-target); enabled: !root.busy;
+                input-type: protected.checked && !show-value ? InputType.password : InputType.text;
+                edited => { root.changed-field(key.text, self.text, protected.checked); }
+            }
+            if protected.checked: VaultButton {
+                dark: root.dark; touch-target: root.touch-target;
+                text: show-value ? @tr("Hide") : @tr("Show");
+                icon: show-value ? @image-url("icons/eye-off.svg") : @image-url("icons/eye.svg");
+                icon-size: 15px;
+                clicked => { show-value = !show-value; }
+            }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            protected := CheckBox {
+                text: @tr("Protected"); checked: root.field.is-protected; min-height: root.touch-target; enabled: !root.busy;
+                toggled => {
+                    if (!self.checked) { show-value = false; }
+                    root.changed-field(key.text, value.text, self.checked);
+                }
+            }
+            Rectangle { horizontal-stretch: 1; background: transparent; }
+            if root.removable: VaultButton {
+                dark: root.dark; touch-target: root.touch-target;
+                text: @tr("Remove");
+                icon: @image-url("icons/trash.svg");
+                icon-size: 15px;
+                enabled: !root.busy;
+                clicked => { root.remove-field(); }
+            }
+        }
+    }
+}
+
 export component EntryEditor inherits VerticalLayout {
     in property <bool> dark;
     in property <length> touch-target;
@@ -95,58 +157,11 @@ export component EntryEditor inherits VerticalLayout {
     if root.custom-fields-enabled: VerticalLayout {
         spacing: 8px;
         Text { text: @tr("Custom Attributes"); color: Brand.muted(root.dark); font-size: 1rem; font-weight: 600; }
-        for field[index] in root.custom-fields: Rectangle {
-            background: Brand.surface-alt(root.dark);
-            border-color: Brand.line(root.dark);
-            border-width: 1px;
-            border-radius: 7px;
-            property <bool> show-value: false;
-
-            VerticalLayout {
-                padding: 10px;
-                spacing: 6px;
-                key := LineEdit {
-                    text: field.key; placeholder-text: @tr("Attribute name (e.g. KP2A_URL_1)");
-                    accessible-label: @tr("Field name"); min-height: max(32px, root.touch-target); enabled: !root.busy;
-                    edited => { root.change-field(index, self.text, value.text, protected.checked); }
-                }
-                HorizontalLayout {
-                    spacing: 6px;
-                    value := LineEdit {
-                        horizontal-stretch: 1;
-                        text: field.value; placeholder-text: @tr("Attribute value");
-                        accessible-label: @tr("Field value"); min-height: max(32px, root.touch-target); enabled: !root.busy;
-                        input-type: protected.checked && !show-value ? InputType.password : InputType.text;
-                        edited => { root.change-field(index, key.text, self.text, protected.checked); }
-                    }
-                    if protected.checked: VaultButton {
-                        dark: root.dark; touch-target: root.touch-target;
-                        text: show-value ? @tr("Hide") : @tr("Show");
-                        icon: show-value ? @image-url("icons/eye-off.svg") : @image-url("icons/eye.svg");
-                        icon-size: 15px;
-                        clicked => { show-value = !show-value; }
-                    }
-                }
-                HorizontalLayout {
-                    spacing: 8px;
-                    protected := CheckBox {
-                        text: @tr("Protected"); checked: field.is-protected; min-height: root.touch-target; enabled: !root.busy;
-                        toggled => {
-                            if (!self.checked) { show-value = false; }
-                            root.change-field(index, key.text, value.text, self.checked);
-                        }
-                    }
-                    Rectangle { horizontal-stretch: 1; background: transparent; }
-                    VaultButton {
-                        dark: root.dark; touch-target: root.touch-target;
-                        text: @tr("Remove");
-                        icon: @image-url("icons/trash.svg");
-                        icon-size: 15px;
-                        enabled: !root.busy;
-                        clicked => { root.remove-field(index); }
-                    }
-                }
-            }
+        for field[index] in root.custom-fields: CustomFieldEditor {
+            dark: root.dark; busy: root.busy; touch-target: root.touch-target;
+            field: field; removable: true;
+            changed-field(key, value, protected) => { root.change-field(index, key, value, protected); }
+            remove-field => { root.remove-field(index); }
         }
         HorizontalLayout {
             VaultButton {

@@ -4,7 +4,7 @@ import { Button, CheckBox, LineEdit, ListView, Palette, ScrollView, Spinner, Sta
 import { VaultRow, GroupRow, EntryRow, CustomFieldRow, AttachmentRow, EntryResults, MasterPasswordFields, EntryPasswordActions, EntryCredentials, EntryDetailField, EntrySearch, PasskeyDetails, VaultChooserActions, VaultRegistry, VaultSubmitAction, VaultUnlockHeading, WebDavFields, Brand } from "../../mykeepass-slint-shared/ui/vault.slint";
 export { VaultRow, GroupRow, EntryRow, CustomFieldRow, AttachmentRow }
 
-import { EntryEditor, GeneratorPanel, GroupNameField, HistoryRow } from "../../mykeepass-slint-shared/ui/editing.slint";
+import { CustomFieldEditor, EntryEditor, GeneratorPanel, GroupNameField, HistoryRow } from "../../mykeepass-slint-shared/ui/editing.slint";
 export { HistoryRow }
 
 export struct BrowserManifestRow {
@@ -1222,6 +1222,12 @@ export component AppWindow inherits Window {
     in property <string> detail-passkey-user;
     in property <string> detail-passkey-cred;
     in property <[CustomFieldRow]> detail-custom-fields;
+    in property <int> revealed-field: -1;
+    in property <string> revealed-value;
+    in property <int> editing-field: -1;
+    in property <bool> deleting-field;
+    callback toggle-field-reveal(int);
+    callback start-field-edit(int, bool);
     in property <[AttachmentRow]> detail-attachments;
     in property <[HistoryRow]> detail-history;
     in property <int> detail-history-count: 0;
@@ -2367,7 +2373,8 @@ export component AppWindow inherits Window {
                         HorizontalLayout {
                             spacing: 8px;
                             Text {
-                                text: root.editor-is-new ? @tr("New Entry") : @tr("Edit Entry");
+                                text: root.deleting-field ? @tr("Delete field") : root.editing-field >= 0 ? @tr("Edit field")
+                                    : root.editor-is-new ? @tr("New Entry") : @tr("Edit Entry");
                                 color: root.ink; font-size: 18px; font-weight: 700;
                                 horizontal-stretch: 1; vertical-alignment: center;
                             }
@@ -2380,8 +2387,9 @@ export component AppWindow inherits Window {
                                 clicked => { root.cancel-edit-entry(); }
                             }
                             Button {
-                                text: root.mutating ? @tr("Saving…") : @tr("Save");
-                                icon: @image-url("../../mykeepass-slint-shared/ui/icons/check.svg");
+                                text: root.mutating ? @tr("Saving…") : root.deleting-field ? @tr("Delete") : @tr("Save");
+                                icon: root.deleting-field ? @image-url("../../mykeepass-slint-shared/ui/icons/trash.svg")
+                                    : @image-url("../../mykeepass-slint-shared/ui/icons/check.svg");
                                 icon-size: 15px;
                                 colorize-icon: true;
                                 primary: true;
@@ -2394,7 +2402,18 @@ export component AppWindow inherits Window {
 
                         if root.error != "": Text { text: root.error; color: root.danger; wrap: word-wrap; }
 
-                        EntryEditor {
+                        if root.deleting-field: Text {
+                            text: @tr("Delete “{}” from “{}”?", root.detail-custom-fields[root.editing-field].key, root.editor-title);
+                            color: root.ink; wrap: char-wrap;
+                        }
+                        if root.editing-field >= 0 && !root.deleting-field: CustomFieldEditor {
+                            dark: root.dark; busy: root.mutating;
+                            field: root.editor-custom-fields[root.editing-field];
+                            changed-field(key, value, protected) => {
+                                root.change-editor-custom-field(root.editing-field, key, value, protected);
+                            }
+                        }
+                        if root.editing-field < 0: EntryEditor {
                             dark: root.dark; busy: root.mutating;
                             title <=> root.editor-title;
                             username <=> root.editor-username;
@@ -2572,11 +2591,37 @@ export component AppWindow inherits Window {
                         if root.detail-custom-fields.length > 0: VerticalLayout {
                             spacing: 10px;
                             Text { text: @tr("Custom Fields"); color: root.muted; font-size: 12px; font-weight: 600; }
-                            for cf in root.detail-custom-fields: VerticalLayout {
-                                spacing: 4px;
-                                Text { text: cf.key; color: root.muted; font-size: 12px; }
+                            for cf[index] in root.detail-custom-fields: VerticalLayout {
+                                spacing: 5px;
+                                HorizontalLayout {
+                                    spacing: 5px;
+                                    Text {
+                                        text: cf.key; color: root.muted; font-size: 12px; wrap: char-wrap;
+                                        horizontal-stretch: 1; vertical-alignment: center;
+                                    }
+                                    if cf.is-protected: Button {
+                                        text: root.revealed-field == index ? @tr("Hide") : @tr("Reveal");
+                                        accessible-label: self.text + " " + cf.key;
+                                        icon: root.revealed-field == index ? @image-url("../../mykeepass-slint-shared/ui/icons/eye-off.svg")
+                                            : @image-url("../../mykeepass-slint-shared/ui/icons/eye.svg");
+                                        icon-size: 15px; colorize-icon: true;
+                                        clicked => { root.toggle-field-reveal(index); }
+                                    }
+                                    Button {
+                                        text: @tr("Edit"); accessible-label: self.text + " " + cf.key;
+                                        icon: @image-url("../../mykeepass-slint-shared/ui/icons/edit.svg");
+                                        icon-size: 15px; colorize-icon: true; enabled: !root.mutating;
+                                        clicked => { root.start-field-edit(index, false); }
+                                    }
+                                    Button {
+                                        text: @tr("Delete"); accessible-label: self.text + " " + cf.key;
+                                        icon: @image-url("../../mykeepass-slint-shared/ui/icons/trash.svg");
+                                        icon-size: 15px; colorize-icon: true; enabled: !root.mutating;
+                                        clicked => { root.start-field-edit(index, true); }
+                                    }
+                                }
                                 Text {
-                                    text: cf.is-protected ? "••••••••" : cf.value;
+                                    text: !cf.is-protected ? cf.value : root.revealed-field == index ? root.revealed-value : "••••••••";
                                     color: root.ink; font-size: 13.5px; wrap: char-wrap;
                                 }
                             }
