@@ -130,6 +130,29 @@ fn desktop_editor_loads_edits_preserves_and_clears_custom_attributes()
     );
     assert!(f1.is_protected);
 
+    ui.invoke_toggle_field_reveal(0);
+    assert_eq!(ui.get_revealed_field(), -1);
+    ui.invoke_toggle_field_reveal(1);
+    assert_eq!(ui.get_revealed_field(), 1);
+    assert_eq!(ui.get_revealed_value(), "CW-9482-7710");
+    assert!(
+        detail_fields
+            .row_data(1)
+            .ok_or("missing row")?
+            .value
+            .is_empty()
+    );
+    ui.invoke_toggle_field_reveal(1);
+    assert!(ui.get_revealed_value().is_empty());
+    ui.invoke_toggle_field_reveal(1);
+    ui.invoke_start_field_edit(1, true);
+    assert!(ui.get_revealed_value().is_empty());
+    assert!(ui.get_deleting_field());
+    assert_eq!(ui.get_editor_custom_fields().row_count(), 1);
+    ui.invoke_cancel_edit_entry();
+    assert!(!ui.get_deleting_field());
+    assert_eq!(ui.get_detail_custom_fields().row_count(), 2);
+
     // 3. Start editing: editor must receive real values for BOTH plain and protected fields.
     ui.invoke_start_edit_entry();
     assert!(ui.get_editing_entry());
@@ -196,6 +219,31 @@ fn desktop_editor_loads_edits_preserves_and_clears_custom_attributes()
     ui.invoke_cancel_edit_entry();
     assert!(!ui.get_editing_entry());
     assert_eq!(ui.get_editor_custom_fields().row_count(), 0);
+
+    // Focused edits and confirmed deletions use the same save path.
+    ui.invoke_start_field_edit(1, false);
+    assert_eq!(ui.get_editing_field(), 1);
+    ui.invoke_change_editor_custom_field(1, "Backup".into(), "updated".into(), true);
+    ui.invoke_save_entry_draft();
+    let saved = recv_event(&rx, |ev| matches!(ev, AppEvent::MutationApplied { .. }))?;
+    handle_event(&ui, &controller, &dialogs, saved);
+    assert_eq!(ui.get_editing_field(), -1);
+    ui.invoke_toggle_field_reveal(1);
+    assert_eq!(ui.get_revealed_value(), "updated");
+
+    ui.invoke_start_field_edit(0, true);
+    ui.invoke_save_entry_draft();
+    let saved = recv_event(&rx, |ev| matches!(ev, AppEvent::MutationApplied { .. }))?;
+    handle_event(&ui, &controller, &dialogs, saved);
+    let remaining = ui.get_detail_custom_fields();
+    assert_eq!(remaining.row_count(), 2);
+    let backup = remaining.row_data(0).ok_or("missing backup")?;
+    assert_eq!(backup.key, "Backup");
+    assert!(backup.is_protected && backup.value.is_empty());
+    assert_eq!(
+        remaining.row_data(1).ok_or("missing URL")?.key,
+        "KP2A_URL_2"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
