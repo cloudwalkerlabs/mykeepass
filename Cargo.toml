@@ -116,4 +116,4 @@ tray-icon = { version = "0.25", default-features = false }
 slint = { version = "=1.16.1", default-features = false, features = ["std", "compat-1-2"] }
 slint-build = "=1.16.1"
 windows = { version = "0.61", features = ["Security_Credentials_UI", "Foundation"] }
-zbus = { version = "5", default-features = false, features = ["tokio"] }
+zbus = { version = "6", default-features = false, features = ["tokio"] }
