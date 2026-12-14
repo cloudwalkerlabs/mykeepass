@@ -68,7 +68,7 @@ p256 = { version = "0.14", features = ["ecdsa", "pkcs8", "pem"] }
 p384 = { version = "0.14", features = ["ecdsa", "pkcs8", "pem"] }
 p521 = { version = "0.14", features = ["ecdsa", "pkcs8", "pem"] }
 rsa = { version = "0.10", features = ["pkcs1v15"] }
-salsa20 = "0.10"
+salsa20 = "0.11"
 twofish = "0.7"
 x25519-dalek = { version = "3", features = ["static_secrets", "zeroize"] }
 sha2 = "0.10"
