@@ -551,8 +551,12 @@ impl QuickUnlockManager {
             ));
         }
 
-        let key = Key::from_slice(&envelope[4..36]);
-        let nonce = Nonce::from_slice(&envelope[36..48]);
+        let key: &Key = (&envelope[4..36])
+            .try_into()
+            .map_err(|_| PlatformError::Backend("corrupt quick-unlock key".into()))?;
+        let nonce: &Nonce = (&envelope[36..48])
+            .try_into()
+            .map_err(|_| PlatformError::Backend("corrupt quick-unlock nonce".into()))?;
         let ciphertext = &envelope[48..];
 
         let cipher = ChaCha20Poly1305::new(key);
@@ -606,9 +610,9 @@ fn seal_credentials(
     rand::rngs::OsRng.fill_bytes(&mut *raw_key);
     rand::rngs::OsRng.fill_bytes(&mut raw_nonce);
 
-    let cipher = ChaCha20Poly1305::new(Key::from_slice(&*raw_key));
+    let cipher = ChaCha20Poly1305::new((&*raw_key).into());
     let ciphertext = cipher
-        .encrypt(Nonce::from_slice(&raw_nonce), plaintext.as_ref())
+        .encrypt((&raw_nonce).into(), plaintext.as_ref())
         .map_err(|e| PlatformError::Backend(format!("quick-unlock encryption failed: {e}")))?;
 
     // Envelope layout: MAGIC (4) || KEY (32) || NONCE (12) || CIPHERTEXT
@@ -642,7 +646,7 @@ mod tests {
         let mgr = QuickUnlockManager::new(Arc::clone(&store) as Arc<dyn SecretStore>, gate);
         let key = Zeroizing::new([42u8; 32]);
         let nonce = [7u8; 12];
-        let cipher = ChaCha20Poly1305::new(Key::from_slice(&*key));
+        let cipher = ChaCha20Poly1305::new((&*key).into());
 
         for slot in [None, Some(1), Some(2)] {
             let plaintext = Zeroizing::new(serde_json::to_vec(&serde_json::json!({
@@ -651,7 +655,7 @@ mod tests {
                 "yubikey_slot": slot,
             }))?);
             let ciphertext = cipher
-                .encrypt(Nonce::from_slice(&nonce), plaintext.as_ref())
+                .encrypt((&nonce).into(), plaintext.as_ref())
                 .map_err(|_| PlatformError::Backend("test encryption failed".into()))?;
             let mut envelope = Zeroizing::new(ENVELOPE_MAGIC.to_vec());
             envelope.extend_from_slice(&*key);

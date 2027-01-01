@@ -45,8 +45,13 @@ fn io_error(e: std::io::Error) -> SyncError {
     }
 }
 fn metadata(bytes: &[u8]) -> RemoteMetadata {
+    use std::fmt::Write as _;
+    let mut etag = String::with_capacity(64);
+    for byte in Sha256::digest(bytes) {
+        let _ = write!(etag, "{byte:02x}");
+    }
     RemoteMetadata {
-        etag: Some(format!("{:x}", Sha256::digest(bytes))),
+        etag: Some(etag),
         content_length: Some(bytes.len() as u64),
         last_modified: None,
     }

@@ -57,10 +57,10 @@ secrecy = "0.10"
 winresource = "0.1"
 
 # Pure-Rust cryptography & compression (zero C FFI)
-aes = "0.8"
-argon2 = { version = "0.5", features = ["zeroize"] }
-cbc = { version = "0.1", features = ["alloc", "block-padding"] }
-chacha20 = "0.9"
+aes = "0.9"
+argon2 = { version = "0.6", features = ["zeroize"] }
+cbc = { version = "0.2", features = ["alloc", "block-padding"] }
+chacha20 = "0.10"
 ciborium = "0.2"
 crypto_secretbox = "0.1"
 ed25519-dalek = { version = "3", features = ["pkcs8", "pem", "zeroize"] }
@@ -68,11 +68,11 @@ p256 = { version = "0.14", features = ["ecdsa", "pkcs8", "pem"] }
 p384 = { version = "0.14", features = ["ecdsa", "pkcs8", "pem"] }
 p521 = { version = "0.14", features = ["ecdsa", "pkcs8", "pem"] }
 rsa = { version = "0.10", features = ["pkcs1v15"] }
-salsa20 = "0.10"
-twofish = "0.7"
+salsa20 = "0.11"
+twofish = "0.8"
 x25519-dalek = { version = "3", features = ["static_secrets", "zeroize"] }
-sha2 = "0.10"
-hmac = "0.12"
+sha2 = "0.11"
+hmac = "0.13"
 subtle = "2"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 rand = "0.8"
@@ -89,7 +89,7 @@ serde_json = "1"
 # Async runtime, traits, HTTP/TLS, and structured diagnostics (Portable Core compatible)
 async-trait = "0.1"
 http = "1"
-md-5 = "0.10"
+md-5 = "0.11"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "http2"] }
 tokio = { version = "1", default-features = false, features = ["sync", "time", "rt", "macros"] }
 tracing = "0.1"
@@ -97,11 +97,11 @@ url = "2"
 
 # Desktop & Native Shell Tier dependencies (NEVER imported by Portable Core crates)
 arboard = { version = "3.6", default-features = false }
-chacha20poly1305 = "0.10"
+chacha20poly1305 = "0.11"
 dirs = "6"
 image = { version = "0.25", default-features = false, features = ["png"] }
 interprocess = { version = "2", features = ["tokio"] }
-keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
+keyring = "4"
 ksni = { version = "0.3", features = ["blocking"] }
 localauthentication-rs = "0.1"
 objc2 = "0.6"

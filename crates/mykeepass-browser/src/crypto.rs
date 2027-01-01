@@ -17,8 +17,8 @@ use crate::BrowserError;
 fn derive_nacl_box_cipher(their_public: &PublicKey, our_secret: &StaticSecret) -> XSalsa20Poly1305 {
     let shared = our_secret.diffie_hellman(their_public);
     let zero_nonce = [0u8; 16];
-    let subkey = Zeroizing::new(hsalsa::<crypto_secretbox::cipher::typenum::U10>(
-        Key::from_slice(shared.as_bytes()),
+    let subkey = Zeroizing::new(hsalsa::<salsa20::cipher::typenum::U10>(
+        shared.as_bytes().into(),
         (&zero_nonce).into(),
     ));
     XSalsa20Poly1305::new(Key::from_slice(subkey.as_slice()))
