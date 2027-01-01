@@ -229,7 +229,12 @@ impl ManagedVaultStore {
     /// Ciphertext fingerprint used for durable acknowledgements.
     #[must_use]
     pub fn digest(bytes: &[u8]) -> String {
-        format!("{:x}", Sha256::digest(bytes))
+        use std::fmt::Write as _;
+        let mut out = String::with_capacity(64);
+        for byte in Sha256::digest(bytes) {
+            let _ = write!(out, "{byte:02x}");
+        }
+        out
     }
 
     /// Deletes private state only; caller must confirm unsynced removal first.

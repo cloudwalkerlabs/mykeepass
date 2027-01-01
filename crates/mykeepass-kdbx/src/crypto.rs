@@ -2,9 +2,9 @@
 //! HMAC block streams (KDBX 4), and hashed block streams (KDBX 3.1).
 
 use aes::Aes256;
-use aes::cipher::{BlockEncrypt, KeyInit};
+use aes::cipher::{BlockCipherEncrypt, KeyInit};
 use argon2::{Algorithm as Argon2Algorithm, Argon2, ParamsBuilder, Version as Argon2Version};
-use cbc::cipher::{BlockDecryptMut, BlockEncryptMut, KeyIvInit, block_padding::Pkcs7};
+use cbc::cipher::{BlockModeDecrypt, BlockModeEncrypt, KeyIvInit, block_padding::Pkcs7};
 use chacha20::ChaCha20;
 use chacha20::cipher::StreamCipher;
 use hmac::{Hmac, Mac};
@@ -140,7 +140,7 @@ impl Cipher {
                 }
                 let enc = Aes256CbcEnc::new_from_slices(key, iv)
                     .map_err(|e| KdbxError::Crypto(format!("AES init failed: {e}")))?;
-                Ok(enc.encrypt_padded_vec_mut::<Pkcs7>(plaintext))
+                Ok(enc.encrypt_padded_vec::<Pkcs7>(plaintext))
             }
             Self::Twofish256Cbc => {
                 if iv.len() != 16 {
@@ -150,7 +150,7 @@ impl Cipher {
                 }
                 let enc = Twofish256CbcEnc::new_from_slices(key, iv)
                     .map_err(|e| KdbxError::Crypto(format!("Twofish init failed: {e}")))?;
-                Ok(enc.encrypt_padded_vec_mut::<Pkcs7>(plaintext))
+                Ok(enc.encrypt_padded_vec::<Pkcs7>(plaintext))
             }
             Self::ChaCha20 => {
                 if iv.len() != 12 {
@@ -187,7 +187,7 @@ impl Cipher {
                 let dec = Aes256CbcDec::new_from_slices(key, iv)
                     .map_err(|e| KdbxError::Crypto(format!("AES init failed: {e}")))?;
                 let plain = dec
-                    .decrypt_padded_vec_mut::<Pkcs7>(ciphertext)
+                    .decrypt_padded_vec::<Pkcs7>(ciphertext)
                     .map_err(|e| KdbxError::Crypto(format!("AES-256-CBC unpadding failed: {e}")))?;
                 Ok(Zeroizing::new(plain))
             }
@@ -199,11 +199,9 @@ impl Cipher {
                 }
                 let dec = Twofish256CbcDec::new_from_slices(key, iv)
                     .map_err(|e| KdbxError::Crypto(format!("Twofish init failed: {e}")))?;
-                let plain = dec
-                    .decrypt_padded_vec_mut::<Pkcs7>(ciphertext)
-                    .map_err(|e| {
-                        KdbxError::Crypto(format!("Twofish-256-CBC unpadding failed: {e}"))
-                    })?;
+                let plain = dec.decrypt_padded_vec::<Pkcs7>(ciphertext).map_err(|e| {
+                    KdbxError::Crypto(format!("Twofish-256-CBC unpadding failed: {e}"))
+                })?;
                 Ok(Zeroizing::new(plain))
             }
             Self::ChaCha20 => {
@@ -688,7 +686,7 @@ pub fn compute_header_hmac(
     hmac_key_base: &[u8; 64],
 ) -> Result<[u8; 32], KdbxError> {
     let key = derive_hmac_block_key(u64::MAX, hmac_key_base);
-    let mut mac = <HmacSha256 as Mac>::new_from_slice(&*key)
+    let mut mac = <HmacSha256 as KeyInit>::new_from_slice(&*key)
         .map_err(|e| KdbxError::Crypto(format!("HMAC init failed: {e}")))?;
     mac.update(header_bytes);
     let mut out = [0u8; 32];
@@ -732,7 +730,7 @@ fn write_hmac_block(
     let len_u32 = u32::try_from(data.len())
         .map_err(|_| KdbxError::Crypto("HMAC block length exceeds u32::MAX".into()))?;
     let key = derive_hmac_block_key(block_index, hmac_key_base);
-    let mut mac = <HmacSha256 as Mac>::new_from_slice(&*key)
+    let mut mac = <HmacSha256 as KeyInit>::new_from_slice(&*key)
         .map_err(|e| KdbxError::Crypto(format!("HMAC init failed: {e}")))?;
     mac.update(&block_index.to_le_bytes());
     mac.update(&len_u32.to_le_bytes());
@@ -787,7 +785,7 @@ pub fn decode_hmac_block_stream(
         pos += block_len;
 
         let key = derive_hmac_block_key(block_index, hmac_key_base);
-        let mut mac = <HmacSha256 as Mac>::new_from_slice(&*key)
+        let mut mac = <HmacSha256 as KeyInit>::new_from_slice(&*key)
             .map_err(|e| KdbxError::Crypto(format!("HMAC init failed: {e}")))?;
         mac.update(&block_index.to_le_bytes());
         mac.update(&block_len_u32.to_le_bytes());
